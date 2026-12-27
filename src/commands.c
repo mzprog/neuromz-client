@@ -1541,7 +1541,7 @@ static const struct {
      "  the job id and returns once the server has started the job, not its work (at once when it waits for\n"
      "  something the server names, such as a job ahead on its model); a job that fails while it prepares is\n"
      "  reported then with its reason, and the command fails. --json gives it as \"job\"."},
-    {"datasets", "datasets list | datasets upload FILE... [--format csv|nmzd|text] | datasets derive NEW --from OLD --columns-file FILE | datasets delete NAME...",
+    {"datasets", "datasets list | datasets upload FILE... [--format csv|nmzd|text] [--images] | datasets derive NEW --from OLD --columns-file FILE | datasets delete NAME...",
      "The datasets on the server (remote mode). `upload` sends files without starting a job: a glob\n"
      "  ('m*.csv') or @LIST works, each dataset is named after its file and its SHA-256 (printed, and in\n"
      "  --json as \"datasets\": [{\"file\", \"name\"}]), and a file the server already has is not sent again\n"

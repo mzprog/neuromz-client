@@ -1457,11 +1457,14 @@ static int c_store(nmzci_state *st, int argc, char **argv, int models) {
     }
     if (!models && !strcmp(sub, "upload")) { /* data on the server without a job */
         const char *format = take(&argc, argv, "--format", 1);
+        const int images = take(&argc, argv, "--images", 0) != NULL; /* a CSV's images go with it */
         char **files = NULL;
         int nf = 0, k, rc = 0;
         if (format && strcmp(format, "csv") && strcmp(format, "nmzd") && strcmp(format, "text"))
             return nmzci_fail("--format is csv, nmzd or text, not '%s'", format);
-        if (argc < 3) return nmzci_fail("usage: datasets upload FILE... (globs and @LIST too) [--format csv|nmzd|text]%s", "");
+        if (images && format && strcmp(format, "csv")) return nmzci_fail("--images goes with CSV files, not --format %s", format);
+        if (argc < 3)
+            return nmzci_fail("usage: datasets upload FILE... (globs and @LIST too) [--format csv|nmzd|text] [--images]%s", "");
         if (nmzci_expand_files(argc - 2, argv + 2, &files, &nf)) return 1;
         nmzci_json_begin_arr("datasets");
         for (k = 0; k < nf; k++) {
@@ -1470,7 +1473,7 @@ static int c_store(nmzci_state *st, int argc, char **argv, int models) {
              * not loose in the array */
             nmzci_json_begin_obj(NULL);
             nmzci_json_str("file", files[k]);
-            if (nmzci_remote_put_data(st, files[k], format, name, sizeof name)) {
+            if (nmzci_remote_put_data(st, files[k], format, images, name, sizeof name)) {
                 nmzci_json_bool("ok", 0);
                 nmzci_json_end_obj();
                 rc = 1;

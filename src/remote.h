@@ -53,7 +53,7 @@ int nmzci_remote_jobs_follow(nmzci_state *st, const char *id); /* jobs show ID -
 int nmzci_remote_show_storage(nmzci_state *st, int argc, char **argv); /* show storage */
 int nmzci_remote_jobs_output(nmzci_state *st, const char *id, const char *path);
 /* datasets upload FILE: the dataset's name into out */
-int nmzci_remote_put_data(nmzci_state *st, const char *file, const char *format, char *out, size_t n);
+int nmzci_remote_put_data(nmzci_state *st, const char *file, const char *format, int images, char *out, size_t n);
 
 /* cmd_server.c: users, projects, settings, tokens, jobs, datasets and models, the server.
  * *handled = 0 when argv is not one of them. */

@@ -758,6 +758,8 @@ static void test_server_tokens(void) {
               "the download's bytes: %d (%lld of %lld)", t.bytes[NMZC_TRANSFER_RECEIVING], t.bytes_done, t.bytes_size);
     }
     CHECK(&t, run(&t, "datasets upload %s", g_big) == 0 && has(&t.out, "Dataset "), "the same file again");
+    CHECK(&t, run(&t, "datasets upload %s --images --format nmzd", g_big) == 1 && has(&t.err, "--images goes with CSV files"),
+          "--images is for a CSV");
     CHECK(&t, run(&t, "datasets list") == 0 && has(&t.out, "Datasets in"), "datasets list");
     /* jobs: detached, followed, stopped while followed (the job goes on), cancelled */
     CHECK(&t, run(&t, "train %s --epochs 10000 --lr 0.1 --target-loss 0 --detach", g_big) == 0 && has(&t.out, "detached"),

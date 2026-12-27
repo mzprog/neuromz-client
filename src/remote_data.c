@@ -798,11 +798,11 @@ int nmzci_remote_data(nmzci_state *st, const char *spec, int want_test, int kind
     return put_dataset(st, spec, NULL, (kind & DATA_SEQUENCE) && !nmzci_is_csv(spec) ? "text" : nmzci_is_nmzd(spec) ? "nmzd" : "csv", NULL, out, n);
 }
 
-/* datasets upload: one file as a dataset, no job; format NULL = from the file; with an image model (-m NAME) a
- * CSV goes with its images, as its train would send it */
-int nmzci_remote_put_data(nmzci_state *st, const char *file, const char *format, char *out, size_t n) {
+/* datasets upload: one file as a dataset, no job; format NULL = from the file; with an image model (-m NAME), or
+ * images (--images), a CSV goes with the images it names, as an image model's train would send it */
+int nmzci_remote_put_data(nmzci_state *st, const char *file, const char *format, int images, char *out, size_t n) {
     if (!nmzci_file_exists(file)) return nmzci_fail("no such file: %s", file);
-    if ((!format || !strcmp(format, "csv")) && nmzci_is_csv(file) && st->remote.model[0] && image_model(st))
+    if ((!format || !strcmp(format, "csv")) && nmzci_is_csv(file) && (images || (st->remote.model[0] && image_model(st))))
         return put_image_csv(st, file, out, n);
     return put_dataset(st, file, NULL, format ? format : nmzci_is_nmzd(file) ? "nmzd" : "csv", NULL, out, n);
 }
