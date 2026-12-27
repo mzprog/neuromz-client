@@ -419,6 +419,7 @@ void nmzci_print_importance(const nmz_importance *imp, const char *data) {
 typedef struct {
     double t0;
     int samples, groups, repeats, said;
+    nmzci_prog line; /* the progress: "pass 3 of 81", the part done, the time left */
 } imp_watch;
 
 /* a stop keeps the groups finished (NMZC_STOP_REPEATS: asked again, it does no more) */
@@ -426,7 +427,8 @@ static void imp_signal(int on) { nmzci_stoppable(NMZC_STOP_REPEATS, on, NULL); }
 
 static int imp_pass(int done, int total, void *user) {
     imp_watch *w = user;
-    if (done == 1 && !w->said) {
+    char what[48];
+    if (done == 1 && !w->said) { /* (a message: before the line) */
         double one = nmzci_now() - w->t0, all = one * total;
         w->said = 1;
         if (all >= 2.0)
@@ -434,6 +436,8 @@ static int imp_pass(int done, int total, void *user) {
                             "base); Ctrl-C keeps the groups finished by then\n",
                     CLI_DUR(all), total, w->samples, w->groups, w->repeats);
     }
+    snprintf(what, sizeof what, "pass %d of %d", done, total);
+    nmzci_prog_part(&w->line, what, total > 0 ? (double)done / total : 0);
     return nmzci_stopped();
 }
 
@@ -498,10 +502,12 @@ static int show_importance(nmzci_state *st, int argc, char **argv) {
         w.samples = io.sample > 0 ? io.sample : io.limit > 0 && io.limit < ds->n_samples ? io.limit : ds->n_samples;
         w.groups = set->n_groups;
         w.repeats = io.repeats;
+        nmzci_prog_init(&w.line, 0, 1, 0, 0, 0);
         io.on_pass = imp_pass;
         io.user = &w;
         imp_signal(1);
         s = nmz_net_importance_set(st->net, ds, set, &io, &imp); /* the handler stays until the ranking is out */
+        nmzci_prog_end(&w.line);
         if (s != NMZ_OK) {
             lib_fail("show importance");
             goto out;

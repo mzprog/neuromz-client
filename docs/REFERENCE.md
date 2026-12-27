@@ -19,7 +19,7 @@ outside it. Strings are UTF-8.
 | `write(user, stream, text, n)` | what a command prints, as it prints it: `NMZC_OUT` (its output), `NMZC_ERR` (`error:`, `hint:`, `note:`, `warning:` lines), `NMZC_TRACE` (`NEUROMZ_TIMING` lines, never in a result). Without it the text goes nowhere; the result still has it |
 | `flush(user, stream)` | a piece of output that belongs together has ended (a terminal flushes) |
 | `event(user, ev)` | progress, stoppable work, a command's result (below) |
-| `stop(user)` | polled by long work: non-zero asks it to stop, as `nmzc_request_stop` |
+| `stop(user)` | polled by long work between its pieces (epochs, tokens, a file's parts): non-zero asks it to stop, as `nmzc_request_stop`; a wait for the server (a job followed or waited for) is broken off only by `nmzc_request_stop`, from another thread |
 | `read_line(user)` | the next line of input (`chat`, `predict --rows -`): malloc'd, no newline; NULL at its end |
 | `read_secret(user, prompt, out, n)` | a password (signing in on a terminal, `--password-stdin`, `user passwd`): 0 when `out` has it |
 | `getenv(user, name)` | the environment the commands see (`NEUROMZ_CLIENT_CONFIG`, `HOME`, a profile's `password_env`, ...); NULL = not set. Without it: the process's environment |
@@ -70,6 +70,7 @@ wrong, 130 stopped while following a server's job (the job goes on).
 | `NMZC_EVENT_STOPPABLE` | stoppable work begins (`on` = 1) or ends (0); `stop` says what a stop does; with `NMZC_STOP_DETACH`, `message` is the line to show when the program stops there |
 | `NMZC_EVENT_STEP` | a command ended: `step_json` is its result |
 | `NMZC_EVENT_TURN` | a chat's answer begins (`on` = 1), after the agent's prefix, or ends (0; `stop` = 1: it failed, an error follows) |
+| `NMZC_EVENT_JOB` | a server's job that the command follows or waits for is in another state: `job`, `state`, `waiting` (below) |
 
 What a stop does (`stop`): `NMZC_STOP_TRAIN` training ends after its mini-batch with the model as it
 is; `NMZC_STOP_GENERATE` a generation ends with what it made; `NMZC_STOP_REPEATS` importance ends
@@ -81,7 +82,8 @@ forgotten when it begins.
 `NMZC_PROGRESS_CLEAR` the line is done with), `now` (worth showing at once), `epoch`, `max_epochs`,
 `fraction` (0..1, never back), `phase` (`training 45%`, `validating 45%`, ...), `lead` (a plan's
 `stage 6/87  `), `text` and `timed` (TEXT), `loss`, `val` (NaN: none), `elapsed`, `left` (-1: not
-known), `after` (a plan's stages after this one, -1: none). The pointers are valid during the call.
+known), `after` (a plan's stages after this one, -1: none). The pointers are valid during the call. Work that
+is not by epochs (`show importance`) has `epoch` 0 and its phase as `pass 3 of 81`.
 
 `NMZC_PROGRESS_BYTES` is a file on its way, whatever `nmzc_options.progress` says: `transfer`
 (`NMZC_TRANSFER_READING` read for its SHA-256, `SENDING`, `RECEIVING`), `done` and `size` (its bytes so far, from
@@ -89,6 +91,12 @@ where a resumed transfer began, and in all; 0: not known), `file`, `elapsed`. A 
 during a sending or a receiving breaks it off (the command fails with `the upload of FILE was stopped`, and the
 same command goes on from what arrived, where the server can: an upload is broken off by closing the connection, so
 that the server keeps what it received, where an ABORT would tell it the upload is given up); `nmzc_request_stop` does not, as a terminal's Ctrl-C ends the program.
+
+`NMZC_EVENT_JOB` is a server's job that the command follows (`train`, a job's `predict` or `test`, `jobs wait`) or
+waits for (`--detach`, a plan's stages) in another state than the last one told: `job` (its id), `state` and `waiting`
+(why it waits, the server's words or `after ID`; NULL when it does not say). It comes once for each state, whatever
+`nmzc_options.progress` says and while the command's own output is quiet, so a program can say in its own words that
+a job waits for its turn.
 
 ## Helpers
 

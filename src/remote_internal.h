@@ -37,6 +37,7 @@ typedef struct follow {
     int n_auc;
     long long batch, accumulate; /* the result's mini-batch and mini-batches an update */
     const char *sample;          /* train --sample: its prime (its texts come as "sample" events) */
+    const char *job;             /* its id (NMZC_EVENT_JOB) */
 } follow;
 
 /* functions of remote.c shared between its files */

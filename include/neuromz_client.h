@@ -49,6 +49,10 @@ typedef struct nmzc_ctx nmzc_ctx;
 #define NMZC_EVENT_STEP 3      /* a command ended: its result object (step_json) */
 #define NMZC_EVENT_TURN 4      /* a chat's answer begins (on = 1), after the agent's prefix, or ends (on = 0; stop = 1:
                                 * it failed, and an error follows) */
+#define NMZC_EVENT_JOB 5       /* a server's job that the command follows or waits for is in another state: job, state
+                                * ("queued", "held", "preparing", "running", "succeeded", ...) and waiting (why it
+                                * waits: the server's words, or "after ID"; NULL: it does not say). These come
+                                * whatever options.progress says, and while the command's output is quiet */
 
 /* what a progress event says */
 #define NMZC_PROGRESS_LINE 1  /* where the run is: epoch, part done, phase, losses, times */
@@ -96,6 +100,7 @@ typedef struct nmzc_event {
     int on, stop;            /* NMZC_EVENT_STOPPABLE: begins/ends, NMZC_STOP_* */
     const char *message;     /* NMZC_STOP_DETACH: the line to show when the program is stopped there */
     const char *step_json;   /* NMZC_EVENT_STEP: the result object */
+    const char *job, *state, *waiting; /* NMZC_EVENT_JOB */
 } nmzc_event;
 
 /* ------------------------------------------------------------ the context */
@@ -107,7 +112,9 @@ typedef struct nmzc_callbacks {
     /* the end of a piece of output that belongs together (a line before a pause): a terminal flushes */
     void (*flush)(void *user, int stream);
     void (*event)(void *user, const nmzc_event *ev);
-    /* polled by long work: non-zero = stop (as nmzc_request_stop) */
+    /* polled by long work between its pieces (epochs, tokens, the parts of a file on its way): non-zero = stop (as
+     * nmzc_request_stop). A wait for the server (a job followed or waited for, an answer) is not broken off by it:
+     * nmzc_request_stop from another thread does that */
     int (*stop)(void *user);
     /* the next line of the user's input (chat, `predict --rows -`): malloc'd, without its newline; NULL at its end */
     char *(*read_line)(void *user);

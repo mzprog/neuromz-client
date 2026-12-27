@@ -981,9 +981,9 @@ int nmzci_fetch_values(nmzci_state *st, const int *layers, int n_layers, int max
 }
 
 /* --json: a value of a server's answer as it is (lists, settings, progress), its keys kept */
+/* (into the step also without --json, as every field: a program reads it from NMZC_EVENT_STEP) */
 void nmzci_remote_json_val(const char *k, const nmzp_val *v) {
     size_t i;
-    if (!nmzci_json_enabled()) return;
     if (!v || v->type == NMZP_NIL) {
         nmzci_json_null(k);
         return;

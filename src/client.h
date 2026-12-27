@@ -427,6 +427,8 @@ void nmzci_prog_init(nmzci_prog *p, int max_epochs, int every, int has_val, int 
 void nmzci_prog_batch(nmzci_prog *p, long epoch, long batch, long n_batches);
 /* the passes after an epoch's mini-batches: WHAT (evaluating, validating) done of total samples, or saving (total 0) */
 void nmzci_prog_phase(nmzci_prog *p, long epoch, const char *what, long long done, long long total);
+/* work that is not by epochs (a ranking's passes): what it is at, and the part F of it done (never back) */
+void nmzci_prog_part(nmzci_prog *p, const char *what, double f);
 void nmzci_prog_epoch(nmzci_prog *p, const nmz_epoch_info *info);
 /* the line as TEXT (a server's job that waits, prepares, or counts rows or passes), with the time since t0 if
  * timed */

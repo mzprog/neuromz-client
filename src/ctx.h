@@ -65,6 +65,7 @@ struct nmzc_ctx {
     /* remote.c */
     int gpu_driver_noted;
     char detach_msg[300];
+    char job_told[32], job_state_told[24]; /* the last NMZC_EVENT_JOB */
     /* remote_config.c */
     char conf_kernels[16], conf_gpu_driver[16], conf_cudnn_path[1024], conf_compress[8], conf_compress_level[8];
     char conf_cuda_module[1024];
@@ -123,6 +124,10 @@ void nmzci_transfer_end(void);
 int nmzci_transfer_stopped(const char **what, const char **file);
 /* a chat's answer begins or ends (NMZC_EVENT_TURN), failed or not */
 void nmzci_turn(int on, int failed);
+/* a followed job's state (NMZC_EVENT_JOB), told when it is another than the last one told of that job */
+void nmzci_job_state(const char *job, const char *state, const char *waiting);
+/* no state of this job was told yet, and a program listens to events (else there is no need to ask for one) */
+int nmzci_job_state_wanted(const char *job);
 /* how the message of a stop begins: "Stopped (Ctrl-C)", or with the caller's name for what stops ("": "Stopped") */
 const char *nmzci_stopped_by(void);
 /* the caller's options: a profile's password key is taken; the password it gave ("" = none) */

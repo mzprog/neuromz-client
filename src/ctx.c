@@ -197,6 +197,7 @@ void nmzci_capture_begin(int json) {
     c->recording = 1;
     memset(&c->failure, 0, sizeof c->failure); /* (of this command) */
     c->transfer_stopped = 0;
+    c->job_told[0] = c->job_state_told[0] = '\0';
 }
 
 void nmzci_capture_end(char **out_text, char **err_text) {
@@ -792,6 +793,22 @@ int nmzci_transfer_stopped(const char **what, const char **file) {
 }
 
 void nmzci_transfer_end(void) { CX->transfer = 0; }
+
+void nmzci_job_state(const char *job, const char *state, const char *waiting) {
+    nmzc_ctx *c = CX;
+    nmzc_event ev;
+    if (!job || !state || !c->cb.event || (!strcmp(c->job_told, job) && !strcmp(c->job_state_told, state))) return;
+    snprintf(c->job_told, sizeof c->job_told, "%s", job);
+    snprintf(c->job_state_told, sizeof c->job_state_told, "%s", state);
+    memset(&ev, 0, sizeof ev);
+    ev.kind = NMZC_EVENT_JOB;
+    ev.job = job;
+    ev.state = state;
+    ev.waiting = waiting;
+    c->cb.event(c->cb.user, &ev);
+}
+
+int nmzci_job_state_wanted(const char *job) { return CX->cb.event && job && strcmp(CX->job_told, job) != 0; }
 
 void nmzci_turn(int on, int failed) {
     nmzc_ctx *c = CX;

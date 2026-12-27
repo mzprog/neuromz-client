@@ -416,6 +416,8 @@ static void prog_train(nmzci_prog *p, long epoch, const nmzp_val *m) {
     }
 }
 
+static void tell_job_state(const char *jid, const nmzp_val *v);
+
 static int on_event(void *user, const char *event, long long seq, const nmzp_val *j) {
     follow *s = (follow *)user;
     (void)seq;
@@ -427,6 +429,7 @@ static int on_event(void *user, const char *event, long long seq, const nmzp_val
     }
     if (!strcmp(event, "end")) {
         const nmzp_val *res = nmzp_get(j, "result"), *err = nmzp_get(j, "error");
+        tell_job_state(s->job, j);
         snprintf(s->state, sizeof s->state, "%s", nmzp_get_str(j, "state") ? nmzp_get_str(j, "state") : "?");
         snprintf(s->out, sizeof s->out, "%s", nmzp_get_str(j, "output_model") ? nmzp_get_str(j, "output_model") : "");
         snprintf(s->err_name, sizeof s->err_name, "%s", nmzp_get_str(err, "name") ? nmzp_get_str(err, "name") : "");
@@ -471,6 +474,7 @@ static int on_event(void *user, const char *event, long long seq, const nmzp_val
     }
     if (!strcmp(event, "state")) {
         const char *state = nmzp_get_str(j, "state"), *cfg = nmzp_get_str(j, "config");
+        tell_job_state(s->job, j);
         if (state && !strcmp(state, "preparing") && !s->quiet && nmzci_verbose()) {
             nmzci_printf("  preparing: reading the model and the data\n");
         } else if (state && !strcmp(state, "running") && !s->quiet) {
@@ -812,6 +816,14 @@ static int job_ended(const char *state) {
            !strcmp(state, "interrupted");
 }
 
+/* a job's state, from its status or an event of it, to the program (NMZC_EVENT_JOB) */
+static void tell_job_state(const char *jid, const nmzp_val *v) {
+    char after[48] = "";
+    const char *waiting = nmzp_get_str(v, "waiting");
+    if (!waiting && nmzp_get_str(v, "after")) snprintf(after, sizeof after, "after %.30s", nmzp_get_str(v, "after"));
+    nmzci_job_state(jid, nmzp_get_str(v, "state"), waiting ? waiting : after[0] ? after : NULL);
+}
+
 /* the progress line from a job's status, for every job type: while it waits, its state and why; while it
  * prepares, the time so far; a train's epoch, how far into it, its loss and validation loss; a predict's rows
  * and an importance's passes; and the job's time (the server's, so it is right however late the program came) */
@@ -873,6 +885,7 @@ static int watch_job(nmzci_state *st, const char *jid) {
         if ((stopped = nmzci_stopped()) != 0 || job_status(st, jid, &rp)) break;
         state = nmzp_get_str(rp.v, "state");
         ended = !state || job_ended(state);
+        tell_job_state(jid, rp.v);
         if (!ended) draw_status(&line, rp.v);
         nmzci_reply_free(&rp);
         if (ended) break;
@@ -901,6 +914,7 @@ static int print_detached(nmzci_state *st, const char *jid, const char *what, in
         if (nmzci_stopped() || job_status(st, jid, &rp)) break; /* the job was accepted; what it does now `jobs show` tells */
         s = nmzp_get_str(rp.v, "state");
         waiting = nmzp_get_str(rp.v, "waiting");
+        tell_job_state(jid, rp.v);
         snprintf(state, sizeof state, "%s", s ? s : "queued");
         why[0] = '\0';
         if (nmzp_get_str(rp.v, "after")) snprintf(why, sizeof why, " (after %s)", nmzp_get_str(rp.v, "after"));
@@ -946,6 +960,12 @@ static int follow_job(nmzci_state *st, const char *jid, follow *s) {
     nmzp_mw_end_map(&r.w);
     nmzci_timing("%s: subscribed", r.op);
     if (!s->line.t0) nmzci_prog_init(&s->line, s->max_epochs, s->every, s->has_val, s->ce, s->quiet);
+    s->job = jid;
+    if (nmzci_job_state_wanted(jid)) { /* its state now: a subscription tells only what changes */
+        reply now;
+        if (!job_status(st, jid, &now)) tell_job_state(jid, now.v);
+        nmzci_reply_free(&now);
+    }
     detach_begin(st, jid);
     st2 = nmzp_call_events(nmzci_remote_client(st), &r.b, NULL, on_event, s, &e);
     detach_end(st);
@@ -997,6 +1017,7 @@ int nmzci_predict_job(nmzci_state *st, const char *ds, const nmzci_data_opts *d,
         return rc;
     }
     snprintf(jid, sizeof jid, "%s", nmzp_get_str(rp.v, "id") ? nmzp_get_str(rp.v, "id") : "");
+    tell_job_state(jid, rp.v); /* (the first: a subscription tells only what changes) */
     nmzci_reply_free(&rp);
     memset(s, 0, sizeof *s);
     s->quiet = 1;
@@ -1417,6 +1438,7 @@ static int r_train(nmzci_state *st, int argc, char **argv) {
                  n == 1 && nmzp_get_str(nmzp_at(jv, 0), "id") ? nmzp_get_str(nmzp_at(jv, 0), "id") : "");
     } else {
         snprintf(jid, sizeof jid, "%s", nmzp_get_str(rp.v, "id") ? nmzp_get_str(rp.v, "id") : "");
+        tell_job_state(jid, rp.v); /* (the first: a subscription tells only what changes) */
     }
     nmzci_reply_free(&rp);
     if (as) { /* the copy is the current model from now on: it is the one trained */
@@ -1442,6 +1464,7 @@ static int r_train(nmzci_state *st, int argc, char **argv) {
     s.every = every > 0 ? (int)every : 1;
     s.quiet = quiet;
     s.sample = sample;
+    s.job = jid;
     s.t0 = nmzci_now();
     s.loss = s.acc = s.vloss = s.vacc = s.psnr = s.vpsnr = NAN;
     nmzci_prog_init(&s.line, 0, s.every, 0, ce, quiet);
@@ -2829,6 +2852,7 @@ static int wait_model(nmzci_state *st, const char *model) {
             if (nmzci_stopped() || job_status(st, sj[i].id, &sr)) break;
             state = nmzp_get_str(sr.v, "state");
             ended = !state || job_ended(state);
+            tell_job_state(sj[i].id, sr.v);
             if (!ended && line.tty) {
                 double per = nsum ? sum / nsum : line.frac >= 0.01 ? (nmzci_now() - line.t0) / line.frac : -1;
                 line.after = per >= 0 ? per * (double)(total - sj[i].k) : -1;

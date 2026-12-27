@@ -137,6 +137,13 @@ void nmzci_prog_phase(nmzci_prog *p, long epoch, const char *what, long long don
     prog_draw(p, strncmp(was, p->phase, strlen(what)) != 0); /* a new phase: drawn at once */
 }
 
+void nmzci_prog_part(nmzci_prog *p, const char *what, double f) {
+    const int first = !p->drawn;
+    if (f > p->frac) p->frac = f > 1 ? 1 : f;
+    snprintf(p->phase, sizeof p->phase, "%s", what);
+    prog_draw(p, first);
+}
+
 void nmzci_prog_epoch(nmzci_prog *p, const nmz_epoch_info *info) {
     if (info->epoch < p->epoch) return; /* (replayed) */
     prog_at(p, info->epoch, 1);

@@ -63,6 +63,7 @@ typedef struct tc {
     const char *env_name[8], *env_val[8];
     int n_env;
     int progress[4]; /* events by kind: [NMZC_PROGRESS_LINE], [TEXT], [CLEAR] */
+    char last_phase[64]; /* the last line's phase */
     int last_progress;
     double last_frac;
     int frac_back;  /* the fraction went back */
@@ -78,6 +79,8 @@ typedef struct tc {
     int stop_on_send;       /* the stop callback says stop once bytes are sent: at this many pieces read to send */
     int send_polls;         /* (the pieces read to send so far) */
     int turns[3];           /* NMZC_EVENT_TURN: [0] ended, [1] began, [2] failed */
+    int job_events;         /* NMZC_EVENT_JOB: how many, and the last one's */
+    char job_seen[32], job_state[24];
     int next_line;
     nmzc_ctx *ctx;
 } tc;
@@ -124,6 +127,7 @@ static void on_event(void *user, const nmzc_event *ev) {
         if (p->what == NMZC_PROGRESS_LINE) {
             if (p->fraction + 1e-12 < t->last_frac) t->frac_back = 1;
             t->last_frac = p->fraction;
+            snprintf(t->last_phase, sizeof t->last_phase, "%s", p->phase ? p->phase : "");
         }
     } else if (ev->kind == NMZC_EVENT_STOPPABLE && ev->stop >= 0 && ev->stop < 8) {
         if (ev->on) t->stoppable_on[ev->stop]++;
@@ -133,6 +137,11 @@ static void on_event(void *user, const nmzc_event *ev) {
         t->steps++;
     else if (ev->kind == NMZC_EVENT_TURN)
         t->turns[ev->on ? 1 : ev->stop ? 2 : 0]++;
+    else if (ev->kind == NMZC_EVENT_JOB) {
+        t->job_events++;
+        snprintf(t->job_seen, sizeof t->job_seen, "%s", ev->job ? ev->job : "");
+        snprintf(t->job_state, sizeof t->job_state, "%s", ev->state ? ev->state : "");
+    }
 }
 
 static int on_stop(void *user) {
@@ -420,6 +429,13 @@ static void test_progress_and_stop(void) {
     CHECK(&t, !t.frac_back && t.last_frac > 0.5, "the fraction never goes back (last %.3f)", t.last_frac);
     CHECK(&t, !strchr(buf_s(&t.out), '\r'), "no line drawing in the output");
     CHECK(&t, t.stoppable_on[NMZC_STOP_TRAIN] == 1 && t.stoppable_off[NMZC_STOP_TRAIN] == 1, "training is stoppable");
+    /* a ranking's line: its passes */
+    memset(t.progress, 0, sizeof t.progress);
+    t.last_frac = 0;
+    CHECK(&t, run(&t, "show importance --data %s --repeats 3", g_big) == 0, "importance with progress");
+    CHECK(&t, t.progress[NMZC_PROGRESS_LINE] > 0 && !strncmp(t.last_phase, "pass ", 5) && strstr(t.last_phase, " of "),
+          "its passes, as progress lines (%d, the last: %s)", t.progress[NMZC_PROGRESS_LINE], t.last_phase);
+    CHECK(&t, !t.frac_back && t.last_progress == NMZC_PROGRESS_CLEAR, "the fraction never goes back, the line is cleared");
 
     /* stopped by the stop callback once progress came */
     t.stop_after_events = 2;
@@ -694,7 +710,10 @@ static void test_server_tokens(void) {
     CHECK(&t, run(&t, "new 2 4 1 --name ct-xor --seed 1") == 0 && has(&t.out, "17 parameters"), "new on the server");
     nmzc_session_get(t.ctx, &ss);
     CHECK(&t, !strcmp(ss.model, "ct-xor"), "the current model is the server's: %s", ss.model);
+    t.job_events = 0;
     CHECK(&t, run(&t, "train %s --lr 0.5", g_xor) == 0 && has(&t.out, "Converged"), "train on the server (an upload)");
+    CHECK(&t, t.job_events >= 2 && t.job_seen[0] == 'j' && !strcmp(t.job_state, "succeeded"),
+          "its job's states, told (%d, the last: %s %s)", t.job_events, t.job_seen, t.job_state);
     CHECK(&t, run(&t, "test %s", g_xor) == 0 && has(&t.out, "accuracy 100.0%"), "test on the server");
     CHECK(&t, run(&t, "predict 1 0") == 0 && t.out.n > 0, "predict on the server");
     CHECK(&t, run(&t, "models list") == 0 && has(&t.out, "ct-xor"), "models list");
