@@ -102,6 +102,14 @@ const char *nmzci_with_files(const char *msg, char *buf, size_t n) {
 
 /* an error answer, printed with where it came from; returns 1 */
 int nmzci_server_error(nmzci_state *st, const reply *rp) {
+    const char *what, *file;
+    if (nmzci_transfer_stopped(&what, &file)) { /* the caller stopped a file on its way: not the server's error */
+        nmzci_eprintf("error: the %s of %s was stopped\n", what, file);
+        if (!strcmp(what, "upload") || nmzp_client_has(nmzci_remote_client(st), "download-resume"))
+            nmzci_eprintf("  (the same command goes on from what %s)\n",
+                          strcmp(what, "upload") ? "arrived" : "the server received, within 24 hours");
+        return 1;
+    }
     if (rp->status < 0 && rp->e.code <= 0 && st->remote.no_login) return 1; /* the missing password: said already */
     if (rp->status < 0 && rp->e.code <= 0) { /* no connection: the reason is in the message */
         nmzci_eprintf("error: %s: %s\n", nmzci_remote_where(st), rp->e.message);
@@ -112,6 +120,7 @@ int nmzci_server_error(nmzci_state *st, const reply *rp) {
     }
     {
         char named[1600];
+        nmzci_note_failure(rp->e.code, rp->e.name, rp->e.message, rp->e.job, rp->e.retry_after_s);
         nmzci_eprintf("error: %s: %s: %s\n", nmzci_remote_where(st), rp->e.name, nmzci_with_files(rp->e.message, named, sizeof named));
     }
     if (rp->e.job[0]) nmzci_eprintf("  (job %s: `jobs show %s` tells what became of it)\n", rp->e.job, rp->e.job);
@@ -158,6 +167,7 @@ int nmzci_upload(nmzci_state *st, req *r, const void *data, size_t n, reply *rp)
 
 long nmzci_file_read(void *user, void *buf, size_t max) {
     size_t k = fread(buf, 1, max, (FILE *)user);
+    if (k && nmzci_transfer_add((long long)k)) return -1; /* (the caller stops it) */
     return k ? (long)k : (ferror((FILE *)user) ? -1 : 0);
 }
 
@@ -188,6 +198,7 @@ static long piece_read(void *user, void *buf, size_t max) {
     k = fread(buf, 1, max, p->f);
     if (k == 0) return ferror(p->f) ? -1 : 0;
     p->left -= (long long)k;
+    if (nmzci_transfer_add((long long)k)) return -1; /* (the caller stops it: it resumes from what arrived) */
     return (long)k;
 }
 
@@ -223,6 +234,7 @@ static int upload_dataset(nmzci_state *st, const char *name, const char *format,
     nmzp_mw_kint(&r.w, "size", total);
     nmzp_mw_end_map(&r.w);
     nmzci_timing("%s: request built", r.op);
+    nmzci_transfer_begin(NMZC_TRANSFER_SENDING, file, total, offset);
     if (!c) {
         rp->status = -1;
     } else if (zstd) {
@@ -232,10 +244,17 @@ static int upload_dataset(nmzci_state *st, const char *name, const char *format,
         rp->status = nmzp_call_upload(c, &r.b, (uint64_t)(total - offset), piece_read, &in, &rp->v, &rp->e);
         *wire = rp->status == 0 ? (uint64_t)(total - offset) : 0;
     }
+    nmzci_transfer_end();
     fclose(in.f);
     nmzp_buf_free(&r.b);
     nmzci_timing("%s: %.1f MiB sent%s, answered", r.op, (double)(total - offset) / 1048576.0, zstd ? " (zstd)" : "");
     return rp->status;
+}
+
+/* into a buffer, counted when a file is on its way (nmzci_transfer_begin) */
+static int counted_write(void *user, const void *p, size_t n) {
+    if (nmzp_write_to_buf(user, p, n)) return -1;
+    return nmzci_transfer_add((long long)n) ? -1 : 0;
 }
 
 /* a download (a model file, a trace) into out; rp->v = its head */
@@ -244,7 +263,7 @@ int nmzci_remote_download(nmzci_state *st, req *r, nmzp_buf *out, reply *rp) {
     memset(rp, 0, sizeof *rp);
     nmzp_mw_end_map(&r->w);
     nmzci_timing("%s: request built", r->op);
-    rp->status = c ? nmzp_call_download(c, &r->b, &rp->v, nmzp_write_to_buf, out, &rp->e) : -1;
+    rp->status = c ? nmzp_call_download(c, &r->b, &rp->v, counted_write, out, &rp->e) : -1;
     nmzp_buf_free(&r->b);
     nmzci_timing("%s: %.1f MiB received", r->op, (double)out->len / 1048576.0);
     return rp->status;
@@ -382,10 +401,13 @@ int nmzci_remote_file_sha256(const char *file, char hex[65]) {
         return 1;
     }
     nmzp_sha256_init(&sh);
+    nmzci_transfer_begin(NMZC_TRANSFER_READING, file, stamped ? fsize : 0, 0);
     while ((got = fread(buf, 1, sizeof buf, f)) > 0) {
         nmzp_sha256_update(&sh, buf, got);
         len += (long long)got;
+        nmzci_transfer_add((long long)got); /* (how far it is; reading is not stopped) */
     }
+    nmzci_transfer_end();
     fclose(f);
     nmzp_sha256_final(&sh, d);
     nmzp_hex(d, 32, hex);

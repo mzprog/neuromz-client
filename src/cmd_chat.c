@@ -249,6 +249,7 @@ int cmd_chat(nmzci_state *st, int argc, char **argv) {
         memset(&a, 0, sizeof a);
         nmzci_fputs_out(f.agent); /* the answer follows as it is generated */
         nmzci_flush(NMZC_OUT);
+        nmzci_turn(1, 0);
         if (remote) {
             failed = nmzci_remote_chat_turn(st, sid, &g, &a, &reused);
         } else {
@@ -259,6 +260,7 @@ int cmd_chat(nmzci_state *st, int argc, char **argv) {
             free(out);
             reused = nmz_gen_session_reused(st->gen);
             if (failed) { /* a character the model does not know, say */
+                nmzci_turn(0, 1);
                 nmzci_printf("\n");
                 nmzci_flush(NMZC_OUT); /* the answer's line ends before the message */
                 nmzci_lib_fail("chat");
@@ -266,6 +268,7 @@ int cmd_chat(nmzci_state *st, int argc, char **argv) {
         }
         free(a.held);
         if (failed || a.oom) {
+            if (remote || !failed) nmzci_turn(0, 1);
             if (!failed) nmzci_fail("out of memory%s", NULL);
             free(a.text);
             free(prompt);
@@ -274,6 +277,7 @@ int cmd_chat(nmzci_state *st, int argc, char **argv) {
             if (n_say || !st->interactive) break;
             continue;
         }
+        nmzci_turn(0, 0);
         nmzci_printf("\n");
         nmzci_flush(NMZC_OUT);
         if (!a.text) a.text = nmzci_strdup("");

@@ -358,12 +358,12 @@ static int stopped_by_ctrl_c(nmzci_state *st, long steps, int n_batches, int bes
         nmzci_set_path(st, st->output);
         st->dirty = 0;
         st->output = NULL; /* (saved) */
-        nmzci_printf("Stopped (Ctrl-C) %s: the model as it is saved to %s\n", where, st->path);
+        nmzci_printf("%s %s: the model as it is saved to %s\n", nmzci_stopped_by(), where, st->path);
         nmzci_json_file(st->path);
     } else if (st->oneshot) {
-        nmzci_printf("Stopped (Ctrl-C) %s: the model as it is, not saved (no -o FILE)\n", where);
+        nmzci_printf("%s %s: the model as it is, not saved (no -o FILE)\n", nmzci_stopped_by(), where);
     } else {
-        nmzci_printf("Stopped (Ctrl-C) %s: the model as it is, in this session (`save FILE` keeps it)\n", where);
+        nmzci_printf("%s %s: the model as it is, in this session (`save FILE` keeps it)\n", nmzci_stopped_by(), where);
     }
     return 0;
 }
@@ -1039,6 +1039,11 @@ int cmd_test(nmzci_state *st, int argc, char **argv) {
                 nmzci_printf("\n");
             }
             nmzci_json_end_arr();
+            if (n_cls == n_out) { /* the classes' names, in the order of the rows */
+                nmzci_json_begin_arr("classes");
+                for (c = 0; c < n_out; c++) nmzci_json_str(NULL, nmz_net_class_name(st->net, c));
+                nmzci_json_end_arr();
+            }
             free(xr);
         free(cm);
         }

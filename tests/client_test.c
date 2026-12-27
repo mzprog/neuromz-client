@@ -73,6 +73,10 @@ typedef struct tc {
     int stop_polls;
     const char *secret;     /* read_secret's answer */
     const char *const *lines; /* read_line's answers */
+    int bytes[4];           /* NMZC_PROGRESS_BYTES events by transfer: [NMZC_TRANSFER_READING], [SENDING], [RECEIVING] */
+    long long bytes_done, bytes_size; /* the last one's */
+    int stop_on_send;       /* the stop callback says stop once bytes are sent */
+    int turns[3];           /* NMZC_EVENT_TURN: [0] ended, [1] began, [2] failed */
     int next_line;
     nmzc_ctx *ctx;
 } tc;
@@ -109,6 +113,12 @@ static void on_event(void *user, const nmzc_event *ev) {
     if (ev->kind == NMZC_EVENT_PROGRESS) {
         const nmzc_progress *p = ev->progress;
         if (p->what >= 1 && p->what <= 3) t->progress[p->what]++;
+        if (p->what == NMZC_PROGRESS_BYTES && p->transfer >= 1 && p->transfer <= 3) {
+            t->bytes[p->transfer]++;
+            t->bytes_done = p->done;
+            t->bytes_size = p->size;
+            return; /* (not a terminal's line) */
+        }
         t->last_progress = p->what;
         if (p->what == NMZC_PROGRESS_LINE) {
             if (p->fraction + 1e-12 < t->last_frac) t->frac_back = 1;
@@ -120,11 +130,14 @@ static void on_event(void *user, const nmzc_event *ev) {
         if (ev->on && ev->message) snprintf(t->detach_msg, sizeof t->detach_msg, "%s", ev->message);
     } else if (ev->kind == NMZC_EVENT_STEP)
         t->steps++;
+    else if (ev->kind == NMZC_EVENT_TURN)
+        t->turns[ev->on ? 1 : ev->stop ? 2 : 0]++;
 }
 
 static int on_stop(void *user) {
     tc *t = user;
     t->stop_polls++;
+    if (t->stop_on_send && t->bytes[NMZC_TRANSFER_SENDING] > 0) return 1;
     return t->stop_after_events > 0 && t->progress[NMZC_PROGRESS_LINE] + t->progress[NMZC_PROGRESS_TEXT] >= t->stop_after_events;
 }
 
@@ -161,6 +174,10 @@ static void tc_env(tc *t, const char *name, const char *val) {
     t->env_val[t->n_env++] = val;
 }
 
+/* the options of the contexts tc_init makes from now on */
+static const char *g_stop_name;
+static int g_password_in_config;
+
 /* a context with every callback; progress: progress events (a terminal's line) */
 static void tc_init(tc *t, const char *name, const char *dir, int progress) {
     nmzc_callbacks cb;
@@ -182,6 +199,8 @@ static void tc_init(tc *t, const char *name, const char *dir, int progress) {
     o.program_version = "1.0";
     o.program_build = "test";
     o.progress = progress;
+    o.stop_name = g_stop_name;
+    o.password_in_config = g_password_in_config;
     t->ctx = nmzc_create(&cb, &o);
     if (!t->ctx) abort();
 }
@@ -451,6 +470,49 @@ static void test_progress_and_stop(void) {
     nmzc_request_stop(t.ctx);
     CHECK(&t, run(&t, "train %s --epochs 3 --lr 0.1", g_xor) == 0 && !has(&t.out, "Stopped"), "an old stop is forgotten");
     tc_free(&t);
+
+    /* a program's own name for what stops the work, or none */
+    g_stop_name = "the Stop button";
+    tc_init(&t, "stop_name", g_dir, 1);
+    CHECK(&t, run(&t, "new 2 16 1 --seed 3") == 0, "new");
+    t.stop_after_events = 2;
+    CHECK(&t, run(&t, "train %s --epochs 100000 --lr 0.1 --target-loss 0", g_big) == 0 &&
+                  has(&t.out, "Stopped (the Stop button) ") && !has(&t.out, "Ctrl-C"),
+          "the stop, named");
+    tc_free(&t);
+    g_stop_name = "";
+    tc_init(&t, "stop_name none", g_dir, 1);
+    CHECK(&t, run(&t, "new 2 16 1 --seed 3") == 0, "new");
+    t.stop_after_events = 2;
+    CHECK(&t, run(&t, "train %s --epochs 100000 --lr 0.1 --target-loss 0", g_big) == 0 && has(&t.out, "Stopped after") &&
+                  !has(&t.out, "Stopped (") && !has(&t.out, "Ctrl-C"),
+          "the stop, unnamed");
+    tc_free(&t);
+    g_stop_name = NULL;
+}
+
+/* why a command failed, in parts; a chat's turns */
+static void test_failure_and_turns(void) {
+    tc t;
+    nmzc_failure f;
+    tc_init(&t, "failure", g_dir, 0);
+    nmzc_failure_get(t.ctx, &f);
+    CHECK(&t, !f.failed && !f.message[0], "no failure before a command");
+    CHECK(&t, run(&t, "new 2 4 1 --seed 1") == 0, "new");
+    CHECK(&t, run(&t, "train %s/no-such.csv --epochs 1", g_dir) != 0, "a missing file");
+    nmzc_failure_get(t.ctx, &f);
+    CHECK(&t, f.failed && !f.reached && strstr(f.message, "no-such.csv") && strncmp(f.message, "error", 5),
+          "its failure: %s", f.message);
+    CHECK(&t, run(&t, "predict 1 0") == 0, "predict");
+    nmzc_failure_get(t.ctx, &f);
+    CHECK(&t, !f.failed && !f.message[0], "a command that worked: no failure");
+    /* a chat: its answers begin and end */
+    CHECK(&t, run(&t, "new text 64 8:embed 8 96:out --length 4 --chat-user \"U: \" --chat-agent \"A: \" --seed 1") == 0,
+          "a chat model");
+    CHECK(&t, run(&t, "chat --say Hi --say Again --length 4 --seed 1") == 0 && has(&t.out, "A: "), "chat");
+    CHECK(&t, t.turns[1] == 2 && t.turns[0] == 2 && t.turns[2] == 0, "two turns began and ended (%d %d %d)", t.turns[1],
+          t.turns[0], t.turns[2]);
+    tc_free(&t);
 }
 
 /* one context per thread: the same commands give the same results at once */
@@ -636,6 +698,37 @@ static void test_server_tokens(void) {
     CHECK(&t, run(&t, "models delete ct-copy") == 0 && has(&t.out, "Deleted model ct-copy"), "models delete");
     /* datasets: a file is sent once */
     CHECK(&t, run(&t, "datasets upload %s", g_big) == 0 && has(&t.out, "Dataset "), "datasets upload");
+    CHECK(&t, t.bytes[NMZC_TRANSFER_READING] > 0 && t.bytes[NMZC_TRANSFER_SENDING] > 0 && t.bytes_size > 0 &&
+                  t.bytes_done == t.bytes_size,
+          "the upload's bytes: read %d, sent %d (%lld of %lld)", t.bytes[NMZC_TRANSFER_READING],
+          t.bytes[NMZC_TRANSFER_SENDING], t.bytes_done, t.bytes_size);
+    {
+        char other[1200];
+        nmzc_failure f;
+        path_in(other, sizeof other, g_dir, "other.csv");
+        write_big(other, 3000);
+        t.stop_on_send = 1;
+        CHECK(&t, run(&t, "datasets upload %s", other) == 1 && has(&t.err, "error: the upload of ") &&
+                      has(&t.err, " was stopped"),
+              "an upload stopped by the stop callback");
+        nmzc_failure_get(t.ctx, &f);
+        CHECK(&t, f.failed && !f.reached && strstr(f.message, "was stopped"), "its failure: %s", f.message);
+        t.stop_on_send = 0;
+        CHECK(&t, run(&t, "datasets upload %s", other) == 0 && has(&t.out, "Dataset "), "the same upload, not stopped");
+        CHECK(&t, run(&t, "models delete ct-none") == 1, "a model that is not there");
+        nmzc_failure_get(t.ctx, &f);
+        CHECK(&t, f.failed && f.reached && f.code > 0 && !strcmp(f.name, "not_found") && f.server_message[0] &&
+                      strstr(f.message, "not_found"),
+              "the server's failure: %d %s: %s", f.code, f.name, f.server_message);
+    }
+    {
+        char saved[1200];
+        path_in(saved, sizeof saved, g_dir, "saved.nmz");
+        memset(t.bytes, 0, sizeof t.bytes);
+        CHECK(&t, run(&t, "save %s", saved) == 0 && has(&t.out, "Saved model ct-xor"), "save");
+        CHECK(&t, t.bytes[NMZC_TRANSFER_RECEIVING] > 0 && t.bytes_size > 0 && t.bytes_done == t.bytes_size,
+              "the download's bytes: %d (%lld of %lld)", t.bytes[NMZC_TRANSFER_RECEIVING], t.bytes_done, t.bytes_size);
+    }
     CHECK(&t, run(&t, "datasets upload %s", g_big) == 0 && has(&t.out, "Dataset "), "the same file again");
     CHECK(&t, run(&t, "datasets list") == 0 && has(&t.out, "Datasets in"), "datasets list");
     /* jobs: detached, followed, stopped while followed (the job goes on), cancelled */
@@ -743,6 +836,47 @@ static void test_server_users(void) {
     CHECK(&a, run(&a, "grant root reader --project shared") == 0 && has(&a.out, "root is reader of project shared"), "grant");
     CHECK(&a, run(&a, "revoke root --project shared") == 0, "revoke");
     nmzc_finish(a.ctx, 0);
+    { /* alice's password as a program's dialog gives it; a profile's password key, where the program takes one */
+        tc b;
+        char conf2[2400];
+        tc_init(&b, "users given", dir, 0);
+        snprintf(b.conf, sizeof b.conf, "%.1000s/given.conf", dir);
+        snprintf(conf2, sizeof conf2, "[alice]\nhost = 127.0.0.1:%d\nuser = alice\npassword_env = CT_NONE\n", s.port);
+        write_file(b.conf, conf2);
+        chmod(b.conf, 0600);
+        tc_env(&b, "CT_NONE", "a wrong password");
+        nmzc_set_password(b.ctx, "alice password 1");
+        {
+            char *argv[] = {"client_test", "--profile", "alice", NULL};
+            int shell = 0;
+            CHECK(&b, nmzc_start(b.ctx, 3, argv, &shell) == 0, "a session with the given password");
+        }
+        CHECK(&b, run(&b, "show server") == 0 && has(&b.out, "You: alice"), "signed in with the given password");
+        tc_free(&b);
+        snprintf(conf2, sizeof conf2, "[alice]\nhost = 127.0.0.1:%d\nuser = alice\npassword = alice password 1\n", s.port);
+        tc_init(&b, "users key refused", dir, 0);
+        snprintf(b.conf, sizeof b.conf, "%.1000s/given.conf", dir);
+        write_file(b.conf, conf2);
+        chmod(b.conf, 0600);
+        {
+            char *argv[] = {"client_test", "--profile", "alice", NULL};
+            int shell = 0;
+            CHECK(&b, nmzc_start(b.ctx, 3, argv, &shell) != 0 && has(&b.err, "a password is never kept in client.conf"),
+                  "the password key, refused");
+        }
+        tc_free(&b);
+        g_password_in_config = 1;
+        tc_init(&b, "users key", dir, 0);
+        g_password_in_config = 0;
+        snprintf(b.conf, sizeof b.conf, "%.1000s/given.conf", dir);
+        {
+            char *argv[] = {"client_test", "--profile", "alice", NULL};
+            int shell = 0;
+            CHECK(&b, nmzc_start(b.ctx, 3, argv, &shell) == 0, "a session with the password key");
+        }
+        CHECK(&b, run(&b, "show server") == 0 && has(&b.out, "You: alice"), "signed in with the password key");
+        tc_free(&b);
+    }
     CHECK(&r, run(&r, "user delete alice") == 0 && has(&r.out, "Deleted user alice"), "user delete");
     nmzc_finish(r.ctx, 0);
     tc_free(&a);
@@ -777,6 +911,7 @@ int main(int argc, char **argv) {
     test_basics();
     test_models_local();
     test_progress_and_stop();
+    test_failure_and_turns();
     test_threads();
     if (g_server) {
         test_server_tokens();

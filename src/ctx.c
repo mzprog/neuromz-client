@@ -195,6 +195,8 @@ void nmzci_capture_begin(int json) {
     nmzci_sbuf_free(&c->rec_err);
     c->capturing = json != 0;
     c->recording = 1;
+    memset(&c->failure, 0, sizeof c->failure); /* (of this command) */
+    c->transfer_stopped = 0;
 }
 
 void nmzci_capture_end(char **out_text, char **err_text) {
@@ -205,6 +207,14 @@ void nmzci_capture_end(char **out_text, char **err_text) {
     } else {
         *out_text = NULL;
         *err_text = sbuf_take(&c->rec_err);
+    }
+    { /* its first error, for nmzc_failure_get */
+        const char *err = *err_text ? *err_text : "", *at = !strncmp(err, "error: ", 7) ? err : strstr(err, "\nerror: ");
+        if (at) {
+            at += *at == '\n' ? 8 : 7;
+            snprintf(c->failure.message, sizeof c->failure.message, "%.*s", (int)strcspn(at, "\n"), at);
+            c->failure.failed = 1;
+        }
     }
     c->capturing = c->recording = 0;
     nmzci_sbuf_free(&c->rec_err);
@@ -313,6 +323,8 @@ nmzc_ctx *nmzc_create(const nmzc_callbacks *cb, const nmzc_options *o) {
         c->stdout_terminal = o->stdout_terminal;
         c->stdin_terminal = o->stdin_terminal;
         c->progress = o->progress;
+        c->password_in_config = o->password_in_config;
+        c->stop_name = dup_str(o->stop_name);
     }
     c->jall_ok = 1;
     c->timing = -1;
@@ -352,6 +364,8 @@ void nmzc_destroy(nmzc_ctx *ctx) {
     free(ctx->program);
     free(ctx->program_version);
     free(ctx->program_build);
+    free(ctx->stop_name);
+    nmzc_set_password(ctx, NULL);
     NMZC_LEAVE();
     free(ctx);
 }
@@ -675,4 +689,107 @@ void nmzc_client_config_path(nmzc_ctx *ctx, char *out, size_t n) {
     NMZC_ENTER(ctx);
     if (nmzci_env_utf8("NEUROMZ_CLIENT_CONFIG", out, n)) nmzci_client_config_path(out, n);
     NMZC_LEAVE();
+}
+
+/* ------------------------------------------------------------ the caller's password, failures */
+
+void nmzc_set_password(nmzc_ctx *ctx, const char *password) {
+    if (!ctx) return;
+    if (ctx->password) { /* (wiped: it was typed) */
+        volatile char *p = ctx->password;
+        while (*p) *p++ = 0;
+        free(ctx->password);
+        ctx->password = NULL;
+    }
+    if (password && *password) ctx->password = dup_str(password);
+}
+
+int nmzci_password_in_config(void) { return CX->password_in_config; }
+const char *nmzci_given_password(void) { return CX->password ? CX->password : ""; }
+const char *nmzci_stopped_by(void) {
+    nmzc_ctx *c = CX;
+    if (!c->stop_name) return "Stopped (Ctrl-C)";
+    if (!*c->stop_name) return "Stopped";
+    snprintf(c->stopped_by, sizeof c->stopped_by, "Stopped (%.40s)", c->stop_name);
+    return c->stopped_by;
+}
+
+void nmzci_note_failure(int code, const char *name, const char *message, const char *job, long retry_after_s) {
+    nmzc_failure *f = &CX->failure;
+    f->failed = 1;
+    f->reached = 1;
+    f->code = code;
+    snprintf(f->name, sizeof f->name, "%s", name ? name : "");
+    snprintf(f->server_message, sizeof f->server_message, "%s", message ? message : "");
+    snprintf(f->job, sizeof f->job, "%s", job ? job : "");
+    f->retry_after_s = retry_after_s;
+}
+
+void nmzc_failure_get(const nmzc_ctx *ctx, nmzc_failure *f) {
+    memset(f, 0, sizeof *f);
+    if (ctx) *f = ctx->failure;
+}
+
+/* ------------------------------------------------------------ files on their way, a chat's turns */
+
+static void tell_transfer(nmzc_ctx *c, int now) {
+    nmzc_progress p;
+    double t = nmzci_now();
+    if (!now && t < c->transfer_told + 0.1) return; /* (ten a second at most) */
+    c->transfer_told = t;
+    memset(&p, 0, sizeof p);
+    p.what = NMZC_PROGRESS_BYTES;
+    p.now = now;
+    p.phase = p.lead = p.text = "";
+    p.loss = p.val = NAN;
+    p.left = p.after = -1;
+    p.transfer = c->transfer;
+    p.done = c->transfer_done;
+    p.size = c->transfer_size;
+    p.file = c->transfer_file;
+    p.elapsed = t - c->transfer_start;
+    nmzci_progress(&p);
+}
+
+void nmzci_transfer_begin(int transfer, const char *file, long long size, long long done) {
+    nmzc_ctx *c = CX;
+    c->transfer = transfer;
+    snprintf(c->transfer_file, sizeof c->transfer_file, "%s", file ? file : "");
+    c->transfer_size = size;
+    c->transfer_done = done;
+    c->transfer_start = nmzci_now();
+    tell_transfer(c, 1);
+}
+
+void nmzci_transfer_size(long long size) { CX->transfer_size = size; }
+
+int nmzci_transfer_add(long long n) {
+    nmzc_ctx *c = CX;
+    if (!c->transfer) return 0;
+    c->transfer_done += n;
+    tell_transfer(c, c->transfer_size > 0 && c->transfer_done >= c->transfer_size);
+    if (!c->cb.stop || !c->cb.stop(c->cb.user)) return 0; /* (not the flag: a terminal's Ctrl-C ends the program here) */
+    c->transfer_stopped = c->transfer;
+    return 1;
+}
+
+int nmzci_transfer_stopped(const char **what, const char **file) {
+    nmzc_ctx *c = CX;
+    if (!c->transfer_stopped) return 0;
+    *what = c->transfer_stopped == NMZC_TRANSFER_RECEIVING ? "download" : "upload";
+    *file = c->transfer_file;
+    return 1;
+}
+
+void nmzci_transfer_end(void) { CX->transfer = 0; }
+
+void nmzci_turn(int on, int failed) {
+    nmzc_ctx *c = CX;
+    nmzc_event ev;
+    if (!c->cb.event) return;
+    memset(&ev, 0, sizeof ev);
+    ev.kind = NMZC_EVENT_TURN;
+    ev.on = on;
+    ev.stop = failed;
+    c->cb.event(c->cb.user, &ev);
 }

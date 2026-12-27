@@ -212,7 +212,9 @@ static int r_load_file(nmzci_state *st, const char *file) {
         nmzp_mw_kstr(&r.w, "name", name);
         nmzp_mw_kstr(&r.w, "save", st->remote.save[0] ? st->remote.save : "server");
         nmzp_mw_kbool(&r.w, "overwrite", 1);
+        nmzci_transfer_begin(NMZC_TRANSFER_SENDING, file, n, 0);
         nmzci_upload_file(st, &r, in, n, &rp);
+        nmzci_transfer_end();
         fclose(in);
     }
     if (rp.status != 0) {
@@ -285,13 +287,16 @@ static int r_load(nmzci_state *st, int argc, char **argv) {
 typedef struct part_sink {
     FILE *f;
     long long n;
+    const reply *rp; /* its head, there before the first piece: the size of all of it */
 } part_sink;
 
 static int part_write(void *user, const void *p, size_t n) {
     part_sink *s = user;
+    long long size = 0;
     if (fwrite(p, 1, n, s->f) != n) return -1;
     s->n += (long long)n;
-    return 0;
+    if (s->rp && nmzp_get_int(s->rp->v, "size", &size)) nmzci_transfer_size(size);
+    return nmzci_transfer_add((long long)n) ? -1 : 0; /* (the caller stops it: the part stays, to go on from) */
 }
 
 /* the SHA-256 of a file as it is now, read whole (not through the hash cache: a part is rewritten within a
@@ -342,7 +347,10 @@ static int r_save(nmzci_state *st, int argc, char **argv) {
         if (sink.n) nmzp_mw_kint(&r.w, "offset", sink.n); /* the rest of what a download began */
         if (sink.n) nmzci_printf("(resuming the download of %s at %.1f MiB)\n", st->remote.model, sink.n / 1048576.0);
         nmzci_reply_free(&rp);
+        sink.rp = &rp;
+        nmzci_transfer_begin(NMZC_TRANSFER_RECEIVING, file, 0, sink.n);
         i = nmzci_remote_download_to(st, &r, part_write, &sink, &rp);
+        nmzci_transfer_end();
         if (fclose(sink.f)) i = -1;
         if (rp.v && nmzp_get_str(rp.v, "sha256")) snprintf(sha, sizeof sha, "%s", nmzp_get_str(rp.v, "sha256"));
         if (rp.v) nmzp_get_int(rp.v, "size", &size);
@@ -2129,7 +2137,9 @@ static int import_file(nmzci_state *st, const char *model, const nmz_import_file
         nmzp_mw_kint(&r.w, "size", *size); /* the whole file's; the stream is the bytes from offset */
         nmzp_mw_end_map(&r.w);
         memset(&rp, 0, sizeof rp);
+        nmzci_transfer_begin(NMZC_TRANSFER_SENDING, f->path, *size, have);
         rp.status = c ? nmzp_call_upload(c, &r.b, (uint64_t)(*size - have), nmzci_file_read, in, &rp.v, &rp.e) : -1;
+        nmzci_transfer_end();
         nmzp_buf_free(&r.b);
         fclose(in);
         if (rp.status == 0) {
@@ -2988,12 +2998,15 @@ int nmzci_remote_jobs_output(nmzci_state *st, const char *id, const char *path) 
     reply rp;
     nmzp_buf data;
     FILE *f;
-    int done = 0;
+    int done = 0, i;
     if (!importance_output(st, id, path, &done)) return done;
     nmzp_buf_init(&data);
     begin(&r, "jobs.output");
     nmzp_mw_kstr(&r.w, "id", id);
-    if (nmzci_remote_download(st, &r, &data, &rp) != 0) {
+    if (path && strcmp(path, "-")) nmzci_transfer_begin(NMZC_TRANSFER_RECEIVING, path, 0, 0);
+    i = nmzci_remote_download(st, &r, &data, &rp);
+    nmzci_transfer_end();
+    if (i != 0) {
         int rc = nmzci_server_error(st, &rp);
         nmzci_reply_free(&rp);
         nmzp_buf_free(&data);

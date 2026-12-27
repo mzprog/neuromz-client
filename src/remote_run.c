@@ -164,6 +164,22 @@ int nmzci_r_test(nmzci_state *st, int argc, char **argv) {
                 }
                 nmzci_printf("\n");
             }
+            nmzci_json_begin_arr("confusion"); /* as a test here gives it */
+            for (ri = 0; ri < k; ri++) {
+                nmzci_json_begin_arr(NULL);
+                for (c = 0; c < k; c++) {
+                    long long v = 0;
+                    nmzp_int(nmzp_at(nmzp_at(cm, ri), c), &v);
+                    nmzci_json_int(NULL, v);
+                }
+                nmzci_json_end_arr();
+            }
+            nmzci_json_end_arr();
+            if (named) {
+                nmzci_json_begin_arr("classes");
+                for (c = 0; c < k; c++) nmzci_json_str(NULL, nmzp_str(cls->items[c]));
+                nmzci_json_end_arr();
+            }
         }
     }
     nmzci_reply_free(&rp);

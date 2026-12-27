@@ -150,7 +150,7 @@ void nmzci_gen_window_note(int window) {
 
 void nmzci_gen_stopped(void) {
     nmzci_json_bool("interrupted", 1);
-    if (!nmzci_json_enabled()) nmzci_printf("Stopped (Ctrl-C)\n");
+    if (!nmzci_json_enabled()) nmzci_printf("%s\n", nmzci_stopped_by());
 }
 
 /* ------------------------------------------------------------ --out, --run */

@@ -47,11 +47,21 @@ typedef struct nmzc_ctx nmzc_ctx;
 #define NMZC_EVENT_PROGRESS 1  /* a long command's progress (nmzc_progress) */
 #define NMZC_EVENT_STOPPABLE 2 /* work that can be stopped begins (on = 1) or ends (on = 0) */
 #define NMZC_EVENT_STEP 3      /* a command ended: its result object (step_json) */
+#define NMZC_EVENT_TURN 4      /* a chat's answer begins (on = 1), after the agent's prefix, or ends (on = 0; stop = 1:
+                                * it failed, and an error follows) */
 
 /* what a progress event says */
 #define NMZC_PROGRESS_LINE 1  /* where the run is: epoch, part done, phase, losses, times */
 #define NMZC_PROGRESS_TEXT 2  /* a line of text instead (a job that waits, prepares, uploads) */
 #define NMZC_PROGRESS_CLEAR 3 /* the line is done with: a message, or the command's end, follows */
+#define NMZC_PROGRESS_BYTES 4 /* a file on its way: read for its hash, sent, or received (transfer, done, size,
+                               * file, elapsed). These come whatever options.progress says; a terminal may ignore
+                               * them */
+
+/* what a file on its way is at (NMZC_PROGRESS_BYTES) */
+#define NMZC_TRANSFER_READING 1   /* read for its SHA-256: the server may hold it already */
+#define NMZC_TRANSFER_SENDING 2   /* sent to the server */
+#define NMZC_TRANSFER_RECEIVING 3 /* received from it */
 
 typedef struct nmzc_progress {
     int what;          /* NMZC_PROGRESS_* */
@@ -67,6 +77,10 @@ typedef struct nmzc_progress {
     double elapsed;    /* seconds since the run began */
     double left;       /* seconds left at the pace so far (-1: not known yet) */
     double after;      /* a plan's stages after this run, in seconds (-1: none) */
+    int transfer;      /* NMZC_PROGRESS_BYTES: NMZC_TRANSFER_* */
+    long long done, size; /* NMZC_PROGRESS_BYTES: the bytes of the file so far (from where a resumed transfer
+                           * began) and of all of it (0: not known) */
+    const char *file;  /* NMZC_PROGRESS_BYTES: the file here */
 } nmzc_progress;
 
 /* what stops when stoppable work is asked to stop */
@@ -109,6 +123,10 @@ typedef struct nmzc_options {
     int stdout_terminal; /* the output is a terminal: `generate --run` lets its command write there itself */
     int stdin_terminal;  /* the input is a terminal: a password can be asked, the shell is interactive */
     int progress;        /* progress events (NMZC_EVENT_PROGRESS) while the output is text: a terminal's line */
+    int password_in_config; /* a profile's `password = ...` is taken (the program refuses it: a program that keeps
+                             * one there for its user, as NeuroMZ Lab may, says so) */
+    const char *stop_name;  /* what stops the work, in the message a stop ends with: "Stopped (Ctrl-C) ..." (NULL:
+                             * "Ctrl-C"; "": "Stopped ..." alone) */
 } nmzc_options;
 
 /* a context: everything a session of commands has (its model, its server, its settings). cb and o are
@@ -147,7 +165,24 @@ NMZC_API int nmzc_finish(nmzc_ctx *ctx, int rc);
  * any thread and from a signal handler. */
 NMZC_API void nmzc_request_stop(nmzc_ctx *ctx);
 
+/* The password of the profile's user for the commands that follow, before its password_command and the
+ * environment (as the user typed it in a dialog): copied, wiped with the context. NULL or "": none */
+NMZC_API void nmzc_set_password(nmzc_ctx *ctx, const char *password);
+
 /* ------------------------------------------------------------ results */
+
+/* why the last command failed, in parts (a caller shows a server's own words, a hint of its own, a time to wait) */
+typedef struct nmzc_failure {
+    int failed;          /* it did */
+    char message[1200];  /* its first error message, without "error: " ("" = none) */
+    int reached;         /* a server answered: it refused or failed the request */
+    int code;            /* then its error code (NMZP_E_*), */
+    char name[64];       /* its name ("conflict"), */
+    char server_message[1024]; /* and what it wrote */
+    char job[32];        /* the job the error is about ("" = none) */
+    long retry_after_s;  /* a login locked after too many failures: the seconds to wait (0 = none) */
+} nmzc_failure;
+NMZC_API void nmzc_failure_get(const nmzc_ctx *ctx, nmzc_failure *f);
 
 /* the last command's result: its JSON object ({"step", "ok", ..., "error"}), valid until the next command;
  * "" before any */

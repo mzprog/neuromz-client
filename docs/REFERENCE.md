@@ -32,6 +32,11 @@ outside it. Strings are UTF-8.
 | `stdout_terminal` | the output is a terminal: `generate --run` lets its command write there itself |
 | `stdin_terminal` | the input is a terminal: a password may be asked (`read_secret`), the shell is interactive |
 | `progress` | send progress events while the output is text (a terminal's line) |
+| `password_in_config` | a profile's `password = ...` is taken (the program refuses it: for a program that keeps one there for its user) |
+| `stop_name` | what stops the work, in the message a stop ends with: `Stopped (Ctrl-C) ...` (NULL: `Ctrl-C`; `""`: `Stopped ...` alone) |
+
+`void nmzc_set_password(ctx, password)`: the profile user's password for the commands that follow, before
+its `password_command` and the environment (as a program's dialog took it): copied, wiped with the context.
 
 ## Commands
 
@@ -53,6 +58,7 @@ wrong, 130 stopped while following a server's job (the job goes on).
 |---|---|
 | `const char *nmzc_result(ctx)` | the last command's result, the JSON object of the program's `--json` step (`{"step": "train", "ok": true, ...}`, `error`, `notes`); in text mode too. Valid until the next command |
 | `const char *nmzc_result_text(ctx, stream)` | under `--json`/`--jsonl`, the last command's text, which is kept and not written |
+| `void nmzc_failure_get(ctx, &f)` | why the last command failed, in parts: `failed`, `message` (its first error, without `error: `), and when a server answered (`reached`) its `code`, `name`, `server_message`, the `job` it is about and `retry_after_s` (a locked login) |
 | `char *nmzc_run_json(ctx, rc)` | the run's whole object so far, as `--json` writes it at the end (malloc'd) |
 | `void nmzc_session_get(ctx, &s)` | the session: `remote`, `host`, `port`, `model` (on the server), `file`, `has_model`, `unsaved` (local), `json`, `interactive`, `echo`, `marker`, `quit`, `server_line` |
 
@@ -63,6 +69,7 @@ wrong, 130 stopped while following a server's job (the job goes on).
 | `NMZC_EVENT_PROGRESS` | `progress` (below); only with `nmzc_options.progress` and text output |
 | `NMZC_EVENT_STOPPABLE` | stoppable work begins (`on` = 1) or ends (0); `stop` says what a stop does; with `NMZC_STOP_DETACH`, `message` is the line to show when the program stops there |
 | `NMZC_EVENT_STEP` | a command ended: `step_json` is its result |
+| `NMZC_EVENT_TURN` | a chat's answer begins (`on` = 1), after the agent's prefix, or ends (0; `stop` = 1: it failed, an error follows) |
 
 What a stop does (`stop`): `NMZC_STOP_TRAIN` training ends after its mini-batch with the model as it
 is; `NMZC_STOP_GENERATE` a generation ends with what it made; `NMZC_STOP_REPEATS` importance ends
@@ -75,6 +82,12 @@ forgotten when it begins.
 `fraction` (0..1, never back), `phase` (`training 45%`, `validating 45%`, ...), `lead` (a plan's
 `stage 6/87  `), `text` and `timed` (TEXT), `loss`, `val` (NaN: none), `elapsed`, `left` (-1: not
 known), `after` (a plan's stages after this one, -1: none). The pointers are valid during the call.
+
+`NMZC_PROGRESS_BYTES` is a file on its way, whatever `nmzc_options.progress` says: `transfer`
+(`NMZC_TRANSFER_READING` read for its SHA-256, `SENDING`, `RECEIVING`), `done` and `size` (its bytes so far, from
+where a resumed transfer began, and in all; 0: not known), `file`, `elapsed`. A `stop` callback that says stop
+during a sending or a receiving breaks it off (the command fails with `the upload of FILE was stopped`, and the
+same command goes on from what arrived, where the server can); `nmzc_request_stop` does not, as a terminal's Ctrl-C ends the program.
 
 ## Helpers
 

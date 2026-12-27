@@ -169,6 +169,8 @@ static int read_profile(const char *want, nmzci_remote *r, int *is_local, int to
                 }
                 snprintf(r->project, sizeof r->project, "%s", v);
                 snprintf(r->project_from, sizeof r->project_from, "profile");
+            } else if (!strcmp(k, "password") && nmzci_password_in_config()) { /* (its caller keeps one there) */
+                snprintf(r->password, sizeof r->password, "%s", v);
             } else if (!strcmp(k, "password")) {
                 nmzci_eprintf("error: %s:%d: a password is never kept in client.conf\nhint: password_command = (a password "
                         "manager), password_env = VARIABLE, or let the program ask\n",
@@ -396,6 +398,10 @@ const char *nmzci_remote_project(const nmzci_state *st) {
 int nmzci_password_for(nmzci_state *st) {
     nmzci_remote *r = &st->remote;
     const char *var = r->password_env[0] ? r->password_env : "NEUROMZ_PASSWORD";
+    if (*nmzci_given_password()) { /* the one the caller's user typed: before all others */
+        snprintf(r->password, sizeof r->password, "%s", nmzci_given_password());
+        return 0;
+    }
     if (r->password[0]) return 0;
     if (r->password_command[0]) {
         if (nmzci_command_line(r->password_command, r->password, sizeof r->password) || !r->password[0]) {

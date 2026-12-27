@@ -508,7 +508,7 @@ static int show_importance(nmzci_state *st, int argc, char **argv) {
         }
     }
     if (imp->stopped)
-        nmzci_printf("Stopped (Ctrl-C) after %d of %d group(s), each with all its repeats: the ranking of those\n",
+        nmzci_printf("%s after %d of %d group(s), each with all its repeats: the ranking of those\n", nmzci_stopped_by(),
                imp->n_groups, set->n_groups);
     nmzci_print_importance(imp, data);
     nmzci_flush(NMZC_OUT);

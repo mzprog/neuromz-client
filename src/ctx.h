@@ -82,6 +82,19 @@ struct nmzc_ctx {
     int timing;
     double t_start, t_last;
     char phrase[64];
+    /* the caller's: nmzc_options, nmzc_set_password */
+    int password_in_config;
+    char *stop_name;
+    char stopped_by[64];
+    char *password;
+    /* why the last command failed (nmzc_failure_get) */
+    nmzc_failure failure;
+    /* a file on its way (NMZC_PROGRESS_BYTES) */
+    int transfer;
+    char transfer_file[1024];
+    long long transfer_done, transfer_size;
+    double transfer_start, transfer_told;
+    int transfer_stopped; /* (the transfer that was: NMZC_TRANSFER_*) */
     int escape_out;
 };
 
@@ -99,5 +112,23 @@ int nmzci_stopped(void); /* asked to stop (nmzc_request_stop, the stop callback)
 const volatile sig_atomic_t *nmzci_stop_flag(void);
 /* a progress event */
 void nmzci_progress(const nmzc_progress *p);
+/* A file on its way (NMZC_TRANSFER_*): `size` bytes in all (0: not known), `done` of them there already (a resumed
+ * transfer). nmzci_transfer_add counts n more: 1 = the caller asks to stop it (its stop callback; a terminal's
+ * Ctrl-C does not), and the transfer breaks off. Begin another or end it. */
+void nmzci_transfer_begin(int transfer, const char *file, long long size, long long done);
+int nmzci_transfer_add(long long n);
+void nmzci_transfer_size(long long size); /* it is known now */
+void nmzci_transfer_end(void);
+/* 1 = the caller stopped a transfer of this command: what ("upload", "download") and its file */
+int nmzci_transfer_stopped(const char **what, const char **file);
+/* a chat's answer begins or ends (NMZC_EVENT_TURN), failed or not */
+void nmzci_turn(int on, int failed);
+/* how the message of a stop begins: "Stopped (Ctrl-C)", or with the caller's name for what stops ("": "Stopped") */
+const char *nmzci_stopped_by(void);
+/* the caller's options: a profile's password key is taken; the password it gave ("" = none) */
+int nmzci_password_in_config(void);
+const char *nmzci_given_password(void);
+/* a server's error, for nmzc_failure_get */
+void nmzci_note_failure(int code, const char *name, const char *message, const char *job, long retry_after_s);
 
 #endif
