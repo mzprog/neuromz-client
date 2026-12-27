@@ -770,6 +770,16 @@ int nmzci_transfer_add(long long n) {
     tell_transfer(c, c->transfer_size > 0 && c->transfer_done >= c->transfer_size);
     if (!c->cb.stop || !c->cb.stop(c->cb.user)) return 0; /* (not the flag: a terminal's Ctrl-C ends the program here) */
     c->transfer_stopped = c->transfer;
+    /* An upload ends with the connection, not with ABORT: to the server an ABORT is an upload given up, and it deletes
+     * what it received, while a connection that goes keeps it for the same command to go on from. It is let go in
+     * order (what was sent is read to its end first, where a plain close with answers unread would reset it), within
+     * the connection's own time for an answer. */
+    if (c->transfer == NMZC_TRANSFER_SENDING && c->st.remote.client) {
+        nmzp_client *link = (nmzp_client *)c->st.remote.client;
+        nmzp_close_graceful(link->sock, link->timeout_ms);
+        link->sock = NMZP_NO_SOCKET;
+        nmzp_client_close(link);
+    }
     return 1;
 }
 

@@ -87,7 +87,8 @@ known), `after` (a plan's stages after this one, -1: none). The pointers are val
 (`NMZC_TRANSFER_READING` read for its SHA-256, `SENDING`, `RECEIVING`), `done` and `size` (its bytes so far, from
 where a resumed transfer began, and in all; 0: not known), `file`, `elapsed`. A `stop` callback that says stop
 during a sending or a receiving breaks it off (the command fails with `the upload of FILE was stopped`, and the
-same command goes on from what arrived, where the server can); `nmzc_request_stop` does not, as a terminal's Ctrl-C ends the program.
+same command goes on from what arrived, where the server can: an upload is broken off by closing the connection, so
+that the server keeps what it received, where an ABORT would tell it the upload is given up); `nmzc_request_stop` does not, as a terminal's Ctrl-C ends the program.
 
 ## Helpers
 

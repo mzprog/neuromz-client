@@ -484,6 +484,7 @@ static int put_dataset(nmzci_state *st, const char *file, const char *as, const 
     t0 = nmzci_now();
     if (nmzp_client_has(nmzci_remote_client(st), "upload-resume")) { /* resumed from the server's bytes */
         static const int wait_s[] = {2, 5, 10};
+        const char *what, *stopped_file;
         int attempt;
         for (attempt = 0;; attempt++) {
             long long offset = 0;
@@ -507,7 +508,8 @@ static int put_dataset(nmzci_state *st, const char *file, const char *as, const 
                 zstd = 0;
                 continue;
             }
-            if (rp.status >= 0 || attempt == 3) break;
+            if (rp.status >= 0 || attempt == 3 || nmzci_transfer_stopped(&what, &stopped_file))
+                break; /* (the caller stopped it: the connection was let go, and the server keeps what it received) */
             nmzci_eprintf("(the connection to %s was lost during the upload of %s: %s; trying again in %d s, from what the "
                             "server received)\n",
                     nmzci_remote_where(st), file, rp.e.message, wait_s[attempt]);

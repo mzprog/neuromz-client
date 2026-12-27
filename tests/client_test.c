@@ -75,7 +75,8 @@ typedef struct tc {
     const char *const *lines; /* read_line's answers */
     int bytes[4];           /* NMZC_PROGRESS_BYTES events by transfer: [NMZC_TRANSFER_READING], [SENDING], [RECEIVING] */
     long long bytes_done, bytes_size; /* the last one's */
-    int stop_on_send;       /* the stop callback says stop once bytes are sent */
+    int stop_on_send;       /* the stop callback says stop once bytes are sent: at this many pieces read to send */
+    int send_polls;         /* (the pieces read to send so far) */
     int turns[3];           /* NMZC_EVENT_TURN: [0] ended, [1] began, [2] failed */
     int next_line;
     nmzc_ctx *ctx;
@@ -137,7 +138,7 @@ static void on_event(void *user, const nmzc_event *ev) {
 static int on_stop(void *user) {
     tc *t = user;
     t->stop_polls++;
-    if (t->stop_on_send && t->bytes[NMZC_TRANSFER_SENDING] > 0) return 1;
+    if (t->stop_on_send && t->bytes[NMZC_TRANSFER_SENDING] > 0 && ++t->send_polls >= t->stop_on_send) return 1;
     return t->stop_after_events > 0 && t->progress[NMZC_PROGRESS_LINE] + t->progress[NMZC_PROGRESS_TEXT] >= t->stop_after_events;
 }
 
@@ -674,7 +675,10 @@ static void test_server_tokens(void) {
         }
     }
     tc_init(&t, "server", conf_dir, 1);
-    snprintf(conf, sizeof conf, "default = srv\n[srv]\nhost = 127.0.0.1:%d\ntoken = %s\nsave = server\n", s.port, tok);
+    /* (uploads not compressed: what is sent before a stop is that much of the file, not still in the compressor; the
+     * CLI's tests compress) */
+    snprintf(conf, sizeof conf, "default = srv\n[srv]\nhost = 127.0.0.1:%d\ntoken = %s\nsave = server\ncompress = no\n",
+             s.port, tok);
     write_file(t.conf, conf);
     chmod(t.conf, 0600);
     {
@@ -706,15 +710,20 @@ static void test_server_tokens(void) {
         char other[1200];
         nmzc_failure f;
         path_in(other, sizeof other, g_dir, "other.csv");
-        write_big(other, 3000);
-        t.stop_on_send = 1;
+        write_big(other, 60000); /* (pieces of 256 KiB: some are sent before the stop) */
+        t.stop_on_send = 3;
+        t.send_polls = 0;
+        memset(t.bytes, 0, sizeof t.bytes); /* (the earlier upload's: it stops while this one is sent, not read) */
         CHECK(&t, run(&t, "datasets upload %s", other) == 1 && has(&t.err, "error: the upload of ") &&
                       has(&t.err, " was stopped"),
               "an upload stopped by the stop callback");
         nmzc_failure_get(t.ctx, &f);
         CHECK(&t, f.failed && !f.reached && strstr(f.message, "was stopped"), "its failure: %s", f.message);
         t.stop_on_send = 0;
-        CHECK(&t, run(&t, "datasets upload %s", other) == 0 && has(&t.out, "Dataset "), "the same upload, not stopped");
+        CHECK(&t, run(&t, "datasets upload %s", other) == 0 && has(&t.out, "Dataset ") &&
+                      has(&t.out, "resuming the upload of ") && has(&t.out, "the server kept what it received"),
+              "the same upload goes on from what the server kept");
+
         CHECK(&t, run(&t, "models delete ct-none") == 1, "a model that is not there");
         nmzc_failure_get(t.ctx, &f);
         CHECK(&t, f.failed && f.reached && f.code > 0 && !strcmp(f.name, "not_found") && f.server_message[0] &&
