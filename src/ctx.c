@@ -1,0 +1,678 @@
+/* ctx.c — the interface (neuromz_client.h): contexts, what a command writes, stopping, the command line.
+ *
+ * A command writes through nmzci_write, which hands the bytes to the caller's write callback or, while the
+ * output is JSON, keeps them (the command's step says what they said). Nothing here prints or reads a
+ * terminal: whatever a terminal would give (a password, a line) comes from the caller. */
+#include "client.h"
+#include "ctx.h"
+#include "nmzp.h"
+
+#include <math.h>
+#include <stdarg.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "nmzc_layer_build_id.h"
+
+#if defined(_MSC_VER) && !defined(__clang__)
+#define NMZC_TLS __declspec(thread)
+#else
+#define NMZC_TLS _Thread_local
+#endif
+
+static NMZC_TLS nmzc_ctx *t_cur;
+
+static void start_free(nmzc_ctx *c);
+
+const char *nmzc_version(void) { return NMZC_VERSION; }
+const char *nmzc_build(void) { return NMZC_LAYER_BUILD_ID; }
+
+nmzc_ctx *nmzci_cur(void) { return t_cur; }
+
+nmzc_ctx *nmzci_enter(nmzc_ctx *ctx) {
+    nmzc_ctx *before = t_cur;
+    t_cur = ctx;
+    return before;
+}
+
+void nmzci_leave(nmzc_ctx *before) { t_cur = before; }
+
+/* ------------------------------------------------------------ buffers */
+
+void nmzci_sbuf_put(nmzci_sbuf *b, const char *s, size_t n) {
+    if (b->n + n + 1 > b->cap) {
+        size_t nc = b->cap ? b->cap * 2 : 4096;
+        char *q;
+        while (nc < b->n + n + 1) nc *= 2;
+        if (!(q = realloc(b->p, nc))) return;
+        b->p = q;
+        b->cap = nc;
+    }
+    memcpy(b->p + b->n, s, n);
+    b->n += n;
+    b->p[b->n] = '\0';
+}
+
+void nmzci_sbuf_free(nmzci_sbuf *b) {
+    free(b->p);
+    b->p = NULL;
+    b->n = b->cap = 0;
+}
+
+static char *sbuf_take(nmzci_sbuf *b) {
+    char *p = b->p;
+    if (!p && (p = malloc(1)) != NULL) p[0] = '\0';
+    b->p = NULL;
+    b->n = b->cap = 0;
+    return p;
+}
+
+static char *dup_str(const char *s) {
+    size_t n;
+    char *d;
+    if (!s) return NULL;
+    n = strlen(s);
+    if ((d = malloc(n + 1)) != NULL) memcpy(d, s, n + 1);
+    return d;
+}
+
+/* ------------------------------------------------------------ output */
+
+void nmzci_write(int stream, const char *p, size_t n) {
+    nmzc_ctx *c = CX;
+    if (!n || !c) return;
+    if (stream != NMZC_TRACE && c->capturing) {
+        nmzci_sbuf_put(stream == NMZC_OUT ? &c->cap_out : &c->cap_err, p, n);
+        return;
+    }
+    if (stream == NMZC_ERR && c->recording) nmzci_sbuf_put(&c->rec_err, p, n);
+    if (c->cb.write) c->cb.write(c->cb.user, stream, p, n);
+}
+
+void nmzci_flush(int stream) {
+    nmzc_ctx *c = CX;
+    if (c && !c->capturing && c->cb.flush) c->cb.flush(c->cb.user, stream);
+}
+
+static int vput(int stream, const char *fmt, va_list ap) {
+    char small[1024], *big = NULL;
+    va_list cp;
+    int n;
+    va_copy(cp, ap);
+    n = vsnprintf(small, sizeof small, fmt, cp);
+    va_end(cp);
+    if (n < 0) return n;
+    if ((size_t)n < sizeof small) {
+        nmzci_write(stream, small, (size_t)n);
+        return n;
+    }
+    if (!(big = malloc((size_t)n + 1))) return -1;
+    vsnprintf(big, (size_t)n + 1, fmt, ap);
+    nmzci_write(stream, big, (size_t)n);
+    free(big);
+    return n;
+}
+
+int nmzci_vprintf(const char *fmt, va_list ap) { return vput(NMZC_OUT, fmt, ap); }
+int nmzci_veprintf(const char *fmt, va_list ap) { return vput(NMZC_ERR, fmt, ap); }
+
+int nmzci_printf(const char *fmt, ...) {
+    va_list ap;
+    int n;
+    va_start(ap, fmt);
+    n = vput(NMZC_OUT, fmt, ap);
+    va_end(ap);
+    return n;
+}
+
+int nmzci_eprintf(const char *fmt, ...) {
+    va_list ap;
+    int n;
+    va_start(ap, fmt);
+    n = vput(NMZC_ERR, fmt, ap);
+    va_end(ap);
+    return n;
+}
+
+int nmzci_putchar(int c) {
+    char b = (char)c;
+    nmzci_write(NMZC_OUT, &b, 1);
+    return (unsigned char)c;
+}
+
+int nmzci_fputc_out(int c) { return nmzci_putchar(c); }
+
+int nmzci_fputc_err(int c) {
+    char b = (char)c;
+    nmzci_write(NMZC_ERR, &b, 1);
+    return (unsigned char)c;
+}
+
+int nmzci_puts(const char *s) {
+    nmzci_write(NMZC_OUT, s, strlen(s));
+    nmzci_write(NMZC_OUT, "\n", 1);
+    return 1;
+}
+
+int nmzci_fputs_out(const char *s) {
+    nmzci_write(NMZC_OUT, s, strlen(s));
+    return 1;
+}
+
+int nmzci_fputs_err(const char *s) {
+    nmzci_write(NMZC_ERR, s, strlen(s));
+    return 1;
+}
+
+size_t nmzci_fwrite_out(const void *p, size_t size, size_t n) {
+    nmzci_write(NMZC_OUT, (const char *)p, size * n);
+    return n;
+}
+
+size_t nmzci_fwrite_err(const void *p, size_t size, size_t n) {
+    nmzci_write(NMZC_ERR, (const char *)p, size * n);
+    return n;
+}
+
+void nmzci_trace_line(const char *line) { nmzci_write(NMZC_TRACE, line, strlen(line)); }
+
+FILE *nmzci_out_file(void) { return tmpfile(); }
+
+void nmzci_out_file_end(FILE *f) {
+    char buf[8192];
+    size_t n;
+    if (!f) return;
+    fflush(f);
+    rewind(f);
+    while ((n = fread(buf, 1, sizeof buf, f)) > 0) nmzci_write(NMZC_OUT, buf, n);
+    fclose(f);
+}
+
+void nmzci_capture_begin(int json) {
+    nmzc_ctx *c = CX;
+    nmzci_sbuf_free(&c->cap_out);
+    nmzci_sbuf_free(&c->cap_err);
+    nmzci_sbuf_free(&c->rec_err);
+    c->capturing = json != 0;
+    c->recording = 1;
+}
+
+void nmzci_capture_end(char **out_text, char **err_text) {
+    nmzc_ctx *c = CX;
+    if (c->capturing) {
+        *out_text = sbuf_take(&c->cap_out);
+        *err_text = sbuf_take(&c->cap_err);
+    } else {
+        *out_text = NULL;
+        *err_text = sbuf_take(&c->rec_err);
+    }
+    c->capturing = c->recording = 0;
+    nmzci_sbuf_free(&c->rec_err);
+}
+
+void nmzci_capture_keep(const char *out, const char *err) {
+    nmzc_ctx *c = CX;
+    free(c->last_out);
+    free(c->last_err);
+    c->last_out = dup_str(out ? out : "");
+    c->last_err = dup_str(err ? err : "");
+}
+
+/* ------------------------------------------------------------ the caller's facts */
+
+int nmzci_stdout_is_tty(void) { return CX->stdout_terminal; }
+int nmzci_stdin_is_tty(void) { return CX->stdin_terminal; }
+
+int nmzci_read_password(const char *prompt, char *out, size_t n) {
+    nmzc_ctx *c = CX;
+    if (n) out[0] = '\0';
+    if (!c->cb.read_secret) return -1;
+    return c->cb.read_secret(c->cb.user, prompt, out, n);
+}
+
+char *nmzci_input_line(void) {
+    nmzc_ctx *c = CX;
+    return c->cb.read_line ? c->cb.read_line(c->cb.user) : NULL;
+}
+
+const char *nmzci_getenv(const char *name) {
+    nmzc_ctx *c = CX;
+    if (c && c->cb.getenv) return c->cb.getenv(c->cb.user, name);
+    return getenv(name);
+}
+
+int nmzci_env_utf8(const char *name, char *out, size_t n) {
+    nmzc_ctx *c = CX;
+    if (c && c->cb.getenv) {
+        const char *v = c->cb.getenv(c->cb.user, name);
+        if (!v || !*v) {
+            if (n) out[0] = '\0';
+            return -1;
+        }
+        snprintf(out, n, "%s", v);
+        return 0;
+    }
+    return nmzci_env_process(name, out, n);
+}
+
+/* ------------------------------------------------------------ stopping, progress */
+
+void nmzc_request_stop(nmzc_ctx *ctx) {
+    if (ctx) ctx->stop_flag = 1;
+}
+
+int nmzci_stopped(void) {
+    nmzc_ctx *c = CX;
+    if (c->stop_flag) return 1;
+    if (c->cb.stop && c->cb.stop(c->cb.user)) c->stop_flag = 1;
+    return c->stop_flag != 0;
+}
+
+const volatile sig_atomic_t *nmzci_stop_flag(void) { return &CX->stop_flag; }
+
+void nmzci_stoppable(int kind, int on, const char *message) {
+    nmzc_ctx *c = CX;
+    nmzc_event ev;
+    if (on) c->stop_flag = 0;
+    c->stop_kind = on ? kind : 0;
+    if (!c->cb.event) return;
+    memset(&ev, 0, sizeof ev);
+    ev.kind = NMZC_EVENT_STOPPABLE;
+    ev.on = on;
+    ev.stop = kind;
+    ev.message = message;
+    c->cb.event(c->cb.user, &ev);
+}
+
+void nmzci_catch_ctrl_c(int on) {
+    nmzci_stoppable(NMZC_STOP_GENERATE, on, NULL);
+    if (!on) CX->stop_flag = 0;
+}
+
+void nmzci_progress(const nmzc_progress *p) {
+    nmzc_ctx *c = CX;
+    nmzc_event ev;
+    if (!c->cb.event) return;
+    memset(&ev, 0, sizeof ev);
+    ev.kind = NMZC_EVENT_PROGRESS;
+    ev.progress = p;
+    c->cb.event(c->cb.user, &ev);
+}
+
+/* ------------------------------------------------------------ contexts */
+
+nmzc_ctx *nmzc_create(const nmzc_callbacks *cb, const nmzc_options *o) {
+    nmzc_ctx *c = calloc(1, sizeof *c);
+    nmzc_ctx *before;
+    if (!c) return NULL;
+    if (cb) c->cb = *cb;
+    if (o) {
+        c->program = dup_str(o->program);
+        c->program_version = dup_str(o->program_version);
+        c->program_build = dup_str(o->program_build);
+        c->stdout_terminal = o->stdout_terminal;
+        c->stdin_terminal = o->stdin_terminal;
+        c->progress = o->progress;
+    }
+    c->jall_ok = 1;
+    c->timing = -1;
+    c->jdepth_first[0] = 1;
+    before = nmzci_enter(c);
+    nmzci_timing_init(); /* NEUROMZ_TIMING=1 */
+    nmzci_leave(before);
+    return c;
+}
+
+static void session_free(nmzc_ctx *c) {
+    nmzci_remote_free(&c->st);
+    nmzci_state_free(&c->st);
+}
+
+void nmzc_destroy(nmzc_ctx *ctx) {
+    int k;
+    NMZC_ENTER(ctx);
+    if (!ctx) {
+        NMZC_LEAVE();
+        return;
+    }
+    session_free(ctx);
+    for (k = 0; k < ctx->n_names; k++) free(ctx->names[k].path);
+    nmzci_sbuf_free(&ctx->cap_out);
+    nmzci_sbuf_free(&ctx->cap_err);
+    nmzci_sbuf_free(&ctx->rec_err);
+    nmzci_sbuf_free(&ctx->jsteps);
+    nmzci_sbuf_free(&ctx->jtimings);
+    free(ctx->jbuf);
+    free(ctx->jerr_msg);
+    free(ctx->jerr_hint);
+    free(ctx->last_out);
+    free(ctx->last_err);
+    free(ctx->last_step);
+    start_free(ctx);
+    free(ctx->program);
+    free(ctx->program_version);
+    free(ctx->program_build);
+    NMZC_LEAVE();
+    free(ctx);
+}
+
+const char *nmzci_program_name(void) { return CX->program ? CX->program : "neuromz-client"; }
+const char *nmzci_program_version(void) { return CX->program_version ? CX->program_version : NMZC_VERSION; }
+const char *nmzci_build_id(void) { return CX->program_build ? CX->program_build : NMZC_LAYER_BUILD_ID; }
+
+/* ------------------------------------------------------------ the command line (as main had it) */
+
+/* an error before any command ran: on stderr, and with --json the run's error */
+static int early_fail(const char *fmt, ...) CLI_PRINTF(1, 2);
+static int early_fail(const char *fmt, ...) {
+    char msg[600];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof msg, fmt, ap);
+    va_end(ap);
+    if (nmzci_json_enabled()) nmzci_json_run_error(msg, NULL);
+    else nmzci_eprintf("error: %s\n", msg);
+    return 2;
+}
+
+static int start(nmzc_ctx *c, int argc, char **argv, int *shell) {
+    nmzci_state *st = &c->st;
+    const char *model = NULL;
+    char **rest, **home;
+    const char *profile = NULL, *host = NULL, *token = NULL, *user = NULL, *project = NULL, *keep_alive = NULL;
+    const char *kernels = NULL, *gpu_driver = NULL, *device = NULL;
+    int n_rest = 0, i, rc = 0, quiet = 0, ended = 0, verbose = 0, full = 0, explain = 0, version = 0, help = 0;
+    int no_compress = 0;
+    *shell = 0;
+    nmzci_timing("main");
+    rest = calloc((size_t)argc + 2, sizeof *rest);
+    home = calloc((size_t)argc + 1, sizeof *home);
+    if (!rest || !home) {
+        free(rest);
+        free(home);
+        return 2;
+    }
+    c->start_rest = rest;
+    c->owned_argv = home;
+    c->owned_argc = argc;
+    for (i = 1; i < argc; i++) /* ~/x.csv and @~/list.txt that the shell left (quoted; Windows): as in the shell */
+        if ((home[i] = nmzci_home_path(argv[i])) != NULL) argv[i] = home[i];
+    for (i = 1; i < argc && strcmp(argv[i], "--"); i++) { /* first --json/--jsonl: every error after is in it */
+        if (!strcmp(argv[i], "--json")) nmzci_json_enable(CLI_JSON_ONE);
+        if (!strcmp(argv[i], "--jsonl")) nmzci_json_enable(CLI_JSON_LINES);
+        if (nmzci_global_kind(argv[i]) == 2) i++;
+    }
+    for (i = 1; i < argc; i++) {
+        const char *a = argv[i], *cmd = n_rest ? rest[0] : NULL;
+        int kind = ended ? 0 : nmzci_global_kind(a);
+        if (!ended && !strcmp(a, "--")) { /* the end of the global options: the rest is the command's */
+            ended = 1;
+            if (n_rest) rest[n_rest++] = argv[i]; /* kept: the command's own flags end there too (nmzci_take_flags) */
+            continue;
+        }
+        if (kind && cmd && nmzci_command_owns(cmd, a)) kind = 0;
+        if (!strcmp(a, "-v") || (!strcmp(a, "--version") && !ended)) {
+            if (n_rest == 0) {
+                version = 1;
+                continue;
+            }
+        }
+        if (kind == 0) {
+            rest[n_rest++] = argv[i];
+            continue;
+        }
+        if (kind == 2 && i + 1 >= argc) {
+            const char *what = !strcmp(a, "-m") || !strcmp(a, "--model") || !strcmp(a, "-o") || !strcmp(a, "--output")
+                                   ? "a file name"
+                               : !strcmp(a, "--device")      ? "auto, cpu or cuda"
+                               : !strcmp(a, "--cpu-kernels") ? "fast or reference"
+                               : !strcmp(a, "--gpu-driver")  ? "native or cudnn"
+                               : !strcmp(a, "--keep-alive")  ? "a duration (30s, 10m, 2h; -1 = the most allowed)"
+                                                             : "a value";
+            return early_fail("%s needs %s", a, what);
+        }
+        if (!strcmp(a, "-m") || !strcmp(a, "--model")) model = argv[++i];
+        else if (!strcmp(a, "-o") || !strcmp(a, "--output")) st->output = argv[++i];
+        else if (!strcmp(a, "--profile")) profile = argv[++i];
+        else if (!strcmp(a, "--host")) host = argv[++i];
+        else if (!strcmp(a, "--token")) token = argv[++i];
+        else if (!strcmp(a, "--user")) user = argv[++i];
+        else if (!strcmp(a, "--project")) project = argv[++i];
+        else if (!strcmp(a, "--keep-alive")) keep_alive = argv[++i];
+        else if (!strcmp(a, "--marker")) st->marker = argv[++i]; /* after each command of a piped shell */
+        else if (!strcmp(a, "--cpu-kernels")) kernels = argv[++i];
+        else if (!strncmp(a, "--cpu-kernels=", 14)) kernels = a + 14;
+        else if (!strcmp(a, "--gpu-driver")) gpu_driver = argv[++i];
+        else if (!strncmp(a, "--gpu-driver=", 13)) gpu_driver = a + 13;
+        else if (!strcmp(a, "--device")) device = argv[++i];
+        else if (!strncmp(a, "--device=", 9)) device = a + 9;
+        else if (!strcmp(a, "--json") || !strcmp(a, "--jsonl")) continue; /* taken above */
+        else if (!strcmp(a, "--verbose")) verbose = 1;
+        else if (!strcmp(a, "--full")) full = 1;
+        else if (!strcmp(a, "--explain")) explain = 1;
+        else if (!strcmp(a, "--ascii")) nmzci_print_set_ascii(1);
+        else if (!strcmp(a, "--echo")) st->echo = 1;
+        else if (!strcmp(a, "--quiet")) quiet = 1; /* no provenance at all */
+        else if (!strcmp(a, "--no-compress")) no_compress = 1; /* dataset uploads as they are */
+        else if (!strcmp(a, "--help") || !strcmp(a, "-h")) help = 1;
+    }
+    nmzci_flags_cmdline(verbose, full, explain);
+    if (version || help) { /* `version`, `help [CMD]`: commands, so --json has them as steps */
+        static char k_version[] = "version", k_help[] = "help";
+        if (version || n_rest == 0) {
+            rest[0] = version ? k_version : k_help;
+            n_rest = 1;
+        } else {
+            rest[1] = rest[0];
+            rest[0] = k_help;
+            n_rest = 2;
+        }
+        st->output = NULL;
+        st->oneshot = 1;
+        return nmzci_run(st, n_rest, rest);
+    }
+    if (device && nmzci_device_set(st, device, 1)) {
+        if (nmzci_json_enabled()) nmzci_json_run_error("--device needs auto, cpu or cuda", NULL);
+        return 2;
+    }
+    st->oneshot = n_rest > 0;
+    /* local, or a server: client.conf's default profile, --profile, --host, --token, --user, --project */
+    if (nmzci_remote_setup(st, profile, host, token, user, project)) {
+        if (nmzci_json_enabled()) nmzci_json_run_error("the client configuration or the server options are wrong", NULL);
+        return 2;
+    }
+    nmzci_timing("configuration read (%s)", st->remote.active ? nmzci_remote_where(st) : "local");
+    if (keep_alive) snprintf(st->remote.keep_alive, sizeof st->remote.keep_alive, "%s", keep_alive);
+    st->remote.quiet = quiet;
+    { /* the CPU kernels (fast or reference): --cpu-kernels, else client.conf's cpu_kernels, else fast */
+        const char *want = kernels ? kernels : nmzci_conf_cpu_kernels()[0] ? nmzci_conf_cpu_kernels() : "fast";
+        nmz_cpu_kernels k;
+        if (nmz_cpu_kernels_parse(want, &k) != NMZ_OK)
+            return early_fail("%s%s", kernels ? "--cpu-kernels: " : "client.conf: ", nmz_last_error());
+        nmz_cpu_kernels_set(k);
+    }
+    { /* the GPU driver (native or cuDNN): --gpu-driver, else client.conf's gpu_driver, else the
+       * library's native; locally for this process, remotely sent with every request that computes */
+        const char *want = gpu_driver ? gpu_driver : nmzci_conf_gpu_driver()[0] ? nmzci_conf_gpu_driver() : NULL;
+        nmz_gpu_driver d = NMZ_GPU_NATIVE;
+        if (want && nmz_gpu_driver_parse(want, &d) != NMZ_OK)
+            return early_fail("%s%s", gpu_driver ? "--gpu-driver: " : "client.conf: ", nmz_last_error());
+        if (want) {
+            nmz_gpu_driver_set(d);
+            snprintf(st->remote.gpu_driver, sizeof st->remote.gpu_driver, "%s", want);
+        }
+        if (nmzci_conf_cudnn_path()[0]) nmz_cudnn_path_set(nmzci_conf_cudnn_path());
+        if (nmzci_conf_cuda_module()[0]) nmz_cuda_module_set(nmzci_conf_cuda_module()); /* before "cuda" is used */
+    }
+    { /* compressed uploads: --no-compress, else client.conf's compress (yes/no) and compress_level (1..19) */
+        const char *cz = nmzci_conf_compress(), *lv = nmzci_conf_compress_level();
+        long level = NMZP_ZSTD_LEVEL;
+        st->remote.compress = 1;
+        if (cz[0] && !strcmp(cz, "no")) st->remote.compress = 0;
+        else if (cz[0] && strcmp(cz, "yes")) return early_fail("client.conf: compress is yes or no, not '%s'", cz);
+        if (lv[0] && !nmzci_parse_int(lv, 1, 19, &level))
+            return early_fail("client.conf: compress_level is 1..19, not '%s'", lv);
+        st->remote.compress_level = (int)level;
+        if (no_compress) st->remote.compress = 0;
+    }
+    if (model) {
+        static char k_load[] = "load";
+        char *load_argv[2];
+        load_argv[0] = k_load;
+        load_argv[1] = (char *)model;
+        if (nmzci_run(st, 2, load_argv) != 0) return 1;
+    }
+    if (n_rest == 0) {
+        if (st->output) nmzci_eprintf("note: -o is for one command; in the shell use `save FILE`\n");
+        st->output = NULL;
+        st->interactive = nmzci_stdin_is_tty();
+        *shell = 1;
+        return 0;
+    }
+    rc = nmzci_run(st, n_rest, rest);
+    if (rc == 0 && st->output) {
+        static char k_save[] = "save";
+        char *save_argv[2];
+        save_argv[0] = k_save;
+        save_argv[1] = (char *)st->output;
+        rc = nmzci_run(st, 2, save_argv);
+    }
+    return rc;
+}
+
+/* the arguments start kept, freed at the session's end */
+static void start_free(nmzc_ctx *c) {
+    if (c->owned_argv) nmzci_free_tokens(c->owned_argv, c->owned_argc);
+    free(c->start_rest);
+    c->owned_argv = NULL;
+    c->start_rest = NULL;
+    c->owned_argc = 0;
+    c->started = 0;
+}
+
+int nmzc_start(nmzc_ctx *ctx, int argc, char **argv, int *shell) {
+    int rc, sh = 0;
+    NMZC_ENTER(ctx);
+    if (ctx->started) { /* once a session: nmzc_finish ends it */
+        nmzci_eprintf("error: nmzc_start: the session has started already (nmzc_finish ends it)\n");
+        NMZC_LEAVE();
+        return 2;
+    }
+    ctx->started = 1;
+    rc = start(ctx, argc, argv, &sh);
+    if (shell) *shell = sh;
+    NMZC_LEAVE();
+    return rc;
+}
+
+int nmzc_run(nmzc_ctx *ctx, int argc, char **argv) {
+    int rc;
+    if (!ctx->started) { /* a session with no options: the client configuration's default, as `neuromz` alone */
+        char *a[2];
+        int sh;
+        a[0] = ctx->program ? ctx->program : (char *)"neuromz-client";
+        a[1] = NULL;
+        if ((rc = nmzc_start(ctx, 1, a, &sh)) != 0) return rc;
+    }
+    NMZC_ENTER(ctx);
+    rc = nmzci_run(&ctx->st, argc, argv);
+    NMZC_LEAVE();
+    return rc;
+}
+
+int nmzc_split_line(nmzc_ctx *ctx, const char *line, char ***words, const char **err) {
+    int n;
+    NMZC_ENTER(ctx);
+    *words = NULL;
+    n = nmzci_tokenize(line, words, err);
+    if (n > 0) nmzci_expand_home(n, *words); /* ~/data.csv */
+    NMZC_LEAVE();
+    return n;
+}
+
+void nmzc_free_words(char **words, int n) { nmzci_free_tokens(words, n > 0 ? n : 0); }
+
+int nmzc_run_line(nmzc_ctx *ctx, const char *line, int *ran) {
+    char **tok = NULL;
+    const char *err = NULL;
+    int n, rc = 0;
+    if (ran) *ran = 0;
+    n = nmzc_split_line(ctx, line, &tok, &err);
+    if (n < 0) {
+        NMZC_ENTER(ctx);
+        nmzci_eprintf("error: %s\n", err);
+        NMZC_LEAVE();
+        return 1;
+    }
+    if (n > 0) {
+        if (ran) *ran = 1;
+        rc = nmzc_run(ctx, n, tok);
+    }
+    nmzc_free_words(tok, n);
+    return rc;
+}
+
+int nmzc_finish(nmzc_ctx *ctx, int rc) {
+    NMZC_ENTER(ctx);
+    nmzci_json_finish(&ctx->st, rc);
+    session_free(ctx);
+    memset(&ctx->st, 0, sizeof ctx->st);
+    start_free(ctx);
+    nmzci_timing("exit %d", rc);
+    NMZC_LEAVE();
+    return rc;
+}
+
+/* ------------------------------------------------------------ results */
+
+const char *nmzc_result(const nmzc_ctx *ctx) { return ctx && ctx->last_step ? ctx->last_step : ""; }
+
+const char *nmzc_result_text(const nmzc_ctx *ctx, int stream) {
+    const char *t = !ctx ? NULL : stream == NMZC_OUT ? ctx->last_out : stream == NMZC_ERR ? ctx->last_err : NULL;
+    return t ? t : "";
+}
+
+char *nmzc_run_json(nmzc_ctx *ctx, int rc) {
+    char *s;
+    NMZC_ENTER(ctx);
+    s = nmzci_json_run_object(&ctx->st, rc, 0);
+    NMZC_LEAVE();
+    return s;
+}
+
+void nmzc_session_get(const nmzc_ctx *ctx, nmzc_session *s) {
+    const nmzci_state *st = &ctx->st;
+    memset(s, 0, sizeof *s);
+    s->remote = st->remote.active;
+    s->host = st->remote.host;
+    s->port = st->remote.port;
+    s->model = st->remote.model;
+    s->file = st->path;
+    s->has_model = st->net != NULL;
+    s->unsaved = st->dirty;
+    s->json = ctx->json_on;
+    s->interactive = st->interactive;
+    s->echo = st->echo;
+    s->marker = st->marker;
+    s->quit = st->quit;
+    if (st->remote.active) {
+        NMZC_ENTER((nmzc_ctx *)ctx);
+        s->server_line = nmzci_remote_server(st);
+        NMZC_LEAVE();
+    }
+}
+
+int nmzc_glob(const char *pattern, int dirs, char ***out, int *n) {
+    return dirs ? nmzci_glob_all(pattern, out, n) : nmzci_glob(pattern, out, n);
+}
+
+int nmzc_is_dir(const char *path) { return nmzci_is_dir(path); }
+
+const char *nmzc_format_duration(double seconds, char *buf, size_t len) { return nmzci_fmt_duration(seconds, buf, len); }
+long long nmzc_parse_duration(const char *s) { return nmzci_parse_duration(s); }
+
+void nmzc_client_config_path(nmzc_ctx *ctx, char *out, size_t n) {
+    NMZC_ENTER(ctx);
+    if (nmzci_env_utf8("NEUROMZ_CLIENT_CONFIG", out, n)) nmzci_client_config_path(out, n);
+    NMZC_LEAVE();
+}

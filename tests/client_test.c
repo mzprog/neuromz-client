@@ -1,0 +1,789 @@
+/* client_test.c — the command layer through its interface only (neuromz_client.h), without the CLI: each command
+ * family locally and, with --server PATH, against a neuromz-server started here (port 0, its own folders and
+ * home); progress events, stopping long work (the stop callback and nmzc_request_stop from another thread), JSON
+ * results, and one context per thread.
+ *
+ *   client_test [--server PATH/TO/neuromz-server] [--keep]
+ *
+ * Every file is in a folder of its own under TMPDIR (removed at the end; --keep leaves it): client.conf and
+ * client.state come from the context's own environment (the getenv callback), never the user's. Nothing secret
+ * is printed. Exit 0 when every check passed. */
+#define _POSIX_C_SOURCE 200809L
+#define _XOPEN_SOURCE 700
+#include "neuromz_client.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <ftw.h>
+#include <math.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+/* ------------------------------------------------------------ checks */
+
+static int g_checks, g_fails;
+static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
+
+typedef struct buf {
+    char *p;
+    size_t n, cap;
+} buf;
+
+static void buf_put(buf *b, const char *s, size_t n) {
+    if (b->n + n + 1 > b->cap) {
+        size_t nc = b->cap ? b->cap * 2 : 1024;
+        char *q;
+        while (nc < b->n + n + 1) nc *= 2;
+        if (!(q = realloc(b->p, nc))) abort();
+        b->p = q;
+        b->cap = nc;
+    }
+    memcpy(b->p + b->n, s, n);
+    b->n += n;
+    b->p[b->n] = '\0';
+}
+
+static const char *buf_s(const buf *b) { return b->p ? b->p : ""; }
+static void buf_clear(buf *b) { b->n = 0; if (b->p) b->p[0] = '\0'; }
+static void buf_free(buf *b) { free(b->p); memset(b, 0, sizeof *b); }
+
+/* a test context: what the callbacks saw */
+typedef struct tc {
+    const char *name;
+    buf out, err;
+    char conf[1024], home[1024];
+    const char *env_name[8], *env_val[8];
+    int n_env;
+    int progress[4]; /* events by kind: [NMZC_PROGRESS_LINE], [TEXT], [CLEAR] */
+    int last_progress;
+    double last_frac;
+    int frac_back;  /* the fraction went back */
+    int stoppable_on[8], stoppable_off[8];
+    char detach_msg[400];
+    int steps;              /* NMZC_EVENT_STEP */
+    int stop_after_events;  /* the stop callback says stop once this many progress events came (0: never) */
+    int stop_polls;
+    const char *secret;     /* read_secret's answer */
+    const char *const *lines; /* read_line's answers */
+    int next_line;
+    nmzc_ctx *ctx;
+} tc;
+
+static void check_at(const tc *t, int ok, int line, const char *fmt, ...) {
+    va_list ap;
+    pthread_mutex_lock(&g_mu);
+    g_checks++;
+    if (!ok) {
+        g_fails++;
+        printf("FAIL client_test.c:%d [%s] ", line, t ? t->name : "-");
+        va_start(ap, fmt);
+        vprintf(fmt, ap);
+        va_end(ap);
+        printf("\n");
+        if (t) printf("  --- out:\n%s\n  --- err:\n%s\n", buf_s(&t->out), buf_s(&t->err));
+    }
+    pthread_mutex_unlock(&g_mu);
+}
+#define CHECK(t, cond, ...) check_at((t), (cond) != 0, __LINE__, __VA_ARGS__)
+
+static int has(const buf *b, const char *s) { return strstr(buf_s(b), s) != NULL; }
+
+/* ------------------------------------------------------------ callbacks */
+
+static void on_write(void *user, int stream, const char *text, size_t n) {
+    tc *t = user;
+    if (stream == NMZC_OUT) buf_put(&t->out, text, n);
+    else if (stream == NMZC_ERR) buf_put(&t->err, text, n);
+}
+
+static void on_event(void *user, const nmzc_event *ev) {
+    tc *t = user;
+    if (ev->kind == NMZC_EVENT_PROGRESS) {
+        const nmzc_progress *p = ev->progress;
+        if (p->what >= 1 && p->what <= 3) t->progress[p->what]++;
+        t->last_progress = p->what;
+        if (p->what == NMZC_PROGRESS_LINE) {
+            if (p->fraction + 1e-12 < t->last_frac) t->frac_back = 1;
+            t->last_frac = p->fraction;
+        }
+    } else if (ev->kind == NMZC_EVENT_STOPPABLE && ev->stop >= 0 && ev->stop < 8) {
+        if (ev->on) t->stoppable_on[ev->stop]++;
+        else t->stoppable_off[ev->stop]++;
+        if (ev->on && ev->message) snprintf(t->detach_msg, sizeof t->detach_msg, "%s", ev->message);
+    } else if (ev->kind == NMZC_EVENT_STEP)
+        t->steps++;
+}
+
+static int on_stop(void *user) {
+    tc *t = user;
+    t->stop_polls++;
+    return t->stop_after_events > 0 && t->progress[NMZC_PROGRESS_LINE] + t->progress[NMZC_PROGRESS_TEXT] >= t->stop_after_events;
+}
+
+static char *on_read_line(void *user) {
+    tc *t = user;
+    const char *l = t->lines ? t->lines[t->next_line] : NULL;
+    char *d;
+    if (!l) return NULL;
+    t->next_line++;
+    if ((d = malloc(strlen(l) + 1)) != NULL) strcpy(d, l);
+    return d;
+}
+
+static int on_read_secret(void *user, const char *prompt, char *out, size_t n) {
+    tc *t = user;
+    (void)prompt;
+    if (!t->secret) return -1;
+    snprintf(out, n, "%s", t->secret);
+    return 0;
+}
+
+static const char *on_getenv(void *user, const char *name) {
+    tc *t = user;
+    int i;
+    if (!strcmp(name, "NEUROMZ_CLIENT_CONFIG")) return t->conf;
+    if (!strcmp(name, "HOME") || !strcmp(name, "USERPROFILE")) return t->home;
+    for (i = 0; i < t->n_env; i++)
+        if (!strcmp(name, t->env_name[i])) return t->env_val[i];
+    return NULL; /* nothing of the process's own environment */
+}
+
+static void tc_env(tc *t, const char *name, const char *val) {
+    t->env_name[t->n_env] = name;
+    t->env_val[t->n_env++] = val;
+}
+
+/* a context with every callback; progress: progress events (a terminal's line) */
+static void tc_init(tc *t, const char *name, const char *dir, int progress) {
+    nmzc_callbacks cb;
+    nmzc_options o;
+    memset(t, 0, sizeof *t);
+    t->name = name;
+    snprintf(t->conf, sizeof t->conf, "%s/client.conf", dir);
+    snprintf(t->home, sizeof t->home, "%s/home", dir);
+    memset(&cb, 0, sizeof cb);
+    cb.user = t;
+    cb.write = on_write;
+    cb.event = on_event;
+    cb.stop = on_stop;
+    cb.read_line = on_read_line;
+    cb.read_secret = on_read_secret;
+    cb.getenv = on_getenv;
+    memset(&o, 0, sizeof o);
+    o.program = "client_test";
+    o.program_version = "1.0";
+    o.program_build = "test";
+    o.progress = progress;
+    t->ctx = nmzc_create(&cb, &o);
+    if (!t->ctx) abort();
+}
+
+static void tc_free(tc *t) {
+    nmzc_destroy(t->ctx);
+    buf_free(&t->out);
+    buf_free(&t->err);
+}
+
+/* a line as the shell takes it; out and err hold what it wrote */
+static int run(tc *t, const char *fmt, ...) {
+    char line[4096];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(line, sizeof line, fmt, ap);
+    va_end(ap);
+    buf_clear(&t->out);
+    buf_clear(&t->err);
+    return nmzc_run_line(t->ctx, line, NULL);
+}
+
+/* ------------------------------------------------------------ files */
+
+static char g_dir[1024];
+
+static void write_file(const char *path, const char *text) {
+    FILE *f = fopen(path, "wb");
+    if (!f || fputs(text, f) < 0 || fclose(f)) {
+        printf("FAIL cannot write %s\n", path);
+        exit(1);
+    }
+}
+
+static void path_in(char *out, size_t n, const char *dir, const char *name) { snprintf(out, n, "%s/%s", dir, name); }
+
+/* rows of x1,x2,y: y = 1 when x1 and x2 are on the same side (a bigger XOR for training that takes a while) */
+static void write_big(const char *path, int rows) {
+    FILE *f = fopen(path, "wb");
+    unsigned s = 12345;
+    int i;
+    if (!f) exit(1);
+    fprintf(f, "x1,x2,y\n");
+    for (i = 0; i < rows; i++) {
+        double a, b;
+        s = s * 1103515245u + 12345u;
+        a = (double)(s >> 8 & 0xffff) / 65535.0 - 0.5;
+        s = s * 1103515245u + 12345u;
+        b = (double)(s >> 8 & 0xffff) / 65535.0 - 0.5;
+        fprintf(f, "%.4f,%.4f,%d\n", a, b, (a > 0) == (b > 0));
+    }
+    fclose(f);
+}
+
+static int rm_one(const char *p, const struct stat *s, int flag, struct FTW *w) {
+    (void)s;
+    (void)flag;
+    (void)w;
+    return remove(p);
+}
+
+static double now_s(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+static void sleep_ms(int ms) {
+    struct timespec ts;
+    ts.tv_sec = ms / 1000;
+    ts.tv_nsec = (long)(ms % 1000) * 1000000L;
+    nanosleep(&ts, NULL);
+}
+
+/* a stop asked from another thread after a delay (nmzc_request_stop) */
+typedef struct stopper {
+    nmzc_ctx *ctx;
+    int ms;
+} stopper;
+
+static void *stop_later(void *arg) {
+    stopper *s = arg;
+    sleep_ms(s->ms);
+    nmzc_request_stop(s->ctx);
+    return NULL;
+}
+
+/* ------------------------------------------------------------ local */
+
+static char g_xor[1100], g_big[1100], g_model[1100];
+
+static void test_basics(void) {
+    tc t;
+    char **w = NULL, buf1[32];
+    const char *err = NULL;
+    int n;
+    nmzc_ctx *bare = nmzc_create(NULL, NULL); /* no callbacks: commands write nowhere */
+    CHECK(NULL, bare != NULL, "nmzc_create(NULL, NULL)");
+    nmzc_destroy(bare);
+    nmzc_destroy(NULL);
+    CHECK(NULL, !strcmp(nmzc_version(), "2.0.0-dev"), "nmzc_version: %s", nmzc_version());
+    CHECK(NULL, nmzc_build()[0] != '\0', "nmzc_build");
+    CHECK(NULL, !strcmp(nmzc_format_duration(100, buf1, sizeof buf1), "1m 40s"), "duration 100: %s", buf1);
+    CHECK(NULL, nmzc_parse_duration("90m") == 5400 && nmzc_parse_duration("x") == -1, "parse_duration");
+
+    tc_init(&t, "basics", g_dir, 0);
+    n = nmzc_split_line(t.ctx, "train \"a b.csv\" --lr 0.5 # a comment", &w, &err);
+    CHECK(&t, n == 4 && !strcmp(w[1], "a b.csv") && !strcmp(w[3], "0.5"), "split: %d words", n);
+    nmzc_free_words(w, n);
+    n = nmzc_split_line(t.ctx, "train \"unclosed", &w, &err);
+    CHECK(&t, n < 0 && err && err[0], "split: an unclosed quote is an error");
+    n = nmzc_split_line(t.ctx, "   ", &w, &err);
+    CHECK(&t, n == 0, "split: an empty line");
+    nmzc_free_words(w, n > 0 ? n : 0);
+    {
+        char p[1024];
+        nmzc_client_config_path(t.ctx, p, sizeof p);
+        CHECK(&t, !strcmp(p, t.conf), "client.conf from the context's environment: %s", p);
+    }
+    /* version and help: commands, with a result object */
+    CHECK(&t, run(&t, "version") == 0 && has(&t.out, " 1.0"), "version: the program's");
+    CHECK(&t, run(&t, "version --full") == 0 && has(&t.out, "client_test 1.0 (build test;"), "version --full names the program");
+    CHECK(&t, strstr(nmzc_result(t.ctx), "\"step\": \"version\"") && strstr(nmzc_result(t.ctx), "\"ok\": true"),
+          "version's result: %s", nmzc_result(t.ctx));
+    CHECK(&t, run(&t, "help train") == 0 && has(&t.out, "train"), "help train");
+    /* reading and checking commands: errors are the command's, the result says so */
+    CHECK(&t, run(&t, "nosuchcommand") != 0 && has(&t.err, "error: "), "an unknown command");
+    CHECK(&t, strstr(nmzc_result(t.ctx), "\"ok\": false") != NULL, "an unknown command's result: %s", nmzc_result(t.ctx));
+    CHECK(&t, run(&t, "train %s --lr -1", g_xor) != 0 && has(&t.err, "error: "), "train without a model");
+    CHECK(&t, run(&t, "new 2 x 1") != 0 && has(&t.err, "'x' is not a layer"), "new with a bad layer");
+    CHECK(&t, run(&t, "train \"unclosed") == 1 && has(&t.err, "error: "), "a line that cannot be split");
+    CHECK(&t, t.steps >= 5, "a step event for each command (%d)", t.steps);
+    tc_free(&t);
+}
+
+static void test_models_local(void) {
+    tc t, u;
+    nmzc_session s;
+    char pred[512];
+    tc_init(&t, "local", g_dir, 0);
+    CHECK(&t, run(&t, "new 2 4 1 --seed 1") == 0 && has(&t.out, "17 parameters"), "new 2 4 1");
+    nmzc_session_get(t.ctx, &s);
+    CHECK(&t, !s.remote && s.has_model && s.unsaved && !s.file, "a new model: local, unsaved");
+    CHECK(&t, run(&t, "train %s --lr 0.5", g_xor) == 0 && has(&t.out, "Converged"), "train");
+    CHECK(&t, strstr(nmzc_result(t.ctx), "\"step\": \"train\"") != NULL, "train's result");
+    CHECK(&t, run(&t, "test %s", g_xor) == 0 && has(&t.out, "accuracy 100.0%"), "test");
+    CHECK(&t, run(&t, "predict 1 0") == 0 && t.out.n > 0, "predict");
+    snprintf(pred, sizeof pred, "%s", buf_s(&t.out));
+    CHECK(&t, run(&t, "save %s", g_model) == 0, "save");
+    nmzc_session_get(t.ctx, &s);
+    CHECK(&t, s.file && !strcmp(s.file, g_model) && !s.unsaved, "saved: the session's file");
+    CHECK(&t, run(&t, "show") == 0 && t.out.n > 0, "show");
+    CHECK(&t, run(&t, "load %s", g_model) == 0, "load");
+    CHECK(&t, run(&t, "predict 1 0") == 0 && !strcmp(buf_s(&t.out), pred), "predict after load: the same");
+    t.lines = (const char *const[]){"1,0", "0,0", NULL};
+    CHECK(&t, run(&t, "predict --rows -") == 0 && t.out.n > 0, "predict --rows -: the rows from read_line");
+    CHECK(&t, run(&t, "exit") == 0, "exit");
+    nmzc_session_get(t.ctx, &s);
+    CHECK(&t, s.quit, "exit: the session says quit");
+    tc_free(&t);
+
+    /* the same command text through a whole command line (nmzc_start): the same result */
+    tc_init(&u, "command line", g_dir, 0);
+    {
+        char *argv[] = {"client_test", "-m", g_model, "predict", "1", "0", NULL};
+        int shell = -1, rc = nmzc_start(u.ctx, 6, argv, &shell);
+        CHECK(&u, rc == 0 && shell == 0 && !strcmp(buf_s(&u.out), pred), "-m FILE predict 1 0 as one command line");
+        CHECK(&u, nmzc_finish(u.ctx, rc) == 0, "finish");
+    }
+    tc_free(&u);
+
+    /* --json: the commands' text is kept, the run's object written at the end */
+    tc_init(&u, "json", g_dir, 0);
+    {
+        char *argv[] = {"client_test", "--json", NULL}, *whole;
+        int shell = 0, rc = nmzc_start(u.ctx, 2, argv, &shell);
+        nmzc_session s2;
+        CHECK(&u, rc == 0 && shell == 1, "--json alone: a shell session");
+        nmzc_session_get(u.ctx, &s2);
+        CHECK(&u, s2.json == 1, "the session says JSON");
+        CHECK(&u, run(&u, "load %s", g_model) == 0 && u.out.n == 0, "load under --json writes nothing");
+        CHECK(&u, run(&u, "predict 1 0") == 0 && u.out.n == 0 && !strcmp(nmzc_result_text(u.ctx, NMZC_OUT), pred),
+              "predict under --json: its text kept (nmzc_result_text)");
+        CHECK(&u, strstr(nmzc_result(u.ctx), "\"step\": \"predict\"") != NULL, "predict's result object");
+        whole = nmzc_run_json(u.ctx, 0);
+        CHECK(&u, whole && strstr(whole, "\"steps\"") && strstr(whole, "\"load\""), "nmzc_run_json: %s", whole ? whole : "");
+        free(whole);
+        buf_clear(&u.out);
+        nmzc_finish(u.ctx, 0);
+        CHECK(&u, u.out.n > 0 && u.out.p[0] == '{' && has(&u.out, "\"predict\""), "finish writes the run's object");
+    }
+    tc_free(&u);
+
+    /* a context used again after nmzc_finish: a new session */
+    tc_init(&u, "again", g_dir, 0);
+    CHECK(&u, run(&u, "load %s", g_model) == 0, "a session without nmzc_start");
+    nmzc_finish(u.ctx, 0);
+    nmzc_session_get(u.ctx, &s);
+    CHECK(&u, !s.has_model, "finish ends the session");
+    CHECK(&u, run(&u, "load %s", g_model) == 0 && run(&u, "predict 1 0") == 0 && !strcmp(buf_s(&u.out), pred),
+          "a second session in the same context");
+    tc_free(&u);
+}
+
+static void test_progress_and_stop(void) {
+    tc t;
+    double t0;
+    pthread_t th;
+    stopper sp;
+    /* progress events: a terminal's line, as data */
+    tc_init(&t, "progress", g_dir, 1);
+    CHECK(&t, run(&t, "new 2 16 1 --seed 3") == 0, "new");
+    CHECK(&t, run(&t, "train %s --epochs 40 --lr 0.1 --target-loss 0", g_big) == 0, "train with progress");
+    CHECK(&t, t.progress[NMZC_PROGRESS_LINE] > 0, "progress lines (%d)", t.progress[NMZC_PROGRESS_LINE]);
+    CHECK(&t, t.progress[NMZC_PROGRESS_CLEAR] > 0 && t.last_progress == NMZC_PROGRESS_CLEAR, "the line is cleared at the end");
+    CHECK(&t, !t.frac_back && t.last_frac > 0.5, "the fraction never goes back (last %.3f)", t.last_frac);
+    CHECK(&t, !strchr(buf_s(&t.out), '\r'), "no line drawing in the output");
+    CHECK(&t, t.stoppable_on[NMZC_STOP_TRAIN] == 1 && t.stoppable_off[NMZC_STOP_TRAIN] == 1, "training is stoppable");
+
+    /* stopped by the stop callback once progress came */
+    t.stop_after_events = 2;
+    t0 = now_s();
+    CHECK(&t, run(&t, "train %s --epochs 100000 --lr 0.1 --target-loss 0", g_big) == 0, "a stopped training succeeds");
+    CHECK(&t, now_s() - t0 < 60, "the stop callback stopped it (%.1fs)", now_s() - t0);
+    CHECK(&t, has(&t.out, "Stopped") && strstr(nmzc_result(t.ctx), "\"interrupted\": true"), "stopped: said, and in the result");
+    CHECK(&t, t.stop_polls > 0, "the stop callback was asked");
+    t.stop_after_events = 0;
+    CHECK(&t, run(&t, "predict 0.1 0.2") == 0, "the model is kept after the stop");
+    tc_free(&t);
+
+    /* stopped from another thread (no progress events: not a terminal) */
+    tc_init(&t, "request_stop", g_dir, 0);
+    CHECK(&t, run(&t, "new 2 16 1 --seed 3") == 0, "new");
+    sp.ctx = t.ctx;
+    sp.ms = 400;
+    t0 = now_s();
+    pthread_create(&th, NULL, stop_later, &sp);
+    CHECK(&t, run(&t, "train %s --epochs 100000 --lr 0.1 --target-loss 0", g_big) == 0, "train, stopped from a thread");
+    pthread_join(th, NULL);
+    CHECK(&t, now_s() - t0 < 60 && has(&t.out, "Stopped"), "nmzc_request_stop stopped it (%.1fs)", now_s() - t0);
+    CHECK(&t, t.progress[NMZC_PROGRESS_LINE] == 0, "no progress events without nmzc_options.progress");
+    /* importance: a stop keeps the groups finished */
+    sp.ms = 300;
+    pthread_create(&th, NULL, stop_later, &sp);
+    t0 = now_s();
+    { /* stopped after a group: the groups finished; before the first: nothing to rank (an error) */
+        int rc = run(&t, "show importance --data %s --repeats 1000", g_big);
+        CHECK(&t, (rc == 0 && has(&t.out, "Stopped")) || (rc == 1 && has(&t.err, "stopped before a whole group")),
+              "importance, stopped: %d", rc);
+    }
+    pthread_join(th, NULL);
+    CHECK(&t, now_s() - t0 < 120 && t.stoppable_on[NMZC_STOP_REPEATS] == 1 && t.stoppable_off[NMZC_STOP_REPEATS] == 1,
+          "importance is stoppable (%.1fs)", now_s() - t0);
+    /* a generation: a stop ends it with what it made */
+    CHECK(&t, run(&t, "new text 16 8:embed 8:heads=2 96:out --vocab ascii --seed 1") == 0, "new text");
+    sp.ms = 500;
+    pthread_create(&th, NULL, stop_later, &sp);
+    t0 = now_s();
+    CHECK(&t, run(&t, "generate ab --length 1000000 --end \"\"") == 0 && has(&t.out, "Stopped (Ctrl-C)"),
+          "generate, stopped");
+    pthread_join(th, NULL);
+    CHECK(&t, now_s() - t0 < 60 && t.stoppable_on[NMZC_STOP_GENERATE] >= 1 &&
+                  t.stoppable_on[NMZC_STOP_GENERATE] == t.stoppable_off[NMZC_STOP_GENERATE],
+          "generation is stoppable (%.1fs)", now_s() - t0);
+    /* a stop asked before the work: the work begins afresh */
+    CHECK(&t, run(&t, "new 2 4 1 --seed 1") == 0, "new");
+    nmzc_request_stop(t.ctx);
+    CHECK(&t, run(&t, "train %s --epochs 3 --lr 0.1", g_xor) == 0 && !has(&t.out, "Stopped"), "an old stop is forgotten");
+    tc_free(&t);
+}
+
+/* one context per thread: the same commands give the same results at once */
+typedef struct worker {
+    char dir[1100], pred[512];
+    int rc;
+} worker;
+
+static void *work(void *arg) {
+    worker *w = arg;
+    tc t;
+    tc_init(&t, "thread", w->dir, 0);
+    w->rc = run(&t, "new 2 8 1 --seed 7");
+    w->rc |= run(&t, "train %s --epochs 300 --lr 0.5", g_xor);
+    w->rc |= run(&t, "predict 1 0");
+    snprintf(w->pred, sizeof w->pred, "%s", buf_s(&t.out));
+    tc_free(&t);
+    return NULL;
+}
+
+static void test_threads(void) {
+    enum { N = 4 };
+    pthread_t th[N];
+    worker w[N];
+    int i;
+    for (i = 0; i < N; i++) {
+        memset(&w[i], 0, sizeof w[i]);
+        snprintf(w[i].dir, sizeof w[i].dir, "%s", g_dir);
+        pthread_create(&th[i], NULL, work, &w[i]);
+    }
+    for (i = 0; i < N; i++) pthread_join(th[i], NULL);
+    for (i = 0; i < N; i++)
+        CHECK(NULL, w[i].rc == 0 && w[i].pred[0] && !strcmp(w[i].pred, w[0].pred), "thread %d: %s", i, w[i].pred);
+}
+
+/* ------------------------------------------------------------ a server */
+
+static const char *g_server;
+
+typedef struct server {
+    pid_t pid;
+    int port;
+    char dir[1100];
+} server;
+
+/* the server with its own folders, home and port; extra: more arguments (NULL-ended) */
+static int server_start(server *s, const char *name, const char *const *extra, const char *stdin_file) {
+    char a[40][1200], port_file[1200], log[1200];
+    char *argv[48];
+    int n = 0, i;
+    snprintf(s->dir, sizeof s->dir, "%s/%s", g_dir, name);
+    mkdir(s->dir, 0700);
+    snprintf(a[0], sizeof a[0], "%s/home", s->dir);
+    mkdir(a[0], 0700);
+    snprintf(port_file, sizeof port_file, "%s/port", s->dir);
+    snprintf(log, sizeof log, "%s/server.out", s->dir);
+    argv[n++] = (char *)g_server;
+#define ARG(...) (snprintf(a[n], sizeof a[n], __VA_ARGS__), argv[n] = a[n], n++)
+    ARG("--models-dir");
+    ARG("%s/models", s->dir);
+    ARG("--datasets-dir");
+    ARG("%s/datasets", s->dir);
+    ARG("--tokens-file");
+    ARG("%s/tokens.conf", s->dir);
+    ARG("--set");
+    ARG("auth.accounts_file=%s/accounts.json", s->dir);
+    ARG("--set");
+    ARG("jobs.dir=%s/jobs", s->dir);
+    ARG("--set");
+    ARG("logging.audit_file=%s/audit.log", s->dir);
+    for (i = 0; extra && extra[i]; i++) ARG("%s", extra[i]);
+    if (!stdin_file) {
+        ARG("--port");
+        ARG("0");
+        ARG("--port-file");
+        ARG("%s", port_file);
+        ARG("--log-file");
+        ARG("%s/server.log", s->dir);
+    }
+#undef ARG
+    argv[n] = NULL;
+    s->pid = fork();
+    if (s->pid < 0) return -1;
+    if (s->pid == 0) {
+        char home[1200];
+        int fd = open(log, O_WRONLY | O_CREAT | O_APPEND, 0600);
+        snprintf(home, sizeof home, "%s/home", s->dir);
+        setenv("HOME", home, 1);
+        unsetenv("XDG_CONFIG_HOME");
+        if (fd >= 0) {
+            dup2(fd, 1);
+            dup2(fd, 2);
+        }
+        if (stdin_file) {
+            int in = open(stdin_file, O_RDONLY);
+            if (in >= 0) dup2(in, 0);
+        }
+        execv(g_server, argv);
+        _exit(127);
+    }
+    if (stdin_file) { /* a one-off run (--create-admin): its exit code */
+        int st = 0;
+        waitpid(s->pid, &st, 0);
+        s->pid = 0;
+        return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+    }
+    for (i = 0; i < 200 && s->port <= 0; i++) {
+        FILE *f = fopen(port_file, "r");
+        if (f) {
+            if (fscanf(f, "%d", &s->port) != 1) s->port = 0;
+            fclose(f);
+        }
+        if (s->port <= 0) sleep_ms(50);
+    }
+    return s->port > 0 && s->port != 6769 ? 0 : -1;
+}
+
+static void server_stop(server *s) {
+    int st;
+    if (s->pid <= 0) return;
+    kill(s->pid, SIGTERM);
+    waitpid(s->pid, &st, 0);
+    s->pid = 0;
+}
+
+/* the job id in "Job j12 (...": "" when none */
+static void job_id(const buf *b, char *out, size_t n) {
+    const char *p = strstr(buf_s(b), "Job j");
+    size_t k = 0;
+    out[0] = '\0';
+    if (!p) return;
+    p += 4;
+    while (p[k] && p[k] != ' ' && p[k] != ':' && k + 1 < n) k++;
+    memcpy(out, p, k);
+    out[k] = '\0';
+}
+
+static void test_server_tokens(void) {
+    server s;
+    tc t;
+    nmzc_session ss;
+    char conf_dir[1100], tok_path[1200], conf[2400], jid[64], jid2[64];
+    const char *tok = "client-test-admin-token-0123456789abcdef";
+    double t0;
+    pthread_t th;
+    stopper sp;
+    memset(&s, 0, sizeof s);
+    snprintf(conf_dir, sizeof conf_dir, "%s/tok", g_dir);
+    mkdir(conf_dir, 0700);
+    path_in(tok_path, sizeof tok_path, conf_dir, "tokens.conf");
+    snprintf(conf, sizeof conf, "admin admin %s\n", tok);
+    write_file(tok_path, conf);
+    {
+        const char *extra[] = {"--set", "jobs.max_concurrent=2", NULL};
+        if (server_start(&s, "tok", extra, NULL)) {
+            CHECK(NULL, 0, "the test server did not start (see %s/server.out)", s.dir);
+            server_stop(&s);
+            return;
+        }
+    }
+    tc_init(&t, "server", conf_dir, 1);
+    snprintf(conf, sizeof conf, "default = srv\n[srv]\nhost = 127.0.0.1:%d\ntoken = %s\nsave = server\n", s.port, tok);
+    write_file(t.conf, conf);
+    chmod(t.conf, 0600);
+    {
+        char *argv[] = {"client_test", NULL};
+        int shell = 0;
+        CHECK(&t, nmzc_start(t.ctx, 1, argv, &shell) == 0 && shell == 1, "a session on the default profile");
+    }
+    nmzc_session_get(t.ctx, &ss);
+    CHECK(&t, ss.remote && ss.port == s.port && ss.server_line && strstr(ss.server_line, "127.0.0.1"), "the session is the server's");
+    CHECK(&t, run(&t, "show device") == 0 && has(&t.out, "Device: "), "show device");
+    CHECK(&t, run(&t, "show server") == 0, "show server");
+    /* models */
+    CHECK(&t, run(&t, "new 2 4 1 --name ct-xor --seed 1") == 0 && has(&t.out, "17 parameters"), "new on the server");
+    nmzc_session_get(t.ctx, &ss);
+    CHECK(&t, !strcmp(ss.model, "ct-xor"), "the current model is the server's: %s", ss.model);
+    CHECK(&t, run(&t, "train %s --lr 0.5", g_xor) == 0 && has(&t.out, "Converged"), "train on the server (an upload)");
+    CHECK(&t, run(&t, "test %s", g_xor) == 0 && has(&t.out, "accuracy 100.0%"), "test on the server");
+    CHECK(&t, run(&t, "predict 1 0") == 0 && t.out.n > 0, "predict on the server");
+    CHECK(&t, run(&t, "models list") == 0 && has(&t.out, "ct-xor"), "models list");
+    CHECK(&t, run(&t, "models copy ct-xor ct-copy") == 0 && has(&t.out, "Copied"), "models copy");
+    CHECK(&t, run(&t, "models delete ct-copy") == 0 && has(&t.out, "Deleted model ct-copy"), "models delete");
+    /* datasets: a file is sent once */
+    CHECK(&t, run(&t, "datasets upload %s", g_big) == 0 && has(&t.out, "Dataset "), "datasets upload");
+    CHECK(&t, run(&t, "datasets upload %s", g_big) == 0 && has(&t.out, "Dataset "), "the same file again");
+    CHECK(&t, run(&t, "datasets list") == 0 && has(&t.out, "Datasets in"), "datasets list");
+    /* jobs: detached, followed, stopped while followed (the job goes on), cancelled */
+    CHECK(&t, run(&t, "train %s --epochs 10000 --lr 0.1 --target-loss 0 --detach", g_big) == 0 && has(&t.out, "detached"),
+          "train --detach");
+    job_id(&t.out, jid, sizeof jid);
+    CHECK(&t, jid[0] == 'j', "a job id: %s", jid);
+    CHECK(&t, run(&t, "jobs list") == 0 && has(&t.out, jid), "jobs list");
+    CHECK(&t, run(&t, "jobs show %s", jid) == 0, "jobs show");
+    sp.ctx = t.ctx;
+    sp.ms = 1500;
+    pthread_create(&th, NULL, stop_later, &sp);
+    t0 = now_s();
+    {
+        int rc = run(&t, "jobs wait %s", jid);
+        char want[200];
+        snprintf(want, sizeof want, "detached: job %s goes on", jid);
+        CHECK(&t, rc == 130 && has(&t.err, want), "jobs wait stopped: %d (%.1fs)", rc, now_s() - t0);
+        CHECK(&t, strstr(t.detach_msg, want) != NULL, "the stoppable event's message");
+    }
+    pthread_join(th, NULL);
+    CHECK(&t, run(&t, "jobs show %s", jid) == 0 && !has(&t.out, "cancelled"), "the job goes on after the stop");
+    CHECK(&t, run(&t, "jobs cancel %s", jid) == 0, "jobs cancel");
+    CHECK(&t, run(&t, "jobs wait %s", jid) == 1 && has(&t.err, "cancelled"), "the job ends cancelled");
+    /* a plan: two stages, then waited for */
+    CHECK(&t, run(&t, "train %s %s --epochs 2 --stages", g_xor, g_xor) == 0, "train --stages");
+    CHECK(&t, run(&t, "jobs wait ct-xor") == 0 && has(&t.out, "Plan of model ct-xor"), "the plan, waited for");
+    CHECK(&t, run(&t, "status ct-xor") == 0, "status of the model");
+    /* a training on the server stopped by the stop callback: it goes on there */
+    CHECK(&t, run(&t, "train %s --epochs 10000 --lr 0.1 --target-loss 0 --detach", g_big) == 0, "another job");
+    job_id(&t.out, jid2, sizeof jid2);
+    t.stop_after_events = 1;
+    memset(t.progress, 0, sizeof t.progress);
+    {
+        int rc = run(&t, "jobs wait %s", jid2);
+        CHECK(&t, rc == 130 && has(&t.err, "detached: job"), "the stop callback during jobs wait: %d", rc);
+    }
+    t.stop_after_events = 0;
+    CHECK(&t, run(&t, "jobs cancel %s", jid2) == 0, "cancelled");
+    CHECK(&t, run(&t, "jobs wait %s", jid2) == 1, "the second job ends cancelled");
+    CHECK(&t, run(&t, "models delete ct-xor") == 0, "delete the model");
+    nmzc_finish(t.ctx, 0);
+    tc_free(&t);
+    server_stop(&s);
+}
+
+static void test_server_users(void) {
+    server s;
+    tc r, a;
+    char dir[1100], pw[1200], conf[2400];
+    const char *extra[] = {"--set", "auth.mode=users", "--set", "auth.password_iterations=4096", NULL};
+    const char *create[] = {"--set", "auth.mode=users", "--set", "auth.password_iterations=4096", "--create-admin",
+                            "root", NULL};
+    memset(&s, 0, sizeof s);
+    snprintf(dir, sizeof dir, "%s/users", g_dir);
+    mkdir(dir, 0700);
+    path_in(pw, sizeof pw, dir, "pw");
+    write_file(pw, "root password 1234\n");
+    {
+        char tok[1200];
+        path_in(tok, sizeof tok, dir, "tokens.conf");
+        write_file(tok, "");
+    }
+    CHECK(NULL, server_start(&s, "users", create, pw) == 0, "create-admin root");
+    if (server_start(&s, "users", extra, NULL)) {
+        CHECK(NULL, 0, "the users-mode server did not start (see %s/server.out)", s.dir);
+        server_stop(&s);
+        return;
+    }
+    tc_init(&r, "users root", dir, 0);
+    tc_init(&a, "users alice", dir, 0);
+    snprintf(conf, sizeof conf,
+             "[root]\nhost = 127.0.0.1:%d\nuser = root\npassword_env = CT_ROOT_PW\n"
+             "[alice]\nhost = 127.0.0.1:%d\nuser = alice\npassword_env = CT_ALICE_PW\n",
+             s.port, s.port);
+    write_file(r.conf, conf);
+    chmod(r.conf, 0600);
+    tc_env(&r, "CT_ROOT_PW", "root password 1234");
+    tc_env(&a, "CT_ALICE_PW", "alice password 1");
+    {
+        char *argv[] = {"client_test", "--profile", "root", NULL};
+        int shell = 0;
+        CHECK(&r, nmzc_start(r.ctx, 3, argv, &shell) == 0, "root's session");
+    }
+    CHECK(&r, run(&r, "show server") == 0 && has(&r.out, "You: root (password)"), "signed in with a password");
+    r.secret = "alice password 1"; /* --password-stdin: through read_secret */
+    CHECK(&r, run(&r, "user create alice --password-stdin") == 0 && has(&r.out, "Created user alice"), "user create");
+    CHECK(&r, run(&r, "user list") == 0 && has(&r.out, "alice"), "user list");
+    {
+        char *argv[] = {"client_test", "--profile", "alice", NULL};
+        int shell = 0;
+        CHECK(&a, nmzc_start(a.ctx, 3, argv, &shell) == 0, "alice's session");
+    }
+    CHECK(&a, run(&a, "show server") == 0 && has(&a.out, "You: alice"), "alice signed in");
+    CHECK(&a, run(&a, "project create shared") == 0 && has(&a.out, "Created project shared"), "project create");
+    CHECK(&a, run(&a, "project use shared") == 0 && has(&a.out, "Using project shared"), "project use (client.state)");
+    {
+        char state[1200];
+        struct stat sb;
+        path_in(state, sizeof state, dir, "client.state");
+        CHECK(&a, stat(state, &sb) == 0 && (sb.st_mode & 077) == 0, "client.state beside the test's client.conf, private");
+    }
+    CHECK(&a, run(&a, "models list") == 0 && has(&a.out, "Models in shared"), "models in the project");
+    CHECK(&a, run(&a, "project use -") == 0, "back to the default project");
+    CHECK(&a, run(&a, "grant root reader --project shared") == 0 && has(&a.out, "root is reader of project shared"), "grant");
+    CHECK(&a, run(&a, "revoke root --project shared") == 0, "revoke");
+    nmzc_finish(a.ctx, 0);
+    CHECK(&r, run(&r, "user delete alice") == 0 && has(&r.out, "Deleted user alice"), "user delete");
+    nmzc_finish(r.ctx, 0);
+    tc_free(&a);
+    tc_free(&r);
+    server_stop(&s);
+}
+
+int main(int argc, char **argv) {
+    const char *tmp = getenv("TMPDIR");
+    int i, keep = 0;
+    for (i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--server") && i + 1 < argc) g_server = argv[++i];
+        else if (!strcmp(argv[i], "--keep")) keep = 1;
+    }
+    if (g_server && !g_server[0]) g_server = NULL;
+    setvbuf(stdout, NULL, _IONBF, 0);
+    snprintf(g_dir, sizeof g_dir, "%s/nmzc_test.XXXXXX", tmp && tmp[0] ? tmp : "/tmp");
+    if (!mkdtemp(g_dir)) {
+        printf("FAIL mkdtemp\n");
+        return 1;
+    }
+    {
+        char home[1100];
+        path_in(home, sizeof home, g_dir, "home");
+        mkdir(home, 0700);
+    }
+    path_in(g_xor, sizeof g_xor, g_dir, "xor.csv");
+    path_in(g_big, sizeof g_big, g_dir, "big.csv");
+    path_in(g_model, sizeof g_model, g_dir, "m.nmz");
+    write_file(g_xor, "x1,x2,xor\n0,0,0\n0,1,1\n1,0,1\n1,1,0\n");
+    write_big(g_big, 4000);
+    test_basics();
+    test_models_local();
+    test_progress_and_stop();
+    test_threads();
+    if (g_server) {
+        test_server_tokens();
+        test_server_users();
+    } else
+        printf("(no --server: the server checks are skipped)\n");
+    if (!keep) nftw(g_dir, rm_one, 16, FTW_DEPTH | FTW_PHYS);
+    printf("%d checks, %d failed\n", g_checks, g_fails);
+    return g_fails ? 1 : 0;
+}

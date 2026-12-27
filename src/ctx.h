@@ -1,0 +1,103 @@
+/* ctx.h — a context's state (nmzc_ctx), private to the layer. Every value a command keeps between calls is
+ * here: nothing lives in a global. The functions of the layer find the context of the call in progress with
+ * nmzci_cur(): each interface function sets it for its thread (NMZC_ENTER) and puts the one before back
+ * (NMZC_LEAVE), so a callback may call into another context. */
+#ifndef NMZC_CTX_H
+#define NMZC_CTX_H
+
+#include <signal.h>
+#include <stddef.h>
+
+#include "client.h"
+#include "neuromz_client.h"
+
+typedef struct nmzci_sbuf {
+    char *p;
+    size_t n, cap;
+} nmzci_sbuf;
+
+void nmzci_sbuf_put(nmzci_sbuf *b, const char *s, size_t n);
+void nmzci_sbuf_free(nmzci_sbuf *b);
+
+#define CLI_MAX_NAMES 256
+
+struct nmzc_ctx {
+    nmzc_callbacks cb;
+    char *program, *program_version, *program_build;
+    int stdout_terminal, stdin_terminal, progress;
+    nmzci_state st;
+    char **owned_argv; /* nmzc_start's: ~ expanded */
+    int owned_argc;
+    char **start_rest;
+    int started; /* nmzc_start ran (nmzc_run starts a session of its own without it) */
+
+    /* stopping */
+    volatile sig_atomic_t stop_flag;
+    int stop_kind; /* the stoppable work running (NMZC_STOP_*), 0 none */
+
+    /* output: a command's, captured while the output is JSON; its messages kept for its result */
+    int capturing;
+    nmzci_sbuf cap_out, cap_err;
+    int recording;        /* a command runs: its messages are kept */
+    nmzci_sbuf rec_err;
+    char *last_out, *last_err; /* the last command's captured output (nmzc_result_text) */
+    char *last_step;           /* the last command's result object */
+
+    /* json.c */
+    int json_on;
+    char *jbuf;
+    size_t jlen, jcap;
+    int jdepth_first[32];
+    int jdepth;
+    nmzci_sbuf jsteps;
+    int jn_steps, jall_ok;
+    char *jerr_msg, *jerr_hint;
+    nmzci_sbuf jtimings;
+
+    /* options.c */
+    int verbose, full, explain, cl_verbose, cl_full, cl_explain;
+    /* print.c */
+    int ascii;
+    /* commands.c */
+    const nmzci_state *trace_no_weights;
+    int help_failed;
+    int run_depth;
+    /* remote.c */
+    int gpu_driver_noted;
+    char detach_msg[300];
+    /* remote_config.c */
+    char conf_kernels[16], conf_gpu_driver[16], conf_cudnn_path[1024], conf_compress[8], conf_compress_level[8];
+    char conf_cuda_module[1024];
+    int conf_warned;
+    char server_buf[400], on_buf[1200], where_buf[1000];
+    /* remote_data.c */
+    struct {
+        char name[96];
+        char *path;
+    } names[CLI_MAX_NAMES];
+    int n_names;
+    /* util.c */
+    char fmt_out[4][32];
+    int fmt_out_k;
+    int timing;
+    double t_start, t_last;
+    char phrase[64];
+    int escape_out;
+};
+
+/* the context of the call in progress on this thread (never NULL inside the layer) */
+nmzc_ctx *nmzci_cur(void);
+nmzc_ctx *nmzci_enter(nmzc_ctx *ctx); /* returns the one before */
+void nmzci_leave(nmzc_ctx *before);
+#define NMZC_ENTER(ctx) nmzc_ctx *nmzci_before = nmzci_enter(ctx)
+#define NMZC_LEAVE() nmzci_leave(nmzci_before)
+#define CX (nmzci_cur())
+
+/* the stop of stoppable work: on = begins (the flag cleared) or ends; kind NMZC_STOP_*; message: DETACH's */
+void nmzci_stoppable(int kind, int on, const char *message);
+int nmzci_stopped(void); /* asked to stop (nmzc_request_stop, the stop callback) */
+const volatile sig_atomic_t *nmzci_stop_flag(void);
+/* a progress event */
+void nmzci_progress(const nmzc_progress *p);
+
+#endif

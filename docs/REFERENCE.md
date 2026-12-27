@@ -1,0 +1,91 @@
+# neuromz-client: the interface
+
+`include/neuromz_client.h`, C11. Every function takes the context it acts on; none keeps state
+outside it. Strings are UTF-8.
+
+## Contexts
+
+| | |
+|---|---|
+| `nmzc_ctx *nmzc_create(const nmzc_callbacks *cb, const nmzc_options *o)` | a context; `cb` and `o` are copied (either may be NULL); NULL when out of memory |
+| `void nmzc_destroy(nmzc_ctx *ctx)` | frees it, its model and its server connection |
+| `const char *nmzc_version(void)`, `nmzc_build(void)` | the layer's version (`2.0.0-dev`) and build (`SHA DATE`) |
+
+### Callbacks (`nmzc_callbacks`, each may be NULL)
+
+| | |
+|---|---|
+| `void *user` | given back to every callback |
+| `write(user, stream, text, n)` | what a command prints, as it prints it: `NMZC_OUT` (its output), `NMZC_ERR` (`error:`, `hint:`, `note:`, `warning:` lines), `NMZC_TRACE` (`NEUROMZ_TIMING` lines, never in a result). Without it the text goes nowhere; the result still has it |
+| `flush(user, stream)` | a piece of output that belongs together has ended (a terminal flushes) |
+| `event(user, ev)` | progress, stoppable work, a command's result (below) |
+| `stop(user)` | polled by long work: non-zero asks it to stop, as `nmzc_request_stop` |
+| `read_line(user)` | the next line of input (`chat`, `predict --rows -`): malloc'd, no newline; NULL at its end |
+| `read_secret(user, prompt, out, n)` | a password (signing in on a terminal, `--password-stdin`, `user passwd`): 0 when `out` has it |
+| `getenv(user, name)` | the environment the commands see (`NEUROMZ_CLIENT_CONFIG`, `HOME`, a profile's `password_env`, ...); NULL = not set. Without it: the process's environment |
+
+### Options (`nmzc_options`)
+
+| | |
+|---|---|
+| `program`, `program_version`, `program_build` | the program as `version` and the server's handshake name it (NULL: the layer's own) |
+| `stdout_terminal` | the output is a terminal: `generate --run` lets its command write there itself |
+| `stdin_terminal` | the input is a terminal: a password may be asked (`read_secret`), the shell is interactive |
+| `progress` | send progress events while the output is text (a terminal's line) |
+
+## Commands
+
+| | |
+|---|---|
+| `int nmzc_start(ctx, argc, argv, &shell)` | a whole command line as the program takes it (`argv[0]` skipped): the global options (`--json`, `--profile`, `-m FILE`, `-o FILE`, ...), the configuration and the server, then the command. Without a command `*shell` is 1 and commands follow with `nmzc_run_line`. Once a session; returns the exit code so far (2: the command line or the configuration is wrong) |
+| `int nmzc_run_line(ctx, line, &ran)` | a line of the shell, split as the shell splits it (`help quoting`, `~` expanded); `*ran` says whether a command ran. 0 = it succeeded |
+| `int nmzc_run(ctx, argc, argv)` | one command already split (`argv[0]` is its name). Without `nmzc_start` a session starts as `neuromz` alone would (the configuration's default) |
+| `int nmzc_split_line(ctx, line, &words, &err)` / `nmzc_free_words(words, n)` | the words of a line: their number, 0 for an empty line, -1 with `*err` |
+| `int nmzc_finish(ctx, rc)` | the session's end: with `--json` the run's object is written to `NMZC_OUT`; the model and the connection are let go. The context can start a new session |
+| `void nmzc_request_stop(ctx)` | asks the long work running in `ctx` to stop: safe from any thread and from a signal handler |
+
+Exit codes are the program's: 0 ok, 1 the command failed, 2 the command line or the configuration is
+wrong, 130 stopped while following a server's job (the job goes on).
+
+## Results
+
+| | |
+|---|---|
+| `const char *nmzc_result(ctx)` | the last command's result, the JSON object of the program's `--json` step (`{"step": "train", "ok": true, ...}`, `error`, `notes`); in text mode too. Valid until the next command |
+| `const char *nmzc_result_text(ctx, stream)` | under `--json`/`--jsonl`, the last command's text, which is kept and not written |
+| `char *nmzc_run_json(ctx, rc)` | the run's whole object so far, as `--json` writes it at the end (malloc'd) |
+| `void nmzc_session_get(ctx, &s)` | the session: `remote`, `host`, `port`, `model` (on the server), `file`, `has_model`, `unsaved` (local), `json`, `interactive`, `echo`, `marker`, `quit`, `server_line` |
+
+## Events (`nmzc_event`)
+
+| `kind` | |
+|---|---|
+| `NMZC_EVENT_PROGRESS` | `progress` (below); only with `nmzc_options.progress` and text output |
+| `NMZC_EVENT_STOPPABLE` | stoppable work begins (`on` = 1) or ends (0); `stop` says what a stop does; with `NMZC_STOP_DETACH`, `message` is the line to show when the program stops there |
+| `NMZC_EVENT_STEP` | a command ended: `step_json` is its result |
+
+What a stop does (`stop`): `NMZC_STOP_TRAIN` training ends after its mini-batch with the model as it
+is; `NMZC_STOP_GENERATE` a generation ends with what it made; `NMZC_STOP_REPEATS` importance ends
+with the groups it finished; `NMZC_STOP_DETACH` following a server's job ends (the command writes
+`message` and returns 130), the job goes on there. A stop asked before stoppable work begins is
+forgotten when it begins.
+
+`nmzc_progress`: `what` (`NMZC_PROGRESS_LINE` where the run is, `NMZC_PROGRESS_TEXT` a line of text,
+`NMZC_PROGRESS_CLEAR` the line is done with), `now` (worth showing at once), `epoch`, `max_epochs`,
+`fraction` (0..1, never back), `phase` (`training 45%`, `validating 45%`, ...), `lead` (a plan's
+`stage 6/87  `), `text` and `timed` (TEXT), `loss`, `val` (NaN: none), `elapsed`, `left` (-1: not
+known), `after` (a plan's stages after this one, -1: none). The pointers are valid during the call.
+
+## Helpers
+
+| | |
+|---|---|
+| `nmzc_client_config_path(ctx, out, n)` | the `client.conf` the context reads (`NEUROMZ_CLIENT_CONFIG` first) |
+| `nmzc_glob(pattern, dirs, &list, &n)` | files a pattern matches, as FILE arguments are read (`dirs`: folders too) |
+| `nmzc_is_dir(path)` | 1 for a folder |
+| `nmzc_format_duration(s, buf, n)`, `nmzc_parse_duration(text)` | durations as the commands print and read them |
+
+## Threads
+
+One context per thread; a context is never used by two threads at once. Callbacks run on the thread
+that called into the context. `nmzc_request_stop` may come from anywhere.
