@@ -337,8 +337,10 @@ void nmzci_json_step(const char *name, int rc, const char *err_text) {
         nmzci_flush(NMZC_OUT);
     }
     if (b.p) { /* the run's steps (written at its end with --json), and the result of this one */
-        if (CX->jn_steps) sb_puts(&CX->jsteps, ", ");
-        sb_puts(&CX->jsteps, b.p);
+        if (!CX->no_run_object) {
+            if (CX->jn_steps) sb_puts(&CX->jsteps, ", ");
+            sb_puts(&CX->jsteps, b.p);
+        }
         free(CX->last_step);
         CX->last_step = b.p;
         b.p = NULL;

@@ -34,6 +34,7 @@
 /* remote mode (remote.c): a neuromz-server, from a profile of client.conf
  * or --host; the current model is a model on that server */
 typedef struct nmzci_remote {
+    int refused; /* the program's connect callback refused the connection (said once) */
     int active;
     char profile[64];  /* "" = from --host */
     char host[256];

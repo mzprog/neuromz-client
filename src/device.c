@@ -140,3 +140,44 @@ int nmzci_show_device(nmzci_state *st) {
                "Model files are the same on every device: train on one, load on the other.\n");
     return 0;
 }
+
+/* ------------------------------------------------------- for programs */
+
+static double mb_of(size_t bytes) { return (double)bytes / 1048576.0; }
+
+void nmzc_devices_get(nmzc_ctx *ctx, nmzc_devices *out) {
+    NMZC_ENTER(ctx); /* (its settings: the profile's cpu_kernels and gpu_driver) */
+    static const char *const names[] = {"cpu", "cuda"};
+    nmz_device_info di;
+    size_t i;
+    memset(out, 0, sizeof *out);
+    for (i = 0; i < sizeof names / sizeof names[0]; i++) { /* as backend_line */
+        nmzc_device *d = &out->all[out->count++];
+        memset(&di, 0, sizeof di);
+        snprintf(d->name, sizeof d->name, "%s", names[i]);
+        d->ready = nmz_backend_query(names[i], &di) == NMZ_OK;
+        snprintf(d->device, sizeof d->device, "%s", d->ready ? di.device : "");
+        snprintf(d->note, sizeof d->note, "%s", d->ready ? "" : di.note);
+        d->cc_major = di.cc_major;
+        d->cc_minor = di.cc_minor;
+        d->total_mb = mb_of(di.mem_total);
+        d->free_mb = mb_of(di.mem_free);
+    }
+    memset(&di, 0, sizeof di);
+    if (nmz_backend_select("auto") == NMZ_OK && nmz_backend_info(&di) == NMZ_OK)
+        snprintf(out->chosen, sizeof out->chosen, "%s", di.backend);
+    out->fast_kernels = nmz_cpu_kernels_get() == NMZ_CPU_FAST;
+    snprintf(out->cpu_isa, sizeof out->cpu_isa, "%s", out->fast_kernels ? nmz_cpu_fast_isa() : "reference");
+    out->threads = nmz_threads();
+    memset(&di, 0, sizeof di);
+    if (nmz_backend_query("cuda", &di) == NMZ_OK) { /* as `show device --full`'s GPU driver line */
+        out->has_gpu = 1;
+        out->cudnn_driver = nmz_gpu_driver_get() == NMZ_GPU_CUDNN;
+        snprintf(out->cudnn, sizeof out->cudnn, "%s", di.cudnn);
+        snprintf(out->cudnn_reason, sizeof out->cudnn_reason, "%s", di.cudnn_reason);
+        out->used_mb = mb_of(di.mem_used);
+        out->peak_mb = mb_of(di.mem_peak);
+        out->limit_mb = mb_of(di.mem_limit);
+    }
+    NMZC_LEAVE();
+}

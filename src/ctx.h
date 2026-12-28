@@ -30,6 +30,7 @@ struct nmzc_ctx {
     int owned_argc;
     char **start_rest;
     int started; /* nmzc_start ran (nmzc_run starts a session of its own without it) */
+    int cpu_kernels, gpu_driver; /* this context's: in force on its thread while it runs (-1: the process's) */
 
     /* stopping */
     volatile sig_atomic_t stop_flag;
@@ -72,6 +73,8 @@ struct nmzc_ctx {
     char conf_reply_timeout[24];
     char conf_cuda_module[1024];
     int conf_warned;
+    int conf_has_text;                    /* nmzc_profile_read_text: client.conf is this text (NULL: no file), */
+    const char *conf_text, *conf_text_path; /* at that path */
     char server_buf[400], on_buf[1200], where_buf[1000];
     /* remote_data.c */
     struct {
@@ -86,8 +89,9 @@ struct nmzc_ctx {
     double t_start, t_last;
     char phrase[64];
     /* the caller's: nmzc_options, nmzc_set_password */
-    int password_in_config;
     char *stop_name;
+    int no_run_object; /* nmzc_options' */
+    int reply_timeout_default_ms; /* nmzc_options' reply_timeout_ms */
     char stopped_by[64];
     char *password;
     /* why the last command failed (nmzc_failure_get) */
@@ -134,7 +138,6 @@ int nmzci_job_state_wanted(const char *job);
 /* how the message of a stop begins: "Stopped (Ctrl-C)", or with the caller's name for what stops ("": "Stopped") */
 const char *nmzci_stopped_by(void);
 /* the caller's options: a profile's password key is taken; the password it gave ("" = none) */
-int nmzci_password_in_config(void);
 const char *nmzci_given_password(void);
 /* a server's error, for nmzc_failure_get */
 void nmzci_note_failure(int code, const char *name, const char *message, const char *job, long retry_after_s);

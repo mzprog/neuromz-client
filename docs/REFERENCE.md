@@ -23,6 +23,7 @@ outside it. Strings are UTF-8.
 | `read_line(user)` | the next line of input (`chat`, `predict --rows -`): malloc'd, no newline; NULL at its end |
 | `read_secret(user, prompt, out, n)` | a password (signing in on a terminal, `--password-stdin`, `user passwd`): 0 when `out` has it |
 | `getenv(user, name)` | the environment the commands see (`NEUROMZ_CLIENT_CONFIG`, `HOME`, a profile's `password_env`, ...); NULL = not set. Without it: the process's environment |
+| `connect(user, host, port)` | asked before every connection to a server (the profile's, or `--host`'s): 0 lets it be made; else the command fails with "the connection is refused by PROGRAM". A program's tests refuse every server they did not start |
 
 ### Options (`nmzc_options`)
 
@@ -32,8 +33,13 @@ outside it. Strings are UTF-8.
 | `stdout_terminal` | the output is a terminal: `generate --run` lets its command write there itself |
 | `stdin_terminal` | the input is a terminal: a password may be asked (`read_secret`), the shell is interactive |
 | `progress` | send progress events while the output is text (a terminal's line) |
-| `password_in_config` | a profile's `password = ...` is taken (the program refuses it: for a program that keeps one there for its user) |
 | `stop_name` | what stops the work, in the message a stop ends with: `Stopped (Ctrl-C) ...` (NULL: `Ctrl-C`; `""`: `Stopped ...` alone) |
+| `reply_timeout_ms` | how long a server's answer is waited for when `client.conf` sets no `reply_timeout_ms` (0: the program's 600000) |
+| `no_run_object` | the run's object (`nmzc_run_json`) is never wanted: the steps are not kept, so a context that runs commands for long does not grow |
+
+A profile's `password = ...` is always taken (NeuroMZ Lab saves it there when its user asks); `--user` and `--token`
+on the command line come before it. Each context has its own CPU kernels and GPU driver (`cpu_kernels`,
+`gpu_driver`, `--cpu-kernels`, `--gpu-driver`): two contexts in one program do not change each other's.
 
 `void nmzc_set_password(ctx, password)`: the profile user's password for the commands that follow, before
 its `password_command` and the environment (as a program's dialog took it): copied, wiped with the context.
@@ -108,6 +114,26 @@ a job waits for its turn.
 | `nmzc_glob(pattern, dirs, &list, &n)` | files a pattern matches, as FILE arguments are read (`dirs`: folders too) |
 | `nmzc_is_dir(path)` | 1 for a folder |
 | `nmzc_format_duration(s, buf, n)`, `nmzc_parse_duration(text)` | durations as the commands print and read them |
+
+## For a program that shows the server itself
+
+What a program such as NeuroMZ Lab needs to make the commands' decisions with its own windows. Each says
+what went wrong in `nmzc_failure_get`, as a command says it, and writes nothing.
+
+| | |
+|---|---|
+| `nmzc_profile_read(ctx, name, &p, message, n, &line)` | a profile as `--profile NAME` reads it (NULL: the default), with its mistake and its line |
+| `nmzc_profile_read_text(ctx, path, text, name, ...)`, `nmzc_profile_password(ctx, &p, ...)` | the same of a text not yet saved; a profile's password, from where the commands take it |
+| `nmzc_conf_line_next(&l)` | `client.conf`'s next line, as the commands read it: a key, a section, other, or a broken one with its problem |
+| `nmzc_ask(ctx, request, n, &answer)` | a request on the session's connection (connected, greeted and signed in as a command is); 1 = the server refused it (`nmzc_failure`'s `code` and `server_message`, its own words) |
+| `nmzc_ask_download(ctx, request, n, &head, write, user)` | the same of a download: `*head` (the first map) is there before the first `write`; free it, also after a failure |
+| `nmzc_has(ctx, capability)`, `nmzc_disconnect(ctx)`, `nmzc_link_get(ctx, &l)` | a capability of the server; the connection closed (the next request makes it anew); the connection's state |
+| `nmzc_plan(ctx, project, model, batch_in, batch, n, &jobs)` | the jobs of a model's plan, as `train` and `jobs` choose it (NULL project: the session's), in the plan's order |
+| `nmzc_queue_order(jobs, n)` | jobs in the queue's order, as `jobs queue` sorts them |
+| `nmzc_preset_list`, `nmzc_preset_args`, `nmzc_preset_save`, `nmzc_preset_delete`, `nmzc_preset_restore`, `nmzc_shipped_preset` | the presets, as the `preset` command keeps them (the shipped ones written first) |
+| `nmzc_devices_get(ctx, &d)` | what `show device --full` tells, with the context's own settings |
+
+The commands that read a server's list (`projects list`, `jobs queue`, `status`, `jobs wait`) read every page it sends.
 
 ## Threads
 

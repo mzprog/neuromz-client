@@ -11,6 +11,8 @@
 #define _POSIX_C_SOURCE 200809L
 #define _XOPEN_SOURCE 700
 #include "neuromz_client.h"
+#include "neuromz.h"
+#include "nmzp.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -85,11 +87,17 @@ typedef struct tc {
     int kill_on_send;       /* asked stop_after_kill seconds later */
     double killed_at, stop_after_kill;
     int stop_on_recv;       /* the stop callback says stop once this many pieces were received */
+    int kill_on_recv;       /* the server killed once this many pieces were received (and a stop, as kill_on_send) */
     size_t stop_at_out;     /* the stop callback says stop once the output has this many bytes (0: never) */
     int turns[3];           /* NMZC_EVENT_TURN: [0] ended, [1] began, [2] failed */
     int job_events;         /* NMZC_EVENT_JOB: how many, and the last one's */
     char job_seen[32], job_state[24];
     int next_line;
+    int kernels_seen, driver_seen; /* the library's CPU kernels and GPU driver in force when the last step came */
+    int refuse_connect;      /* the connect callback refuses; the connections it was asked about: */
+    int connects;
+    char connect_host[256];
+    int connect_port;
     nmzc_ctx *ctx;
 } tc;
 
@@ -141,8 +149,11 @@ static void on_event(void *user, const nmzc_event *ev) {
         if (ev->on) t->stoppable_on[ev->stop]++;
         else t->stoppable_off[ev->stop]++;
         if (ev->on && ev->message) snprintf(t->detach_msg, sizeof t->detach_msg, "%s", ev->message);
-    } else if (ev->kind == NMZC_EVENT_STEP)
+    } else if (ev->kind == NMZC_EVENT_STEP) {
         t->steps++;
+        t->kernels_seen = (int)nmz_cpu_kernels_get();
+        t->driver_seen = (int)nmz_gpu_driver_get();
+    }
     else if (ev->kind == NMZC_EVENT_TURN)
         t->turns[ev->on ? 1 : ev->stop ? 2 : 0]++;
     else if (ev->kind == NMZC_EVENT_JOB) {
@@ -160,6 +171,11 @@ static int on_stop(void *user) {
     if (t->kill_on_send && t->bytes[NMZC_TRANSFER_SENDING] > 0 && ++t->send_polls >= t->kill_on_send) {
         kill(t->kill_pid, SIGKILL); /* the connection is lost during the upload */
         t->kill_on_send = 0;
+        t->killed_at = now_s();
+    }
+    if (t->kill_on_recv && t->bytes[NMZC_TRANSFER_RECEIVING] >= t->kill_on_recv) {
+        kill(t->kill_pid, SIGKILL); /* the connection is lost during the download */
+        t->kill_on_recv = 0;
         t->killed_at = now_s();
     }
     if (t->killed_at > 0 && now_s() - t->killed_at >= t->stop_after_kill) return 1;
@@ -197,6 +213,14 @@ static const char *on_getenv(void *user, const char *name) {
     return NULL; /* nothing of the process's own environment */
 }
 
+static int on_connect(void *user, const char *host, int port) {
+    tc *t = user;
+    t->connects++;
+    snprintf(t->connect_host, sizeof t->connect_host, "%s", host);
+    t->connect_port = port;
+    return t->refuse_connect;
+}
+
 static void tc_env(tc *t, const char *name, const char *val) {
     t->env_name[t->n_env] = name;
     t->env_val[t->n_env++] = val;
@@ -204,9 +228,10 @@ static void tc_env(tc *t, const char *name, const char *val) {
 
 /* the options of the contexts tc_init makes from now on */
 static const char *g_stop_name;
-static int g_password_in_config;
 
 /* a context with every callback; progress: progress events (a terminal's line) */
+static int g_no_run_object; /* the next context keeps no steps */
+static int g_reply_timeout_ms; /* and waits so long for an answer when client.conf sets nothing (0: the program's) */
 static void tc_init(tc *t, const char *name, const char *dir, int progress) {
     nmzc_callbacks cb;
     nmzc_options o;
@@ -222,13 +247,15 @@ static void tc_init(tc *t, const char *name, const char *dir, int progress) {
     cb.read_line = on_read_line;
     cb.read_secret = on_read_secret;
     cb.getenv = on_getenv;
+    cb.connect = on_connect;
     memset(&o, 0, sizeof o);
     o.program = "client_test";
     o.program_version = "1.0";
     o.program_build = "test";
     o.progress = progress;
     o.stop_name = g_stop_name;
-    o.password_in_config = g_password_in_config;
+    o.no_run_object = g_no_run_object;
+    o.reply_timeout_ms = g_reply_timeout_ms;
     t->ctx = nmzc_create(&cb, &o);
     if (!t->ctx) abort();
 }
@@ -581,6 +608,31 @@ static void test_threads(void) {
     for (i = 0; i < N; i++) pthread_join(th[i], NULL);
     for (i = 0; i < N; i++)
         CHECK(NULL, w[i].rc == 0 && w[i].pred[0] && !strcmp(w[i].pred, w[0].pred), "thread %d: %s", i, w[i].pred);
+}
+
+/* two contexts in one program: each its own CPU kernels and GPU driver (round 4b, item 6) */
+static void test_two_settings(void) {
+    tc a, b;
+    char *av[] = {"client_test", "--cpu-kernels", "reference", "--gpu-driver", "cudnn", NULL};
+    char *bv[] = {"client_test", "--cpu-kernels", "fast", "--gpu-driver", "native", NULL};
+    int shell = 0;
+    tc_init(&a, "settings a", g_dir, 0);
+    tc_init(&b, "settings b", g_dir, 0);
+    CHECK(&a, nmzc_start(a.ctx, 5, av, &shell) == 0, "a: reference kernels, cuDNN");
+    CHECK(&b, nmzc_start(b.ctx, 5, bv, &shell) == 0, "b: fast kernels, native");
+    CHECK(&a, run(&a, "show device --full") == 0 && has(&a.out, "CPU kernels: reference") &&
+                  a.kernels_seen == NMZ_CPU_REFERENCE && a.driver_seen == NMZ_GPU_CUDNN,
+          "a keeps its own (kernels %d, driver %d)", a.kernels_seen, a.driver_seen);
+    CHECK(&b, run(&b, "show device --full") == 0 && has(&b.out, "CPU kernels: fast") &&
+                  b.kernels_seen == NMZ_CPU_FAST && b.driver_seen == NMZ_GPU_NATIVE,
+          "b keeps its own (kernels %d, driver %d)", b.kernels_seen, b.driver_seen);
+    CHECK(&a, run(&a, "show device --full") == 0 && has(&a.out, "CPU kernels: reference") &&
+                  a.kernels_seen == NMZ_CPU_REFERENCE && a.driver_seen == NMZ_GPU_CUDNN,
+          "a again (kernels %d, driver %d)", a.kernels_seen, a.driver_seen);
+    nmzc_finish(a.ctx, 0);
+    nmzc_finish(b.ctx, 0);
+    tc_free(&a);
+    tc_free(&b);
 }
 
 /* ------------------------------------------------------------ a server */
@@ -1058,21 +1110,10 @@ static void test_server_users(void) {
         CHECK(&b, run(&b, "show server") == 0 && has(&b.out, "You: alice"), "signed in with the given password");
         tc_free(&b);
         snprintf(conf2, sizeof conf2, "[alice]\nhost = 127.0.0.1:%d\nuser = alice\npassword = alice password 1\n", s.port);
-        tc_init(&b, "users key refused", dir, 0);
+        tc_init(&b, "users key", dir, 0); /* a saved password works in every program (round 4b, item 2) */
         snprintf(b.conf, sizeof b.conf, "%.1000s/given.conf", dir);
         write_file(b.conf, conf2);
         chmod(b.conf, 0600);
-        {
-            char *argv[] = {"client_test", "--profile", "alice", NULL};
-            int shell = 0;
-            CHECK(&b, nmzc_start(b.ctx, 3, argv, &shell) != 0 && has(&b.err, "a password is never kept in client.conf"),
-                  "the password key, refused");
-        }
-        tc_free(&b);
-        g_password_in_config = 1;
-        tc_init(&b, "users key", dir, 0);
-        g_password_in_config = 0;
-        snprintf(b.conf, sizeof b.conf, "%.1000s/given.conf", dir);
         {
             char *argv[] = {"client_test", "--profile", "alice", NULL};
             int shell = 0;
@@ -1080,6 +1121,24 @@ static void test_server_users(void) {
         }
         CHECK(&b, run(&b, "show server") == 0 && has(&b.out, "You: alice"), "signed in with the password key");
         tc_free(&b);
+        { /* --user and --token on the command line before it: the saved password is alice's, not another user's */
+            char *uv[] = {"client_test", "--profile", "alice", "--user", "root", NULL};
+            char *tv[] = {"client_test", "--profile", "alice", "--token", "not-a-token-of-this-server-0123456789", NULL};
+            int shell = 0, rc;
+            tc_init(&b, "users key --user", dir, 0);
+            snprintf(b.conf, sizeof b.conf, "%.1000s/given.conf", dir);
+            rc = nmzc_start(b.ctx, 5, uv, &shell);
+            if (rc == 0) rc = run(&b, "show server");
+            CHECK(&b, rc != 0 && has(&b.err, "no password for root") && !has(&b.out, "You: "),
+                  "--user root: not alice's saved password");
+            tc_free(&b);
+            tc_init(&b, "users key --token", dir, 0);
+            snprintf(b.conf, sizeof b.conf, "%.1000s/given.conf", dir);
+            rc = nmzc_start(b.ctx, 5, tv, &shell);
+            if (rc == 0) rc = run(&b, "show server");
+            CHECK(&b, rc != 0 && !has(&b.out, "You: alice"), "--token: the token, not the saved password");
+            tc_free(&b);
+        }
     }
     CHECK(&r, run(&r, "user delete alice") == 0 && has(&r.out, "Deleted user alice"), "user delete");
     nmzc_finish(r.ctx, 0);
@@ -1133,6 +1192,368 @@ static void test_reply_timeout(void) {
     }
     tc_free(&u);
     close(s);
+}
+
+/* the connect callback is asked before a connection, to the profile's server or to --host's, and may refuse it
+ * (round 4b, item 5) */
+static void test_connect_refused(void) {
+    tc u;
+    char dir[1100];
+    int rc;
+    snprintf(dir, sizeof dir, "%s/refuse", g_dir);
+    mkdir(dir, 0700);
+    tc_init(&u, "connect refused", dir, 0);
+    write_file(u.conf, "default = far\n[far]\nhost = far.invalid:6769\ntoken = refused-test-token\n");
+    chmod(u.conf, 0600);
+    u.refuse_connect = 1;
+    {
+        char *argv[] = {"client_test", NULL};
+        int shell = 0;
+        CHECK(&u, nmzc_start(u.ctx, 1, argv, &shell) == 0, "a session on the profile");
+    }
+    rc = run(&u, "models list");
+    CHECK(&u, rc != 0 && u.connects == 1 && !strcmp(u.connect_host, "far.invalid") && u.connect_port == 6769 &&
+                  has(&u.err, "the connection is refused by client_test"),
+          "the profile's server, asked and refused (%d: %s:%d)", u.connects, u.connect_host, u.connect_port);
+    rc = run(&u, "jobs list");
+    CHECK(&u, rc != 0 && u.connects == 1, "said once in the session (%d)", u.connects);
+    nmzc_finish(u.ctx, 0);
+    tc_free(&u);
+    tc_init(&u, "connect refused --host", dir, 0);
+    u.refuse_connect = 1;
+    {
+        char *argv[] = {"client_test", "--host", "127.0.0.1:1", "--token", "refused-test-token", "models", "list", NULL};
+        int shell = 0;
+        rc = nmzc_start(u.ctx, 7, argv, &shell);
+    }
+    CHECK(&u, rc != 0 && u.connects == 1 && !strcmp(u.connect_host, "127.0.0.1") && u.connect_port == 1 &&
+                  has(&u.err, "the connection is refused by client_test"),
+          "--host's server, asked and refused (%d: %s:%d)", u.connects, u.connect_host, u.connect_port);
+    nmzc_finish(u.ctx, rc);
+    tc_free(&u);
+}
+
+/* a download's writes: whether its head was there at the first */
+typedef struct dl_seen {
+    struct nmzp_val **head;
+    int writes, head_at_first;
+} dl_seen;
+static int on_download(void *user, const void *p, size_t n) {
+    dl_seen *s = user;
+    (void)p, (void)n;
+    if (!s->writes++) s->head_at_first = *s->head != NULL;
+    return 0;
+}
+
+/* the configuration and the server for a program that shows them itself (NeuroMZ Lab): a profile read as a command
+ * reads it, client.conf's lines, a request on the session's connection, a model's plan, the queue's order, and a
+ * context that keeps no steps (round 4b, item 1) */
+static void test_for_programs(void) {
+    server s;
+    tc t;
+    nmzc_profile p;
+    nmzc_conf_line l;
+    nmzc_link link;
+    char dir[1100], tok_path[1200], conf[2400], message[1200], batch[64];
+    const char *tok = "client-test-program-token-0123456789";
+    struct nmzp_val *answer = NULL, *jobs = NULL;
+    int line = -1, kinds[8], k = 0, rc;
+    memset(&s, 0, sizeof s);
+    snprintf(dir, sizeof dir, "%s/programs", g_dir);
+    mkdir(dir, 0700);
+    /* the lines, as the commands read them */
+    memset(&l, 0, sizeof l);
+    l.text = "\xEF\xBB\xBF# a comment\ndefault = a\n[a]\nhost = h # its host\n[b\n";
+    while (k < 8 && (kinds[k] = nmzc_conf_line_next(&l)) != NMZC_CONF_END && kinds[k] != NMZC_CONF_BROKEN) {
+        if (kinds[k] == NMZC_CONF_KEY && !strcmp(l.key, "host"))
+            CHECK(NULL, !strcmp(l.value, "h") && !strcmp(l.section, "a") && !strncmp(l.text + l.value_at, "h", 1),
+                  "a key's value, its section and its place");
+        k++;
+    }
+    CHECK(NULL, k == 4 && kinds[0] == NMZC_CONF_OTHER && kinds[1] == NMZC_CONF_KEY && kinds[2] == NMZC_CONF_SECTION &&
+                    kinds[4] == NMZC_CONF_BROKEN && l.number == 5 && !strcmp(l.problem, "a bad [profile] line"),
+          "the kinds of lines (%d, line %d)", k, l.number);
+    path_in(tok_path, sizeof tok_path, dir, "tokens.conf");
+    snprintf(conf, sizeof conf, "admin admin %s\n", tok);
+    write_file(tok_path, conf);
+    if (server_start(&s, "programs", NULL, NULL)) {
+        CHECK(NULL, 0, "the test server did not start (see %s/server.out)", s.dir);
+        server_stop(&s);
+        return;
+    }
+    tc_init(&t, "for programs", dir, 1);
+    /* a profile, with a saved password, and one with a mistake */
+    snprintf(conf, sizeof conf,
+             "default = srv\ncpu_kernels = reference\n[srv]\nhost = 127.0.0.1:%d\ntoken = %s\nsave = server\n"
+             "[pw]\nhost = 127.0.0.1:%d\nuser = alice\npassword = saved one\n[bad]\nhost = h\nport = 70000\n",
+             s.port, tok, s.port);
+    write_file(t.conf, conf);
+    chmod(t.conf, 0600);
+    rc = nmzc_profile_read(t.ctx, NULL, &p, message, sizeof message, &line);
+    CHECK(&t, rc == 0 && !strcmp(p.name, "srv") && !p.local && p.port == s.port && !strcmp(p.cpu_kernels, "reference") &&
+                  !strcmp(p.save, "server"),
+          "the default profile (%d: %s)", rc, message);
+    rc = nmzc_profile_read(t.ctx, "pw", &p, message, sizeof message, &line);
+    CHECK(&t, rc == 0 && !strcmp(p.user, "alice") && !strcmp(p.password, "saved one"), "a saved password (%d)", rc);
+    rc = nmzc_profile_read(t.ctx, "bad", &p, message, sizeof message, &line);
+    CHECK(&t, rc == -1 && line == 13 && strstr(message, ":13: port is 1..65535"), "a mistake, and its line (%d: %s)",
+          line, message);
+    rc = nmzc_profile_read(t.ctx, "local", &p, message, sizeof message, &line);
+    CHECK(&t, rc == 0 && p.local && !strcmp(p.name, "local"), "this computer (%d, %s)", rc, p.name);
+    {
+        char *argv[] = {"client_test", NULL};
+        int shell = 0;
+        CHECK(&t, nmzc_start(t.ctx, 1, argv, &shell) == 0 && shell == 1, "a session on the server");
+    }
+    nmzc_link_get(t.ctx, &link);
+    CHECK(&t, !link.connected && !link.greeted, "not connected before a request");
+    {
+        nmzp_buf b;
+        nmzp_mw w;
+        nmzp_buf_init(&b);
+        nmzp_mw_init(&w, &b);
+        nmzp_mw_map(&w);
+        nmzp_mw_kstr(&w, "op", "server.info");
+        nmzp_mw_end_map(&w);
+        rc = nmzc_ask(t.ctx, b.data, b.len, &answer);
+        CHECK(&t, rc == 0 && answer && nmzp_get_str(answer, "version"), "asked directly (%d)", rc);
+        nmzp_val_free(answer);
+        nmzp_buf_free(&b);
+        nmzp_buf_init(&b);
+        nmzp_mw_init(&w, &b);
+        nmzp_mw_map(&w);
+        nmzp_mw_kstr(&w, "op", "models.describe");
+        nmzp_mw_kstr(&w, "name", "none-such");
+        nmzp_mw_end_map(&w);
+        rc = nmzc_ask(t.ctx, b.data, b.len, &answer);
+        {
+            nmzc_failure f;
+            nmzc_failure_get(t.ctx, &f);
+            CHECK(&t, rc == 1 && !answer && f.reached && f.code == NMZP_E_NOT_FOUND && f.server_message[0],
+                  "a refusal, in the server's words (%d: %s)", rc, f.server_message);
+        }
+        nmzp_buf_free(&b);
+    }
+    nmzc_link_get(t.ctx, &link);
+    CHECK(&t, link.connected && link.greeted && link.server[0] && !link.needs_password, "connected");
+    CHECK(&t, nmzc_has(t.ctx, "job-queue") == 1 && nmzc_has(t.ctx, "no-such-capability") == 0, "its capabilities");
+    /* a plan: none, then a job of no plan */
+    rc = nmzc_plan(t.ctx, NULL, "ct-plan", NULL, batch, sizeof batch, &jobs);
+    CHECK(&t, rc == 0 && jobs && jobs->n == 0 && !batch[0], "no plan (%d)", rc);
+    nmzp_val_free(jobs);
+    CHECK(&t, run(&t, "new 2 4 1 --name ct-plan --seed 1") == 0, "a model");
+    {
+        char data[1200];
+        path_in(data, sizeof data, dir, "xor.csv");
+        write_file(data, "a,b,y\n0,0,0\n0,1,1\n1,0,1\n1,1,0\n");
+        CHECK(&t, run(&t, "train %s --epochs 2000 --batch 1 --detach", data) == 0, "a job");
+    }
+    rc = nmzc_plan(t.ctx, NULL, "ct-plan", NULL, batch, sizeof batch, &jobs);
+    CHECK(&t, rc == 0 && jobs && (jobs->n == 1 || jobs->n == 0) && !batch[0], "the model's job, in no plan (%d, %zu)", rc,
+          jobs ? jobs->n : 0);
+    if (jobs && jobs->n) {
+        const struct nmzp_val *q[2];
+        q[0] = jobs->items[0];
+        q[1] = jobs->items[0];
+        nmzc_queue_order(q, 2);
+        CHECK(&t, q[0] == jobs->items[0], "the queue's order");
+    }
+    nmzp_val_free(jobs);
+    { /* a download's first map is there for the first write (Lab reads the size from it there) */
+        nmzp_buf b;
+        nmzp_mw w;
+        struct nmzp_val *head = NULL;
+        dl_seen seen = {&head, 0, 0};
+        nmzp_buf_init(&b);
+        nmzp_mw_init(&w, &b);
+        nmzp_mw_map(&w);
+        nmzp_mw_kstr(&w, "op", "models.download");
+        nmzp_mw_kstr(&w, "name", "ct-plan");
+        nmzp_mw_kbool(&w, "parameters", 0);
+        nmzp_mw_end_map(&w);
+        rc = nmzc_ask_download(t.ctx, b.data, b.len, &head, on_download, &seen);
+        CHECK(&t, rc == 0 && head && seen.writes > 0 && seen.head_at_first, "a download's head, before its bytes (%d, %d)",
+              rc, seen.writes);
+        nmzp_val_free(head);
+        nmzp_buf_free(&b);
+    }
+    /* a connection made anew greets anew: the link says what this one did */
+    nmzc_disconnect(t.ctx);
+    nmzc_link_get(t.ctx, &link);
+    CHECK(&t, !link.connected, "disconnected");
+    CHECK(&t, nmzc_has(t.ctx, "job-queue") == 1, "connected again");
+    nmzc_link_get(t.ctx, &link);
+    CHECK(&t, link.connected && link.greeted && link.auth[0], "greeted again (%s)", link.auth);
+    nmzc_finish(t.ctx, 0);
+    tc_free(&t);
+    server_stop(&s);
+}
+
+/* the presets and the devices, as the `preset` command and `show device --full` keep and tell them; each context
+ * with its own CPU kernels (round 4b, items 1 and 6); a program's own reply timeout */
+static void test_presets_devices(void) {
+    tc t, u;
+    char dir[1100], **args = NULL, summary[300];
+    const char *const mine[] = {"2", "8:relu", "1", "--loss", "bce"};
+    nmzc_preset *all = NULL;
+    nmzc_devices d;
+    size_t count = 0, shipped = 0, i;
+    int n = 0, rc, written = 0, found = 0;
+    snprintf(dir, sizeof dir, "%s/presets", g_dir);
+    mkdir(dir, 0700);
+    tc_init(&t, "presets", dir, 0);
+    write_file(t.conf, "default = here\ncpu_kernels = reference\n[here]\nmode = local\n");
+    chmod(t.conf, 0600);
+    while (nmzc_shipped_preset(shipped)) shipped++;
+    CHECK(&t, shipped > 0, "the shipped ones (%zu)", shipped);
+    rc = nmzc_preset_list(t.ctx, &all, &count);
+    for (i = 0; i < count; i++) found += !strcmp(all[i].name, nmzc_shipped_preset(0));
+    CHECK(&t, rc == 0 && count == shipped && found == 1, "written, and listed (%d, %zu)", rc, count);
+    free(all);
+    CHECK(&t, nmzc_preset_save(t.ctx, "mine", 5, mine) == 0, "saved");
+    rc = nmzc_preset_args(t.ctx, "mine", &args, &n, summary, sizeof summary);
+    CHECK(&t, rc == 0 && n == 5 && !strcmp(args[1], "8:relu") && !strcmp(args[4], "bce"), "its arguments (%d, %d)", rc, n);
+    nmzc_preset_args_free(args, n);
+    CHECK(&t, nmzc_preset_delete(t.ctx, "mine") == 0, "deleted");
+    {
+        nmzc_failure f;
+        rc = nmzc_preset_delete(t.ctx, "mine");
+        nmzc_failure_get(t.ctx, &f);
+        CHECK(&t, rc == -1 && f.failed && strstr(f.message, "no preset named 'mine' (`preset list`)"), "gone (%s)",
+              f.message);
+        rc = nmzc_preset_restore(t.ctx, "mine", &written);
+        nmzc_failure_get(t.ctx, &f);
+        CHECK(&t, rc == -1 && strstr(f.message, "'mine' is not a preset shipped with the program"), "not shipped (%s)",
+              f.message);
+    }
+    CHECK(&t, nmzc_preset_restore(t.ctx, NULL, &written) == 0 && written == (int)shipped, "restored (%d)", written);
+    CHECK(&t, !t.out.n && !t.err.n, "and nothing written");
+    {
+        char *argv[] = {"client_test", NULL};
+        int shell = 0;
+        CHECK(&t, nmzc_start(t.ctx, 1, argv, &shell) == 0, "a local session");
+    }
+    {
+        char other[1200], *argv[] = {"client_test", NULL};
+        int shell = 0;
+        snprintf(other, sizeof other, "%s/other", dir);
+        mkdir(other, 0700);
+        tc_init(&u, "devices, defaults", other, 0);
+        write_file(u.conf, "default = here\n[here]\nmode = local\n");
+        chmod(u.conf, 0600);
+        CHECK(&u, nmzc_start(u.ctx, 1, argv, &shell) == 0, "another local session");
+    }
+    nmzc_devices_get(t.ctx, &d);
+    CHECK(&t, d.count == 2 && !strcmp(d.all[0].name, "cpu") && d.all[0].ready && !strcmp(d.all[1].name, "cuda") &&
+                  d.chosen[0] && !d.fast_kernels && d.threads > 0,
+          "the devices, with client.conf's reference kernels (%s)", d.chosen);
+    nmzc_devices_get(u.ctx, &d);
+    CHECK(&u, d.fast_kernels, "another context: its own, the fast ones");
+    nmzc_devices_get(t.ctx, &d);
+    CHECK(&t, !d.fast_kernels, "and the first one's stay");
+    nmzc_finish(u.ctx, 0);
+    tc_free(&u);
+    nmzc_finish(t.ctx, 0);
+    tc_free(&t);
+    { /* a program's own timeout, where client.conf sets none: a server that never greets is given up on then */
+        struct sockaddr_in a;
+        socklen_t len = sizeof a;
+        int lsock = socket(AF_INET, SOCK_STREAM, 0);
+        double t0;
+        memset(&a, 0, sizeof a);
+        a.sin_family = AF_INET;
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        if (lsock < 0 || bind(lsock, (struct sockaddr *)&a, sizeof a) || listen(lsock, 4) ||
+            getsockname(lsock, (struct sockaddr *)&a, &len)) {
+            CHECK(NULL, 0, "a silent server");
+            if (lsock >= 0) close(lsock);
+            return;
+        }
+        g_reply_timeout_ms = 1500;
+        tc_init(&t, "a program's timeout", dir, 0);
+        g_reply_timeout_ms = 0;
+        {
+            char conf[300];
+            snprintf(conf, sizeof conf, "default = s\n[s]\nhost = 127.0.0.1:%d\ntoken = silent-test-token\n",
+                     ntohs(a.sin_port));
+            write_file(t.conf, conf);
+            chmod(t.conf, 0600);
+        }
+        {
+            char *argv[] = {"client_test", NULL};
+            int shell = 0;
+            CHECK(&t, nmzc_start(t.ctx, 1, argv, &shell) == 0, "a session on it");
+        }
+        t0 = now_s();
+        rc = nmzc_has(t.ctx, "job-queue");
+        CHECK(&t, rc == -1 && now_s() - t0 < 10, "given up on after the program's 1.5 s (%d, %.1f s)", rc, now_s() - t0);
+        nmzc_finish(t.ctx, 0);
+        tc_free(&t);
+        close(lsock);
+    }
+}
+
+/* a context that keeps no steps: its run's object stays as it was */
+static void test_no_run_object(void) {
+    tc t;
+    char dir[1100], *json;
+    int i;
+    snprintf(dir, sizeof dir, "%s/nosteps", g_dir);
+    mkdir(dir, 0700);
+    g_no_run_object = 1;
+    tc_init(&t, "no run object", dir, 1);
+    g_no_run_object = 0;
+    for (i = 0; i < 3; i++) run(&t, "version");
+    CHECK(&t, strstr(nmzc_result(t.ctx), "\"version\"") != NULL, "the last result is there");
+    json = nmzc_run_json(t.ctx, 0);
+    CHECK(&t, json && !strstr(json, "\"version\""), "no step kept (%s)", json ? json : "");
+    free(json);
+    nmzc_finish(t.ctx, 0);
+    tc_free(&t);
+}
+
+/* the connection lost while a model downloads: a stop while it waits to ask for the rest ends it at once (round 4b,
+ * item 6) */
+static void test_download_stop(void) {
+    server s;
+    tc t;
+    char dir[1100], tok_path[1200], conf[2400], file[1200];
+    const char *tok = "client-test-download-token-0123456789";
+    double took;
+    int rc;
+    memset(&s, 0, sizeof s);
+    snprintf(dir, sizeof dir, "%s/dl", g_dir);
+    mkdir(dir, 0700);
+    path_in(tok_path, sizeof tok_path, dir, "tokens.conf");
+    snprintf(conf, sizeof conf, "admin admin %s\n", tok);
+    write_file(tok_path, conf);
+    if (server_start(&s, "dl", NULL, NULL)) {
+        CHECK(NULL, 0, "the test server did not start (see %s/server.out)", s.dir);
+        server_stop(&s);
+        return;
+    }
+    tc_init(&t, "download stop", dir, 1);
+    snprintf(conf, sizeof conf, "default = srv\n[srv]\nhost = 127.0.0.1:%d\ntoken = %s\nsave = server\n", s.port, tok);
+    write_file(t.conf, conf);
+    chmod(t.conf, 0600);
+    {
+        char *argv[] = {"client_test", NULL};
+        int shell = 0;
+        CHECK(&t, nmzc_start(t.ctx, 1, argv, &shell) == 0 && shell == 1, "a session on the server");
+    }
+    CHECK(&t, run(&t, "new 2 2048 2048 1 --name ct-big --seed 1") == 0, "a large model on the server");
+    path_in(file, sizeof file, dir, "big.nmz");
+    t.kill_pid = s.pid;
+    t.kill_on_recv = 2;
+    t.stop_after_kill = 0.5;
+    memset(t.bytes, 0, sizeof t.bytes);
+    rc = run(&t, "save %s", file);
+    took = now_s() - t.killed_at;
+    CHECK(&t, t.killed_at > 0 && rc != 0 && has(&t.err, "asking for the rest") && took < 1.5,
+          "stopped in the wait: rc %d, %.2f s after the server went (the wait is 2 s)", rc, took);
+    nmzc_finish(t.ctx, 0);
+    tc_free(&t);
+    server_stop(&s);
 }
 
 /* generate's step (NMZC_EVENT_STEP, nmzc_result) has the text it made also when the text was written as it came
@@ -1194,6 +1615,12 @@ int main(int argc, char **argv) {
     test_threads();
     test_generate_step();
     test_reply_timeout();
+    test_download_stop();
+    test_two_settings();
+    test_connect_refused();
+    test_for_programs();
+    test_presets_devices();
+    test_no_run_object();
     if (g_server) {
         test_server_tokens();
         test_server_users();

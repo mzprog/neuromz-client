@@ -18,9 +18,10 @@
  *     password_command = pass show neuromz/alice   # or password_env = VAR, or a prompt
  *     project = forecasts      # the project requests act in (default: the user's own)
  *
- * The password itself is never in client.conf: it comes from
- * password_command (the first line it prints), the variable password_env
- * names (NEUROMZ_PASSWORD by default) or a prompt on the terminal. `project
+ * The password comes from the profile's `password` (saved there, by NeuroMZ
+ * Lab or by hand), password_command (the first line it prints), the variable
+ * password_env names (NEUROMZ_PASSWORD by default) or a prompt on the
+ * terminal; --user and --token on the command line come first. `project
  * use NAME` remembers a project per profile in client.state beside
  * client.conf; --project and NEUROMZ_PROJECT come first.
  *
@@ -378,7 +379,11 @@ static int r_save(nmzci_state *st, int argc, char **argv) {
         }
         nmzci_eprintf("(the download of %s broke off at %.1f MiB: %s; asking for the rest)\n", st->remote.model,
                 sink.n / 1048576.0, rp.e.message);
-        nmzci_sleep_ms(2000 * (attempt + 1));
+        if (nmzci_wait_ms(2000 * (attempt + 1))) { /* stopped while it waits: the lost connection is said, the part stays */
+            int rc = nmzci_server_error(st, &rp);
+            nmzci_reply_free(&rp);
+            return rc;
+        }
     }
     nmzci_reply_free(&rp);
     if (nmzci_replace_file(part, file)) return nmzci_fail("cannot write %s", file);
@@ -1313,7 +1318,7 @@ static int r_train(nmzci_state *st, int argc, char **argv) {
         {
             char *pids[64];
             for (j = 0; j < n; j++) pids[j] = ids[j];
-            rc = nmzci_remote_jobs_wait(st, n, pids) ? 1 : 0;
+            rc = nmzci_remote_jobs_wait(st, n, pids, 1) ? 1 : 0;
         }
         goto out;
     }
@@ -1439,7 +1444,7 @@ static int r_train(nmzci_state *st, int argc, char **argv) {
             nmzci_reply_free(&rp);
             if (!ok) rc = nmzci_fail("out of memory%s", NULL);
             else if (st->remote.detach) rc = print_detached(st, pids[n - 1], "train", 0);
-            else rc = nmzci_remote_jobs_wait(st, n, pids) ? 1 : 0;
+            else rc = nmzci_remote_jobs_wait(st, n, pids, 0) ? 1 : 0; /* (`jobs` is the ids already) */
             for (q = 0; pids && q < n; q++) free(pids[q]);
             free(pids);
             goto out;
@@ -1953,7 +1958,7 @@ static int r_step(nmzci_state *st, int argc, char **argv) {
     }
     nmzci_json_num("loss", L);
     nmzci_json_bool("applied", 1);
-    nmzci_json_int("step", step);
+    nmzci_json_int("step_number", step);
     nmzci_json_num("loss_after", L_after);
     nmzci_json_num("update_norm", norm);
     nmzci_json_num("update_max", mx);
@@ -2768,62 +2773,32 @@ static int stage_end_line(nmzci_state *st, const stage_job *sj, long long n, dou
  * jobs in turn), followed in one live line (the stage, the job's own progress line, the time left for the stage
  * and for the plan), and a line for each stage as it ends */
 static int wait_model(nmzci_state *st, const char *model) {
-    req r;
     reply rp;
-    const nmzp_val *it, *first = NULL;
+    nmzp_val *it = NULL;
     stage_job *sj = NULL;
     long long n = 0, total;
     int m = 0, i, bad = 0;
     double sum = 0;
     int nsum = 0;
     char batch[64] = "";
-    begin(&r, "jobs.list");
-    nmzp_mw_kint(&r.w, "limit", 1000);
-    if (nmzci_remote_call(st, &r, &rp)) {
+    if (nmzci_plan_find(st, model, "", batch, sizeof batch, &it, &rp)) { /* (remote_ask.c: as a program finds it) */
         int rc = nmzci_server_error(st, &rp);
         nmzci_reply_free(&rp);
         return rc;
     }
-    it = nmzp_get(rp.v, "items");
-    for (i = it ? (int)it->n - 1 : -1; i >= 0; i--) { /* oldest first: the model's oldest unfinished job */
-        const nmzp_val *j = it->items[i];
-        int gone = 0;
-        nmzp_get_bool(j, "model_gone", &gone);
-        if (!gone && nmzp_get_str(j, "model") && !strcmp(nmzp_get_str(j, "model"), model) && nmzp_get_str(j, "state") &&
-            !job_ended(nmzp_get_str(j, "state"))) {
-            first = j;
-            break;
-        }
-    }
-    for (i = 0; !first && it && i < (int)it->n; i++) { /* none: its newest plan, ended (its stages' lines) */
-        const nmzp_val *j = it->items[i];
-        int gone = 0;
-        nmzp_get_bool(j, "model_gone", &gone);
-        if (!gone && nmzp_get_str(j, "model") && !strcmp(nmzp_get_str(j, "model"), model) &&
-            nmzp_get(nmzp_get(j, "stage"), "k"))
-            first = j;
-    }
-    if (!first) {
-        nmzci_reply_free(&rp);
+    if (!it->n) {
+        nmzp_val_free(it);
         nmzci_printf("Model %s on %s: no job running or waiting\n", model, nmzci_remote_where(st));
         return 0;
     }
-    if (nmzp_get(nmzp_get(first, "stage"), "k") && nmzp_get_str(first, "batch")) /* a plan: its batch */
-        snprintf(batch, sizeof batch, "%s", nmzp_get_str(first, "batch"));
     sj = calloc(it->n, sizeof *sj);
     if (!sj) {
-        nmzci_reply_free(&rp);
+        nmzp_val_free(it);
         return nmzci_fail("out of memory%s", NULL);
     }
-    for (i = (int)it->n - 1; i >= 0; i--) {
+    for (i = 0; i < (int)it->n; i++) {
         const nmzp_val *j = it->items[i], *sg = nmzp_get(j, "stage");
         const char *state = nmzp_get_str(j, "state") ? nmzp_get_str(j, "state") : "?";
-        int gone = 0;
-        nmzp_get_bool(j, "model_gone", &gone);
-        if (gone || !nmzp_get_str(j, "model") || strcmp(nmzp_get_str(j, "model"), model)) continue;
-        if (batch[0] ? !nmzp_get_str(j, "batch") || strcmp(nmzp_get_str(j, "batch"), batch) || !nmzp_get(sg, "k")
-                  : job_ended(state))
-            continue;
         snprintf(sj[m].id, sizeof sj[m].id, "%s", nmzp_get_str(j, "id") ? nmzp_get_str(j, "id") : "?");
         sj[m].finished = job_ended(state);
         if (batch[0]) {
@@ -2838,7 +2813,7 @@ static int wait_model(nmzci_state *st, const char *model) {
         }
         m++;
     }
-    nmzci_reply_free(&rp);
+    nmzp_val_free(it);
     qsort(sj, (size_t)m, sizeof *sj, cmp_stage);
     total = batch[0] && n > 0 ? n : m;
     {
@@ -2903,12 +2878,12 @@ static int wait_model(nmzci_state *st, const char *model) {
 int nmzci_remote_jobs_follow(nmzci_state *st, const char *id) {
     char *ids[1];
     ids[0] = (char *)id;
-    return nmzci_remote_jobs_wait(st, 1, ids);
+    return nmzci_remote_jobs_wait(st, 1, ids, 1);
 }
 
 /* jobs wait: each job's progress line until it ends (watch_job), then its end in a line, as an attached command
  * says it */
-int nmzci_remote_jobs_wait(nmzci_state *st, int n, char **ids) {
+int nmzci_remote_jobs_wait(nmzci_state *st, int n, char **ids, int count) {
     int k, ok = 0;
     for (k = 0; k < n; k++) {
         follow s;
@@ -2991,7 +2966,7 @@ int nmzci_remote_jobs_wait(nmzci_state *st, int n, char **ids) {
     }
     if (n > 1) nmzci_printf("%d of %d job(s) succeeded\n", ok, n);
     nmzci_json_int("succeeded", ok);
-    nmzci_json_int("jobs", n);
+    if (count) nmzci_json_int("jobs", n);
     return ok == n ? 0 : 1;
 }
 

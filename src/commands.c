@@ -556,7 +556,7 @@ static void step_summary(nmz_net *net, const float *before, double L, double L_a
     }
     free(after);
     nmzci_printf("step %ld done in %s, loss %.4g -> %.4g\n", nmz_net_step(net), CLI_DUR(secs), L, L_after);
-    nmzci_json_int("step", nmz_net_step(net));
+    nmzci_json_int("step_number", nmz_net_step(net));
     nmzci_json_num("loss_after", L_after);
     nmzci_json_num("update_norm", sqrt(sq));
     nmzci_json_num("update_max", mx);
@@ -1592,9 +1592,10 @@ static const struct {
      "The server's users (users mode; an admin, except `passwd` of yourself and `show` of yourself).\n"
      "  `create` asks for a password twice on a terminal (--password-stdin: one line of standard input;\n"
      "  --no-password: none yet, only API tokens); --admin makes an administrator. `passwd` changes a\n"
-     "  password (yours, or NAME's as an admin). Passwords never go into client.conf: a profile names the\n"
-     "  user and password_env or password_command. `quota NAME MB` sets a user's storage quota (an admin;\n"
-     "  `inherit`: the server's quota_per_user_mb again); `quota NAME` shows their storage (`show storage`)."},
+     "  password (yours, or NAME's as an admin). A profile names the user and where the password comes\n"
+     "  from: password (saved there), password_env or password_command. `quota NAME MB` sets a user's\n"
+     "  storage quota (an admin; `inherit`: the server's quota_per_user_mb again); `quota NAME` shows their\n"
+     "  storage (`show storage`)."},
     {"token", "token create NAME [--scope read|train|admin] [--expires-hours H] [--user U] | token list [--all] | token delete NAME",
      "API tokens for scripts (users mode): `create` prints a token once (the server keeps only its hash),\n"
      "  with your rights or fewer (--scope), valid for H hours (--expires-hours) or until deleted; an admin\n"
@@ -1795,7 +1796,8 @@ static const char k_options_help[] =
     "  --explain         the reasons, where a command teaches something (new: one line per choice)\n"
     "  --profile NAME    a profile of client.conf (a neuromz-server, or mode = local; `local` always works)\n"
     "  --host HOST[:PORT] --token TOKEN   a neuromz-server without a profile\n"
-    "  --user NAME       a password login (password_command, password_env, $NEUROMZ_PASSWORD, or asked)\n"
+    "  --user NAME       a password login (the profile's saved password when it is its user, password_command,\n"
+    "                    password_env, $NEUROMZ_PASSWORD, or asked)\n"
     "  --project NAME    the project to act in on a server\n"
     "  --device auto|cpu|cuda   where networks compute (`show device`)\n"
     "  --cpu-kernels fast|reference   --gpu-driver native|cudnn   the CPU and GPU code\n"
@@ -1964,7 +1966,7 @@ static int run_command(nmzci_state *st, int argc, char **argv) {
             /* the teaching views compute with the reference loops, whatever --cpu-kernels says */
             if (ref) nmz_cpu_kernels_set_thread(NMZ_CPU_REFERENCE);
             rc = k_cmds[i].fn(st, argc, argv);
-            if (ref) nmz_cpu_kernels_set_thread(-1);
+            if (ref) nmz_cpu_kernels_set_thread(CX->cpu_kernels); /* (the context's again) */
             return rc;
         }
     nmzci_eprintf("error: unknown command '%s' (type `help`)\n", argv[0]);

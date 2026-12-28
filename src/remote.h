@@ -37,6 +37,27 @@ int nmzci_remote_download(nmzci_state *st, req *r, nmzp_buf *out, reply *rp);
 int nmzci_remote_download_to(nmzci_state *st, req *r, nmzp_write_fn write, void *user, reply *rp);
 int nmzci_remote_predict_one(nmzci_state *st, const float *x, int n_in, float *y, int n_out); /* show sample */
 void nmzci_reply_free(reply *rp);
+
+/* every page of a listing (§7.5), each from the one before's "next": its items in order, and the answers they are in */
+typedef struct nmzci_pages {
+    reply *pages;
+    size_t page_count;
+    const nmzp_val **items;
+    size_t count;
+} nmzci_pages;
+/* args (or NULL) adds the request's arguments to each page's (after "op", "project"); 0 = *out has them all, to free;
+ * else *fail is the answer that failed (to give to nmzci_server_error and free), and *out is empty */
+int nmzci_remote_list(nmzci_state *st, const char *op, void (*args)(nmzp_mw *w, void *user), void *user,
+                      nmzci_pages *out, reply *fail);
+void nmzci_pages_free(nmzci_pages *p);
+/* The jobs of a model's plan, as `jobs wait MODEL` takes them (remote_ask.c): with batch_in "", the plan of the
+ * model's oldest job that has not ended, else its newest plan; its batch into batch ("": those jobs are in no plan,
+ * and the model's jobs that have not ended are taken). *out: an array of the jobs, by stage (else the oldest first),
+ * to free with nmzp_val_free. 0 = ok; 1 = *fail is why not */
+int nmzci_plan_find(nmzci_state *st, const char *model, const char *batch_in, char *batch, size_t bn, nmzp_val **out,
+                    reply *fail);
+/* waiting jobs in the order they start, as `jobs queue` shows them: by their "order" */
+void nmzci_queue_sort(const nmzp_val **jobs, size_t n);
 /* the error, with the server, user and project it came from; returns 1 */
 int nmzci_server_error(nmzci_state *st, const reply *rp);
 /* the project requests act in, as a name for messages */
@@ -48,7 +69,7 @@ void nmzci_remote_show_heading(nmzci_state *st);
 int nmzci_remote_remember_project(nmzci_state *st, const char *project);
 
 /* jobs wait ID... (0: every job succeeded) and jobs output ID [FILE] (remote.c) */
-int nmzci_remote_jobs_wait(nmzci_state *st, int n, char **ids);
+int nmzci_remote_jobs_wait(nmzci_state *st, int n, char **ids, int count);
 int nmzci_remote_jobs_follow(nmzci_state *st, const char *id); /* jobs show ID --follow */
 int nmzci_remote_show_storage(nmzci_state *st, int argc, char **argv); /* show storage */
 int nmzci_remote_jobs_output(nmzci_state *st, const char *id, const char *path);

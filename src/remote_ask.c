@@ -1,0 +1,401 @@
+/* remote_ask.c — the session's server asked directly, for a program that shows a server's data itself (NeuroMZ Lab,
+ * neuromz_client.h's nmzc_ask): on the connection the commands use, made and logged in as for them; and the choices
+ * that a command and such a program must make the same way: which jobs are a model's plan (`jobs wait MODEL`), and
+ * the order in which waiting jobs start (`jobs queue`). */
+#include "client.h"
+#include "ctx.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+#include "nmzp.h"
+#include "remote.h"
+#include "remote_internal.h"
+
+/* ---------------------------------------------------------- the plan of a model */
+
+static int ended(const char *state) {
+    return state && (!strcmp(state, "succeeded") || !strcmp(state, "failed") || !strcmp(state, "cancelled") ||
+                     !strcmp(state, "interrupted"));
+}
+
+/* the server's states of a job that has not ended (jobs.list's filter) */
+static const char *const k_unended[] = {"queued", "preparing", "running", "held"};
+
+static int is_on(const nmzp_val *j, const char *model) {
+    int gone = 0;
+    const char *m = nmzp_get_str(j, "model");
+    nmzp_get_bool(j, "model_gone", &gone);
+    return !gone && m && !strcmp(m, model);
+}
+
+static long long created(const nmzp_val *j) {
+    long long t = 0;
+    nmzp_get_int(j, "created", &t);
+    return t;
+}
+
+static int has_stage(const nmzp_val *j) { return nmzp_get(nmzp_get(j, "stage"), "k") != NULL; }
+
+static void state_args(nmzp_mw *w, void *user) { nmzp_mw_kstr(w, "state", (const char *)user); }
+static void batch_args(nmzp_mw *w, void *user) { nmzp_mw_kstr(w, "batch", (const char *)user); }
+
+/* a list of values that one owns: the items of pages, taken over */
+static int take_items(nmzci_pages *p, nmzp_val ***items, size_t *n) {
+    size_t i, k;
+    nmzp_val **more = realloc(*items, (*n + p->count + 1) * sizeof *more);
+    if (!more) return -1;
+    *items = more;
+    for (i = 0; i < p->page_count; i++) {
+        nmzp_val *page = p->pages[i].v, *it = NULL;
+        for (k = 0; page && k < page->n; k++)
+            if (page->items[k]->key && !strcmp(page->items[k]->key, "items")) it = page->items[k];
+        for (k = 0; it && k < it->n; k++) more[(*n)++] = it->items[k];
+        if (it) it->n = 0; /* (they are the caller's now) */
+    }
+    return 0;
+}
+
+static void free_items(nmzp_val **items, size_t n) {
+    while (n--) nmzp_val_free(items[n]);
+    free(items);
+}
+
+static int by_stage(const void *pa, const void *pb) {
+    const nmzp_val *a = *(const nmzp_val *const *)pa, *b = *(const nmzp_val *const *)pb;
+    long long x = 0, y = 0;
+    nmzp_get_int(nmzp_get(a, "stage"), "k", &x);
+    nmzp_get_int(nmzp_get(b, "stage"), "k", &y);
+    return x < y ? -1 : x > y;
+}
+
+static int oldest_first(const void *pa, const void *pb) {
+    const nmzp_val *a = *(const nmzp_val *const *)pa, *b = *(const nmzp_val *const *)pb;
+    const char *x = nmzp_get_str(a, "id"), *y = nmzp_get_str(b, "id");
+    long long ta = created(a), tb = created(b);
+    if (ta != tb) return ta < tb ? -1 : 1;
+    return strcmp(x ? x : "", y ? y : "");
+}
+
+/* An array value of these items (taken over), or NULL without memory (then they are freed). */
+static nmzp_val *array_of(nmzp_val **items, size_t n) {
+    nmzp_val *a = calloc(1, sizeof *a);
+    if (!a) {
+        free_items(items, n);
+        return NULL;
+    }
+    a->type = NMZP_ARRAY;
+    a->items = items;
+    a->n = n;
+    return a;
+}
+
+int nmzci_plan_find(nmzci_state *st, const char *model, const char *batch_in, char *batch, size_t bn, nmzp_val **out,
+                    reply *fail) {
+    nmzp_val **all = NULL, **kept;
+    size_t count = 0, i, k = 0;
+    const nmzp_val *first = NULL;
+    nmzci_pages p;
+    *out = NULL;
+    snprintf(batch, bn, "%s", batch_in ? batch_in : "");
+    if (!batch[0]) { /* the model's oldest job that has not ended: its plan, or none */
+        for (i = 0; i < sizeof k_unended / sizeof k_unended[0]; i++) {
+            if (nmzci_remote_list(st, "jobs.list", state_args, (void *)k_unended[i], &p, fail)) {
+                free_items(all, count);
+                return 1;
+            }
+            k = take_items(&p, &all, &count);
+            nmzci_pages_free(&p);
+            if (k) goto no_memory;
+        }
+        qsort(all, count, sizeof *all, oldest_first);
+        for (i = 0; i < count && !first; i++)
+            if (is_on(all[i], model) && !ended(nmzp_get_str(all[i], "state"))) first = all[i];
+        if (first && has_stage(first) && nmzp_get_str(first, "batch"))
+            snprintf(batch, bn, "%s", nmzp_get_str(first, "batch"));
+    }
+    if (!batch[0] && !first) { /* else its newest plan, ended: the newest job of the model in one */
+        char cursor[200] = "";
+        do {
+            req r;
+            reply rp;
+            const nmzp_val *it;
+            const char *next;
+            nmzci_remote_begin(st, &r, "jobs.list");
+            nmzp_mw_kint(&r.w, "limit", 1000);
+            if (cursor[0]) nmzp_mw_kstr(&r.w, "cursor", cursor);
+            if (nmzci_remote_call(st, &r, &rp)) {
+                free_items(all, count);
+                *fail = rp;
+                return 1;
+            }
+            it = nmzp_get(rp.v, "items");
+            for (i = 0; it && i < it->n && !batch[0]; i++)
+                if (is_on(it->items[i], model) && has_stage(it->items[i]) && nmzp_get_str(it->items[i], "batch"))
+                    snprintf(batch, bn, "%s", nmzp_get_str(it->items[i], "batch"));
+            next = nmzp_get_str(rp.v, "next");
+            snprintf(cursor, sizeof cursor, "%s", next && it && it->n && !batch[0] ? next : "");
+            nmzci_reply_free(&rp);
+        } while (cursor[0]);
+    }
+    if (batch[0]) { /* the jobs of its batch that are its stages, in their order */
+        free_items(all, count);
+        all = NULL;
+        count = 0;
+        if (nmzci_remote_list(st, "jobs.list", batch_args, batch, &p, fail)) return 1;
+        k = take_items(&p, &all, &count);
+        nmzci_pages_free(&p);
+        if (k) goto no_memory;
+    }
+    for (i = 0, k = 0; i < count; i++) { /* (a server before the filter lists them all) */
+        const char *b = nmzp_get_str(all[i], "batch");
+        int keep = is_on(all[i], model) &&
+                   (batch[0] ? has_stage(all[i]) && b && !strcmp(b, batch) : !ended(nmzp_get_str(all[i], "state")));
+        if (keep) all[k++] = all[i];
+        else nmzp_val_free(all[i]);
+    }
+    count = k;
+    if (batch[0]) qsort(all, count, sizeof *all, by_stage);
+    else qsort(all, count, sizeof *all, oldest_first);
+    kept = all;
+    if (!(*out = array_of(kept, count))) goto no_memory_freed;
+    return 0;
+no_memory:
+    free_items(all, count);
+no_memory_freed:
+    memset(fail, 0, sizeof *fail);
+    fail->status = -1;
+    snprintf(fail->e.message, sizeof fail->e.message, "out of memory");
+    return 1;
+}
+
+/* ---------------------------------------------------------- the order of the queue */
+
+static int in_turn(const void *pa, const void *pb) {
+    const nmzp_val *a = *(const nmzp_val *const *)pa, *b = *(const nmzp_val *const *)pb;
+    double x = 0, y = 0;
+    if (!nmzp_get_num(a, "order", &x)) x = 0;
+    if (!nmzp_get_num(b, "order", &y)) y = 0;
+    return x < y ? -1 : x > y;
+}
+
+void nmzci_queue_sort(const nmzp_val **jobs, size_t n) {
+    if (n) qsort((void *)jobs, n, sizeof *jobs, in_turn);
+}
+
+void nmzc_queue_order(const struct nmzp_val **jobs, size_t n) { nmzci_queue_sort(jobs, n); }
+
+/* ---------------------------------------------------------- asked directly */
+
+/* what went wrong, as a command says it (nmzc_failure_get), and not written */
+static int failed(nmzci_state *st, reply *rp) {
+    nmzci_capture_begin(1);
+    nmzci_server_error(st, rp);
+    {
+        char *out = NULL, *err = NULL;
+        nmzci_capture_end(&out, &err);
+        free(out);
+        free(err);
+    }
+    return rp->status ? rp->status : -1;
+}
+
+/* Before a request: a connection that is not there greets and signs in anew, so what the link says is of this one. */
+static void fresh_link(nmzci_state *st) {
+    nmzp_client *c = (nmzp_client *)st->remote.client;
+    if (c && !c->connected) c->server[0] = c->server_version[0] = c->auth_used[0] = '\0';
+}
+
+static int no_server(void) {
+    nmzc_failure *f = &CX->failure;
+    memset(f, 0, sizeof *f);
+    f->failed = 1;
+    snprintf(f->message, sizeof f->message, "this session works on this computer, without a server");
+    return -1;
+}
+
+int nmzc_ask(nmzc_ctx *ctx, const void *request, size_t n, struct nmzp_val **answer) {
+    NMZC_ENTER(ctx);
+    nmzci_state *st = &ctx->st;
+    nmzp_client *c;
+    nmzp_buf b;
+    reply rp;
+    int rc;
+    *answer = NULL;
+    memset(&ctx->failure, 0, sizeof ctx->failure);
+    if (!st->remote.active) {
+        rc = no_server();
+        NMZC_LEAVE();
+        return rc;
+    }
+    memset(&rp, 0, sizeof rp);
+    fresh_link(st);
+    nmzci_capture_begin(1); /* (what connecting says goes into the failure, not out) */
+    c = nmzci_remote_client(st);
+    {
+        char *out = NULL, *err = NULL;
+        nmzc_failure said;
+        nmzci_capture_end(&out, &err);
+        said = ctx->failure;
+        free(out);
+        free(err);
+        if (!c) {
+            if (!said.failed) {
+                said.failed = 1;
+                snprintf(said.message, sizeof said.message, "out of memory");
+            }
+            ctx->failure = said;
+            NMZC_LEAVE();
+            return -1;
+        }
+    }
+    nmzp_buf_init(&b);
+    if (nmzp_buf_add(&b, request, n)) {
+        rp.status = -1;
+        snprintf(rp.e.message, sizeof rp.e.message, "out of memory");
+    } else {
+        rp.status = nmzp_call(c, &b, &rp.v, &rp.e);
+    }
+    nmzp_buf_free(&b);
+    rc = rp.status ? failed(st, &rp) : 0;
+    if (!rc) *answer = rp.v;
+    else nmzp_val_free(rp.v);
+    NMZC_LEAVE();
+    return rc;
+}
+
+int nmzc_ask_download(nmzc_ctx *ctx, const void *request, size_t n, struct nmzp_val **head,
+                      int (*write)(void *user, const void *p, size_t n), void *user) {
+    NMZC_ENTER(ctx);
+    nmzci_state *st = &ctx->st;
+    nmzp_client *c;
+    nmzp_buf b;
+    reply rp;
+    int rc;
+    *head = NULL;
+    memset(&ctx->failure, 0, sizeof ctx->failure);
+    if (!st->remote.active) {
+        rc = no_server();
+        NMZC_LEAVE();
+        return rc;
+    }
+    memset(&rp, 0, sizeof rp);
+    fresh_link(st);
+    nmzci_capture_begin(1);
+    c = nmzci_remote_client(st);
+    {
+        char *out = NULL, *err = NULL;
+        nmzc_failure said;
+        nmzci_capture_end(&out, &err);
+        said = ctx->failure;
+        free(out);
+        free(err);
+        if (!c) {
+            if (!said.failed) {
+                said.failed = 1;
+                snprintf(said.message, sizeof said.message, "out of memory");
+            }
+            ctx->failure = said;
+            NMZC_LEAVE();
+            return -1;
+        }
+    }
+    nmzp_buf_init(&b);
+    if (nmzp_buf_add(&b, request, n)) {
+        rp.status = -1;
+        snprintf(rp.e.message, sizeof rp.e.message, "out of memory");
+    } else {
+        rp.status = nmzp_call_download(c, &b, head, write, user, &rp.e); /* (*head is there for write already) */
+    }
+    nmzp_buf_free(&b);
+    rc = rp.status ? failed(st, &rp) : 0;
+    NMZC_LEAVE();
+    return rc;
+}
+
+int nmzc_has(nmzc_ctx *ctx, const char *capability) {
+    NMZC_ENTER(ctx);
+    nmzci_state *st = &ctx->st;
+    nmzp_client *c = NULL;
+    int has = -1;
+    if (st->remote.active) {
+        nmzp_error e;
+        fresh_link(st);
+        nmzci_capture_begin(1);
+        c = nmzci_remote_client(st);
+        if (c && !c->connected && nmzp_client_connect(c, &e)) c = NULL;
+        {
+            char *out = NULL, *err = NULL;
+            nmzci_capture_end(&out, &err);
+            free(out);
+            free(err);
+        }
+        if (c) has = nmzp_client_has(c, capability) ? 1 : 0;
+    }
+    NMZC_LEAVE();
+    return has;
+}
+
+void nmzc_disconnect(nmzc_ctx *ctx) {
+    NMZC_ENTER(ctx);
+    nmzp_client *c = (nmzp_client *)ctx->st.remote.client;
+    if (c) {
+        nmzp_client_close(c);
+        free(c);
+    }
+    ctx->st.remote.client = NULL;
+    ctx->st.remote.no_login = 0;
+    memset(ctx->st.remote.password, 0, sizeof ctx->st.remote.password); /* (the one given next is taken) */
+    NMZC_LEAVE();
+}
+
+void nmzc_link_get(const nmzc_ctx *ctx, nmzc_link *l) {
+    const nmzp_client *c = (const nmzp_client *)ctx->st.remote.client;
+    memset(l, 0, sizeof *l);
+    l->server = l->server_version = l->auth = "";
+    l->needs_password = ctx->st.remote.no_login && ctx->st.remote.user[0] && !ctx->st.remote.refused;
+    if (!c) return;
+    l->connected = c->connected;
+    l->greeted = c->server[0] != '\0';
+    l->server = c->server;
+    l->server_version = c->server_version;
+    l->auth = c->auth_used;
+}
+
+int nmzc_plan(nmzc_ctx *ctx, const char *project, const char *model, const char *batch_in, char *batch, size_t n,
+              struct nmzp_val **jobs) {
+    NMZC_ENTER(ctx);
+    nmzci_state *st = &ctx->st;
+    reply fail;
+    char own[sizeof st->remote.project];
+    int rc;
+    memset(&ctx->failure, 0, sizeof ctx->failure);
+    *jobs = NULL;
+    if (!st->remote.active) {
+        rc = no_server();
+        NMZC_LEAVE();
+        return rc;
+    }
+    memcpy(own, st->remote.project, sizeof own);
+    if (project && *project) snprintf(st->remote.project, sizeof st->remote.project, "%s", project);
+    fresh_link(st);
+    nmzci_capture_begin(1);
+    rc = nmzci_plan_find(st, model, batch_in, batch, n, jobs, &fail);
+    memcpy(st->remote.project, own, sizeof own);
+    {
+        char *out = NULL, *err = NULL;
+        nmzc_failure said;
+        nmzci_capture_end(&out, &err);
+        said = ctx->failure;
+        free(out);
+        free(err);
+        if (rc) {
+            if (said.failed) ctx->failure = said; /* (connecting said why) */
+            else rc = failed(st, &fail);
+            nmzci_reply_free(&fail);
+            rc = rc ? rc : -1;
+        }
+    }
+    NMZC_LEAVE();
+    return rc;
+}

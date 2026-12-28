@@ -18,7 +18,13 @@
 nmzp_client *nmzci_remote_client(nmzci_state *st) {
     nmzp_client *c = (nmzp_client *)st->remote.client;
     if (!c) {
+        if (st->remote.refused) return NULL; /* (said) */
         st->remote.no_login = 0;
+        if (CX->cb.connect && CX->cb.connect(CX->cb.user, st->remote.host, st->remote.port)) {
+            nmzci_eprintf("error: %s: the connection is refused by %s\n", nmzci_remote_where(st), nmzci_program_name());
+            st->remote.refused = st->remote.no_login = 1; /* (no other message about it) */
+            return NULL;
+        }
         if (st->remote.user[0] && nmzci_password_for(st)) { /* said why (no password_env, no terminal...) */
             st->remote.no_login = 1;
             return NULL;
@@ -58,6 +64,54 @@ nmzp_mw *nmzci_remote_begin(nmzci_state *st, req *r, const char *op) {
 void nmzci_reply_free(reply *rp) {
     nmzp_val_free(rp->v);
     memset(rp, 0, sizeof *rp);
+}
+
+void nmzci_pages_free(nmzci_pages *p) {
+    size_t i;
+    for (i = 0; i < p->page_count; i++) nmzci_reply_free(&p->pages[i]);
+    free(p->pages);
+    free((void *)p->items);
+    memset(p, 0, sizeof *p);
+}
+
+int nmzci_remote_list(nmzci_state *st, const char *op, void (*args)(nmzp_mw *w, void *user), void *user,
+                      nmzci_pages *out, reply *fail) {
+    char cursor[200] = "";
+    memset(out, 0, sizeof *out);
+    memset(fail, 0, sizeof *fail);
+    do {
+        req r;
+        reply rp, *grown;
+        const nmzp_val *it, **more;
+        const char *next;
+        size_t i;
+        nmzci_remote_begin(st, &r, op);
+        if (args) args(&r.w, user);
+        nmzp_mw_kint(&r.w, "limit", 1000); /* (the most that a server sends at once) */
+        if (cursor[0]) nmzp_mw_kstr(&r.w, "cursor", cursor);
+        if (nmzci_remote_call(st, &r, &rp)) {
+            nmzci_pages_free(out);
+            *fail = rp;
+            return 1;
+        }
+        it = nmzp_get(rp.v, "items");
+        grown = realloc(out->pages, (out->page_count + 1) * sizeof *grown);
+        more = grown && it && it->n ? realloc((void *)out->items, (out->count + it->n) * sizeof *more) : NULL;
+        if (grown) out->pages = grown;
+        if (!grown || (it && it->n && !more)) {
+            nmzci_reply_free(&rp);
+            nmzci_pages_free(out);
+            fail->status = -1;
+            snprintf(fail->e.message, sizeof fail->e.message, "out of memory");
+            return 1;
+        }
+        out->pages[out->page_count++] = rp;
+        if (more) out->items = more;
+        for (i = 0; it && i < it->n; i++) out->items[out->count++] = it->items[i];
+        next = nmzp_get_str(rp.v, "next");
+        snprintf(cursor, sizeof cursor, "%s", next && it && it->n ? next : "");
+    } while (cursor[0]);
+    return 0;
 }
 
 /* the datasets this run uploaded or found, and the files they came from:

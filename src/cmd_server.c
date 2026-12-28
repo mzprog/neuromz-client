@@ -400,18 +400,16 @@ static int c_project(nmzci_state *st, int argc, char **argv) {
                argv[2], nmzci_remote_where(st), st->remote.profile[0] ? st->remote.profile : "-");
         return 0;
     }
-    if (!strcmp(sub, "list")) {
-        begin(&r, "projects.list");
-        nmzp_mw_kint(&r.w, "limit", 1000);
-        if (nmzci_remote_call(st, &r, &rp)) return fail_reply(st, &rp);
+    if (!strcmp(sub, "list")) { /* every page */
+        nmzci_pages all;
+        size_t i;
+        if (nmzci_remote_list(st, "projects.list", NULL, NULL, &all, &rp)) return fail_reply(st, &rp);
         nmzci_printf("Projects you can see on %s (* = your default):\n", nmzci_remote_where(st));
-        {
-            const nmzp_val *it = nmzp_get(rp.v, "items");
-            size_t i;
-            for (i = 0; it && i < it->n; i++) project_line(it->items[i]);
-            nmzci_remote_json_val("projects", it);
-        }
-        nmzci_reply_free(&rp);
+        for (i = 0; i < all.count; i++) project_line(all.items[i]);
+        nmzci_json_begin_arr("projects");
+        for (i = 0; i < all.count; i++) nmzci_remote_json_val(NULL, all.items[i]);
+        nmzci_json_end_arr();
+        nmzci_pages_free(&all);
         return 0;
     }
     if (!strcmp(sub, "show")) {
@@ -1008,57 +1006,47 @@ static int prune_jobs(nmzci_state *st, const char *older, const char *model, con
     return 0;
 }
 
-/* the waiting jobs in the order they start (jobs.list queued + held, by "order") */
-typedef struct {
-    const nmzp_val *j;
-    double order;
-} qitem;
+/* the waiting jobs in the order they start (jobs.list queued + held, by "order": nmzci_queue_sort) */
+typedef struct queue_args {
+    const char *state, *tag;
+    int all;
+} queue_args;
 
-static int cmp_qitem(const void *a, const void *b) {
-    double x = ((const qitem *)a)->order, y = ((const qitem *)b)->order;
-    return x < y ? -1 : x > y;
+static void queue_list_args(nmzp_mw *w, void *user) {
+    const queue_args *a = user;
+    nmzp_mw_kstr(w, "state", a->state);
+    if (a->tag) nmzp_mw_kstr(w, "tag", a->tag);
+    if (a->all) nmzp_mw_kbool(w, "all_projects", 1);
 }
 
 static int jobs_queue(nmzci_state *st, const char *tag, int all) {
     static const char *const states[2] = {"queued", "held"};
-    reply rp[2];
-    qitem *q = NULL;
-    size_t n = 0, cap = 0, i;
+    nmzci_pages pg[2];
+    reply fail;
+    const nmzp_val **q = NULL;
+    size_t n = 0, i;
     int s, rc = 0;
     if (!has_cap(st, "job-queue", "jobs queue")) return 1;
-    memset(rp, 0, sizeof rp);
-    for (s = 0; s < 2; s++) {
-        req r;
-        const nmzp_val *it;
-        begin(&r, "jobs.list");
-        nmzp_mw_kstr(&r.w, "state", states[s]);
-        if (tag) nmzp_mw_kstr(&r.w, "tag", tag);
-        if (all) nmzp_mw_kbool(&r.w, "all_projects", 1);
-        nmzp_mw_kint(&r.w, "limit", 1000);
-        if (nmzci_remote_call(st, &r, &rp[s])) {
-            rc = fail_reply(st, &rp[s]);
-            if (s) nmzci_reply_free(&rp[0]);
-            free(q);
+    memset(pg, 0, sizeof pg);
+    for (s = 0; s < 2; s++) { /* every page of each */
+        queue_args a;
+        a.state = states[s];
+        a.tag = tag;
+        a.all = all;
+        if (nmzci_remote_list(st, "jobs.list", queue_list_args, &a, &pg[s], &fail)) {
+            rc = fail_reply(st, &fail);
+            nmzci_pages_free(&pg[0]);
             return rc;
         }
-        it = nmzp_get(rp[s].v, "items");
-        for (i = 0; it && i < it->n; i++) {
-            if (n == cap) {
-                qitem *g = realloc(q, (cap = cap ? 2 * cap : 64) * sizeof *q);
-                if (!g) {
-                    free(q);
-                    nmzci_reply_free(&rp[0]);
-                    nmzci_reply_free(&rp[1]);
-                    return nmzci_fail("out of memory%s", NULL);
-                }
-                q = g;
-            }
-            q[n].j = it->items[i];
-            if (!nmzp_get_num(it->items[i], "order", &q[n].order)) q[n].order = 0;
-            n++;
-        }
     }
-    qsort(q, n, sizeof *q, cmp_qitem);
+    if (pg[0].count + pg[1].count && !(q = malloc((pg[0].count + pg[1].count) * sizeof *q))) {
+        nmzci_pages_free(&pg[0]);
+        nmzci_pages_free(&pg[1]);
+        return nmzci_fail("out of memory%s", NULL);
+    }
+    for (s = 0; s < 2; s++)
+        for (i = 0; i < pg[s].count; i++) q[n++] = pg[s].items[i];
+    nmzci_queue_sort(q, n);
     nmzci_printf("Queue on %s: %zu waiting job%s, in the order they start%s\n", nmzci_remote_where(st), n, n == 1 ? "" : "s",
            n ? " (each when its model's earlier jobs are done and the limits allow)" : "");
     if (n) {
@@ -1068,13 +1056,13 @@ static int jobs_queue(nmzci_state *st, const char *tag, int all) {
     nmzci_json_begin_arr("queue");
     for (i = 0; i < n; i++) {
         nmzci_printf("  %-3zu", i + 1);
-        job_line(q[i].j);
-        nmzci_remote_json_val(NULL, q[i].j);
+        job_line(q[i]);
+        nmzci_remote_json_val(NULL, q[i]);
     }
     nmzci_json_end_arr();
-    free(q);
-    nmzci_reply_free(&rp[0]);
-    nmzci_reply_free(&rp[1]);
+    free((void *)q);
+    nmzci_pages_free(&pg[0]);
+    nmzci_pages_free(&pg[1]);
     return 0;
 }
 
@@ -1124,7 +1112,7 @@ static int c_jobs(nmzci_state *st, int argc, char **argv) {
                       !strcmp(sub, "pause") ? "Paused job" : "Resumed job");
     }
     if (!strcmp(sub, "move")) return jobs_move(st, argv[2], before, first);
-    if (!strcmp(sub, "wait")) return nmzci_remote_jobs_wait(st, argc - 2, argv + 2);
+    if (!strcmp(sub, "wait")) return nmzci_remote_jobs_wait(st, argc - 2, argv + 2, 1);
     if (!strcmp(sub, "delete")) return delete_jobs(st, argc - 2, argv + 2, 0);
     if (!strcmp(sub, "output")) return nmzci_remote_jobs_output(st, argv[2], out ? out : argc > 3 ? argv[3] : "-");
     return nmzci_fail(JOBS_USAGE " (got '%s')", sub);
@@ -1719,23 +1707,21 @@ static int show_server_full(nmzci_state *st) {
 /* status [MODEL]: the model's jobs on the server, oldest first: each stage's dataset, its state, its progress
  * and, for the one running, the time left at the pace so far */
 static int c_status(nmzci_state *st, int argc, char **argv) {
-    req r;
     reply rp;
+    nmzci_pages all;
     const char *model = argc > 1 ? argv[1] : st->remote.model;
-    const nmzp_val *it;
-    const nmzp_val *mine[256];
-    int n = 0, i, stage = 0;
+    const nmzp_val **mine;
+    long n = 0, i;
+    int stage = 0;
     if (!model || !model[0]) return nmzci_fail("usage: status [MODEL] (the current model by default)%s", NULL);
-    begin(&r, "jobs.list");
-    nmzp_mw_kint(&r.w, "limit", 1000);
-    if (nmzci_remote_call(st, &r, &rp)) return fail_reply(st, &rp);
-    it = nmzp_get(rp.v, "items");
-    for (i = 0; it && i < (int)it->n && n < 256; i++) { /* newest first: kept, then printed oldest first */
+    if (nmzci_remote_list(st, "jobs.list", NULL, NULL, &all, &rp)) return fail_reply(st, &rp); /* every page */
+    mine = all.items; /* (the model's are kept in their place, from the first) */
+    for (i = 0; i < (long)all.count; i++) { /* newest first: kept, then printed oldest first */
         int gone = 0; /* a job of a model of that name deleted (or replaced) since: not this model's */
-        nmzp_get_bool(it->items[i], "model_gone", &gone);
-        if (!gone && !strcmp(str_or(it->items[i], "model", ""), model)) mine[n++] = it->items[i];
+        nmzp_get_bool(all.items[i], "model_gone", &gone);
+        if (!gone && !strcmp(str_or(all.items[i], "model", ""), model)) mine[n++] = all.items[i];
     }
-    nmzci_printf("Model %s on %s: %d job%s\n", model, nmzci_remote_where(st), n, n == 1 ? "" : "s");
+    nmzci_printf("Model %s on %s: %ld job%s\n", model, nmzci_remote_where(st), n, n == 1 ? "" : "s");
     if (n) nmzci_printf("  %-7s %-7s %-10s %-10s %-24s %-11s %s\n", "stage", "job", "type", "version", "dataset", "state", "progress");
     nmzci_json_str("model", model);
     nmzci_json_begin_arr("stages");
@@ -1769,7 +1755,7 @@ static int c_status(nmzci_state *st, int argc, char **argv) {
         nmzci_json_end_obj();
     }
     nmzci_json_end_arr();
-    nmzci_reply_free(&rp);
+    nmzci_pages_free(&all);
     return 0;
 }
 

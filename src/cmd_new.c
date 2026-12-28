@@ -649,3 +649,133 @@ int cmd_new(nmzci_state *st, int argc, char **argv) {
     }
     return 0;
 }
+
+/* ------------------------------------------------------- for programs (the preset command's own steps) */
+
+/* what the step said went into the failure (its first "error: " line), and nothing was written */
+static int quietly_done(int rc) {
+    char *out = NULL, *err = NULL;
+    nmzci_capture_end(&out, &err);
+    free(out);
+    free(err);
+    if (rc && !CX->failure.failed) {
+        CX->failure.failed = 1;
+        snprintf(CX->failure.message, sizeof CX->failure.message, "out of memory");
+    }
+    return rc ? -1 : 0;
+}
+
+static int by_preset_name(const void *a, const void *b) {
+    return strcmp(((const nmzc_preset *)a)->name, ((const nmzc_preset *)b)->name);
+}
+
+int nmzc_preset_list(nmzc_ctx *ctx, nmzc_preset **out, size_t *count) {
+    NMZC_ENTER(ctx);
+    char dir[1100], pattern[1200], **files = NULL, summary[300];
+    int nf = 0, i, rc;
+    *out = NULL;
+    *count = 0;
+    memset(&ctx->failure, 0, sizeof ctx->failure);
+    nmzci_capture_begin(1);
+    rc = presets_ready();
+    if (!rc) {
+        presets_dir(dir, sizeof dir);
+        snprintf(pattern, sizeof pattern, "%s%c*.preset", dir, PRESET_SEP);
+        if (nmzci_glob(pattern, &files, &nf)) nf = 0;
+        *out = calloc((size_t)nf + 1, sizeof **out);
+        rc = !*out;
+        for (i = 0; i < nf; i++) {
+            const char *b = strrchr(files[i], PRESET_SEP) ? strrchr(files[i], PRESET_SEP) + 1 : files[i];
+            nmzc_preset *p = *out ? &(*out)[*count] : NULL;
+            char **v;
+            int n = 0;
+            if (p) {
+                snprintf(p->name, sizeof p->name, "%.*s", (int)(strlen(b) > 7 ? strlen(b) - 7 : 0), b);
+                v = preset_read(p->name, &n, summary, sizeof summary);
+                if (v) {
+                    snprintf(p->summary, sizeof p->summary, "%s", summary);
+                    p->newer_shipped = newer_shipped(p->name);
+                    ++*count;
+                }
+                preset_free(v, n);
+            }
+            free(files[i]);
+        }
+        free(files);
+        if (*count) qsort(*out, *count, sizeof **out, by_preset_name);
+    }
+    rc = quietly_done(rc);
+    NMZC_LEAVE();
+    return rc;
+}
+
+int nmzc_preset_args(nmzc_ctx *ctx, const char *name, char ***args, int *count, char *summary, size_t n) {
+    NMZC_ENTER(ctx);
+    char own[300];
+    *count = 0;
+    *args = preset_name_ok(name) ? preset_read(name, count, summary ? summary : own, summary ? n : sizeof own) : NULL;
+    NMZC_LEAVE();
+    return *args ? 0 : -1;
+}
+
+void nmzc_preset_args_free(char **args, int count) { preset_free(args, count); }
+
+int nmzc_preset_save(nmzc_ctx *ctx, const char *name, int argc, const char *const *argv) {
+    NMZC_ENTER(ctx);
+    char path[1200];
+    FILE *f = NULL;
+    int k, rc = 0;
+    memset(&ctx->failure, 0, sizeof ctx->failure);
+    nmzci_capture_begin(1);
+    if (!preset_name_ok(name)) rc = nmzci_fail("'%s' is not a preset name (letters, digits, . _ -; at most 64)", name);
+    for (k = 0; !rc && k < argc; k++)
+        if (!strcmp(argv[k], "--preset")) rc = nmzci_fail("a preset is made of `new`'s own arguments, not another --preset%s", "");
+    if (!rc) {
+        preset_path(name, path, sizeof path);
+        if (presets_ready() || presets_mkdir() || !(f = nmzci_fopen(path, "wb"))) rc = nmzci_fail("cannot write %s", path);
+    }
+    for (k = 0; f && k < argc; k++) fprintf(f, "%s\n", argv[k]);
+    if (f && fclose(f)) rc = nmzci_fail("cannot write %s", path);
+    rc = quietly_done(rc);
+    NMZC_LEAVE();
+    return rc;
+}
+
+int nmzc_preset_delete(nmzc_ctx *ctx, const char *name) {
+    NMZC_ENTER(ctx);
+    char path[1200];
+    int rc;
+    memset(&ctx->failure, 0, sizeof ctx->failure);
+    nmzci_capture_begin(1);
+    rc = presets_ready();
+    if (!rc && !preset_name_ok(name)) rc = nmzci_fail("'%s' is not a preset name (letters, digits, . _ -; at most 64)", name);
+    if (!rc) {
+        preset_path(name, path, sizeof path);
+        if (nmzci_remove_file(path)) rc = nmzci_fail("no preset named '%s' (`preset list`)", name);
+    }
+    rc = quietly_done(rc);
+    NMZC_LEAVE();
+    return rc;
+}
+
+int nmzc_preset_restore(nmzc_ctx *ctx, const char *name, int *count) {
+    NMZC_ENTER(ctx);
+    const char *only = name && *name ? name : NULL;
+    int rc = 0;
+    *count = 0;
+    memset(&ctx->failure, 0, sizeof ctx->failure);
+    nmzci_capture_begin(1);
+    if (only && shipped_index(only) < 0)
+        rc = nmzci_fail("'%s' is not a preset shipped with the program (`preset list`)", only);
+    if (!rc) rc = presets_sync(1, only, count);
+    rc = quietly_done(rc);
+    NMZC_LEAVE();
+    return rc;
+}
+
+const char *nmzc_shipped_preset(size_t i) {
+    size_t k;
+    for (k = 0; k < i && nmzci_shipped_presets[k].name; k++) {
+    }
+    return nmzci_shipped_presets[k].name;
+}

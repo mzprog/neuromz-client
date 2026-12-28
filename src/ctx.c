@@ -30,13 +30,24 @@ const char *nmzc_build(void) { return NMZC_LAYER_BUILD_ID; }
 
 nmzc_ctx *nmzci_cur(void) { return t_cur; }
 
+/* the library's CPU kernels and GPU driver on this thread: those of the context that runs (another context of the
+ * program has its own) */
+static void apply_settings(const nmzc_ctx *ctx) {
+    nmz_cpu_kernels_set_thread(ctx ? ctx->cpu_kernels : -1);
+    nmz_gpu_driver_set_thread(ctx ? ctx->gpu_driver : -1);
+}
+
 nmzc_ctx *nmzci_enter(nmzc_ctx *ctx) {
     nmzc_ctx *before = t_cur;
     t_cur = ctx;
+    apply_settings(ctx);
     return before;
 }
 
-void nmzci_leave(nmzc_ctx *before) { t_cur = before; }
+void nmzci_leave(nmzc_ctx *before) {
+    t_cur = before;
+    apply_settings(before);
+}
 
 /* ------------------------------------------------------------ buffers */
 
@@ -334,11 +345,13 @@ nmzc_ctx *nmzc_create(const nmzc_callbacks *cb, const nmzc_options *o) {
         c->stdout_terminal = o->stdout_terminal;
         c->stdin_terminal = o->stdin_terminal;
         c->progress = o->progress;
-        c->password_in_config = o->password_in_config;
+        c->no_run_object = o->no_run_object;
+        c->reply_timeout_default_ms = o->reply_timeout_ms > 0 ? o->reply_timeout_ms : 0;
         c->stop_name = dup_str(o->stop_name);
     }
     c->jall_ok = 1;
     c->timing = -1;
+    c->cpu_kernels = c->gpu_driver = -1;
     c->jdepth_first[0] = 1;
     before = nmzci_enter(c);
     nmzci_timing_init(); /* NEUROMZ_TIMING=1 */
@@ -511,16 +524,18 @@ static int start(nmzc_ctx *c, int argc, char **argv, int *shell) {
         nmz_cpu_kernels k;
         if (nmz_cpu_kernels_parse(want, &k) != NMZ_OK)
             return early_fail("%s%s", kernels ? "--cpu-kernels: " : "client.conf: ", nmz_last_error());
-        nmz_cpu_kernels_set(k);
+        CX->cpu_kernels = (int)k; /* (this context's) */
+        nmz_cpu_kernels_set_thread(CX->cpu_kernels);
     }
     { /* the GPU driver (native or cuDNN): --gpu-driver, else client.conf's gpu_driver, else the
-       * library's native; locally for this process, remotely sent with every request that computes */
+       * library's native; locally for this context, remotely sent with every request that computes */
         const char *want = gpu_driver ? gpu_driver : nmzci_conf_gpu_driver()[0] ? nmzci_conf_gpu_driver() : NULL;
         nmz_gpu_driver d = NMZ_GPU_NATIVE;
         if (want && nmz_gpu_driver_parse(want, &d) != NMZ_OK)
             return early_fail("%s%s", gpu_driver ? "--gpu-driver: " : "client.conf: ", nmz_last_error());
         if (want) {
-            nmz_gpu_driver_set(d);
+            CX->gpu_driver = (int)d;
+            nmz_gpu_driver_set_thread(CX->gpu_driver);
             snprintf(st->remote.gpu_driver, sizeof st->remote.gpu_driver, "%s", want);
         }
         if (nmzci_conf_cudnn_path()[0]) nmz_cudnn_path_set(nmzci_conf_cudnn_path());
@@ -539,7 +554,7 @@ static int start(nmzc_ctx *c, int argc, char **argv, int *shell) {
     }
     { /* how long a server's answer is waited for: client.conf's reply_timeout_ms */
         const char *to = nmzci_conf_reply_timeout();
-        long ms = NMZCI_REPLY_TIMEOUT_MS;
+        long ms = CX->reply_timeout_default_ms ? CX->reply_timeout_default_ms : NMZCI_REPLY_TIMEOUT_MS;
         if (to[0] && !nmzci_parse_int(to, 1, INT_MAX, &ms))
             return early_fail("client.conf: reply_timeout_ms is a whole number of milliseconds, 1 or more, not '%s'", to);
         st->remote.reply_timeout_ms = (int)ms;
@@ -737,7 +752,6 @@ void nmzc_set_password(nmzc_ctx *ctx, const char *password) {
     if (password && *password) ctx->password = dup_str(password);
 }
 
-int nmzci_password_in_config(void) { return CX->password_in_config; }
 const char *nmzci_given_password(void) { return CX->password ? CX->password : ""; }
 const char *nmzci_stopped_by(void) {
     nmzc_ctx *c = CX;
