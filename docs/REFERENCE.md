@@ -48,6 +48,8 @@ its `password_command` and the environment (as a program's dialog took it): copi
 | `int nmzc_split_line(ctx, line, &words, &err)` / `nmzc_free_words(words, n)` | the words of a line: their number, 0 for an empty line, -1 with `*err` |
 | `int nmzc_finish(ctx, rc)` | the session's end: with `--json` the run's object is written to `NMZC_OUT`; the model and the connection are let go. The context can start a new session |
 | `void nmzc_request_stop(ctx)` | asks the long work running in `ctx` to stop: safe from any thread and from a signal handler |
+| `int nmzc_args_json(argc, argv)` | what a command line for `nmzc_start` asks for, before it runs: 0 text, 1 `--json`, 2 `--jsonl` (the last one wins) |
+| `char *nmzc_stopped_json(ctx, lines, message)` | the object a program writes when Ctrl-C ends a run under `--json` (`lines` 0): the run so far with `"ok": false, "stopped": true` and `error.message`; under `--jsonl` (`lines` 1) one line `{"ok": false, "stopped": true, "error": {...}}`. Malloc'd; built beforehand (also before `nmzc_start`) so that a signal handler only writes it |
 
 Exit codes are the program's: 0 ok, 1 the command failed, 2 the command line or the configuration is
 wrong, 130 stopped while following a server's job (the job goes on).

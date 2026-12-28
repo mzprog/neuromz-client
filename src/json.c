@@ -99,6 +99,7 @@ void nmzci_json_reset(void) {
     if (CX->jbuf) CX->jbuf[0] = '\0';
     CX->jdepth = 0;
     CX->jdepth_first[0] = 1;
+    CX->jdepth_start[0] = 0;
 }
 
 /* k may be NULL inside an array */
@@ -125,6 +126,49 @@ void nmzci_json_int(const char *k, long long v) {
     putf("%lld", v);
 }
 
+/* an int key that a step may write more than once (a step that uploads several files): the first time it is
+ * written as nmzci_json_int does; again in the same object, its value becomes the sum, so the key is there once */
+void nmzci_json_add_int(const char *k, long long v) {
+    size_t i = CX->jdepth_start[CX->jdepth], kl = strlen(k);
+    int d = 0;
+    while (CX->jbuf && i < CX->jlen) {
+        char c = CX->jbuf[i];
+        if (c == '"') { /* a string: a key of this object when it is k and ": " follows */
+            size_t e = i + 1;
+            while (e < CX->jlen && CX->jbuf[e] != '"') e += CX->jbuf[e] == '\\' ? 2 : 1;
+            if (d == 0 && e - i - 1 == kl && !memcmp(CX->jbuf + i + 1, k, kl) && e + 2 < CX->jlen &&
+                !memcmp(CX->jbuf + e + 1, ": ", 2)) {
+                size_t at = e + 3, end = at;
+                char num[32], *rest;
+                long long old;
+                size_t rl, nl;
+                while (end < CX->jlen && (CX->jbuf[end] == '-' || (CX->jbuf[end] >= '0' && CX->jbuf[end] <= '9'))) end++;
+                if (end == at || end - at >= sizeof num) break;
+                memcpy(num, CX->jbuf + at, end - at);
+                num[end - at] = '\0';
+                old = strtoll(num, NULL, 10);
+                nl = (size_t)snprintf(num, sizeof num, "%lld", old + v);
+                rl = CX->jlen - end;
+                if (!(rest = malloc(rl + 1))) return;
+                memcpy(rest, CX->jbuf + end, rl);
+                CX->jlen = at;
+                put(num, nl);
+                put(rest, rl);
+                free(rest);
+                for (d = 0; d <= CX->jdepth; d++)
+                    if (CX->jdepth_start[d] > at) CX->jdepth_start[d] += nl - (end - at);
+                return;
+            }
+            i = e + 1;
+            continue;
+        }
+        if (c == '{' || c == '[') d++;
+        else if (c == '}' || c == ']') d--;
+        i++;
+    }
+    nmzci_json_int(k, v);
+}
+
 void nmzci_json_bool(const char *k, int v) {
     key(k);
     puts_(v ? "true" : "false");
@@ -138,7 +182,10 @@ void nmzci_json_null(const char *k) {
 void nmzci_json_begin_obj(const char *k) {
     key(k);
     puts_("{");
-    if (CX->jdepth < 31) CX->jdepth_first[++CX->jdepth] = 1;
+    if (CX->jdepth < 31) {
+        CX->jdepth_first[++CX->jdepth] = 1;
+        CX->jdepth_start[CX->jdepth] = CX->jlen;
+    }
 }
 
 void nmzci_json_end_obj(void) {
@@ -149,7 +196,10 @@ void nmzci_json_end_obj(void) {
 void nmzci_json_begin_arr(const char *k) {
     key(k);
     puts_("[");
-    if (CX->jdepth < 31) CX->jdepth_first[++CX->jdepth] = 1;
+    if (CX->jdepth < 31) {
+        CX->jdepth_first[++CX->jdepth] = 1;
+        CX->jdepth_start[CX->jdepth] = CX->jlen;
+    }
 }
 
 void nmzci_json_end_arr(void) {
@@ -427,6 +477,34 @@ char *nmzci_json_run_object(const nmzci_state *st, int rc, int timings) {
         sb_puts(&b, "}");
     }
     sb_puts(&b, "}");
+    return b.p;
+}
+
+/* the object written when the run is stopped from outside (Ctrl-C ends the program): the run's object so far,
+ * "ok": false, "stopped": true and the stop's message as the error; lines 1 (--jsonl): one line of them; lines 2:
+ * the object with "steps": [] (its steps left out). malloc'd, ended by a newline */
+char *nmzci_json_stopped_object(const nmzci_state *st, int lines, const char *message) {
+    sbuf b = {NULL, 0, 0};
+    char *run, *msg = CX->jerr_msg, *hint = CX->jerr_hint, *steps = CX->jsteps.p;
+    if (!message) message = "stopped";
+    if (lines == 1) {
+        sb_puts(&b, "{\"ok\": false, \"stopped\": true, \"error\": {\"message\": ");
+        sb_str(&b, message, strlen(message));
+        sb_puts(&b, "}}\n");
+        return b.p;
+    }
+    CX->jerr_msg = (char *)message;
+    CX->jerr_hint = NULL;
+    if (lines == 2) CX->jsteps.p = NULL;
+    run = nmzci_json_run_object(st, 1, 0);
+    CX->jsteps.p = steps;
+    CX->jerr_msg = msg;
+    CX->jerr_hint = hint;
+    if (!run) return NULL;
+    sb_puts(&b, "{\"ok\": false, \"stopped\": true");
+    sb_puts(&b, run + strlen("{\"ok\": false"));
+    sb_puts(&b, "\n");
+    free(run);
     return b.p;
 }
 

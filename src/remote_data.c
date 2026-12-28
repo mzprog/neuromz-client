@@ -29,7 +29,7 @@ nmzp_client *nmzci_remote_client(nmzci_state *st) {
         if (st->remote.user[0]) nmzp_client_login(c, st->remote.user, st->remote.password);
         snprintf(c->name, sizeof c->name, "%s", nmzci_program_name());
         snprintf(c->version, sizeof c->version, "%s", nmzci_program_version());
-        c->timeout_ms = 600000; /* inference on a big model may take a while */
+        c->timeout_ms = st->remote.reply_timeout_ms > 0 ? st->remote.reply_timeout_ms : NMZCI_REPLY_TIMEOUT_MS;
         st->remote.client = c;
         /* the run's one provenance line, before the first request's result; the shell said it at its start */
         if (!st->remote.quiet && !nmzci_json_enabled() && !st->interactive) nmzci_printf("=> %s\n", nmzci_remote_server(st));
@@ -513,8 +513,8 @@ static int put_dataset(nmzci_state *st, const char *file, const char *as, const 
             nmzci_eprintf("(the connection to %s was lost during the upload of %s: %s; trying again in %d s, from what the "
                             "server received)\n",
                     nmzci_remote_where(st), file, rp.e.message, wait_s[attempt]);
+            if (nmzci_wait_ms(wait_s[attempt] * 1000)) break; /* stopped while it waits: the lost connection is said */
             nmzci_reply_free(&rp);
-            nmzci_sleep_ms(wait_s[attempt] * 1000);
         }
     } else {
         upload_dataset(st, out, format, labels, 0, 0, hex, file, len, zstd, &rp, &wire);
@@ -541,8 +541,8 @@ static int put_dataset(nmzci_state *st, const char *file, const char *as, const 
     } else if (!zstd) {
         if (nmzci_verbose()) nmzci_printf("(uploaded %s, %.1f KiB, to %s as dataset %s)\n", file, (double)len / 1024.0, nmzci_remote_where(st), out);
     }
-    nmzci_json_int("upload_bytes", len);
-    nmzci_json_int("upload_wire_bytes", (long long)(zstd ? wire : (uint64_t)(len - sent_from)));
+    nmzci_json_add_int("upload_bytes", len); /* a step that uploads several files: their sum */
+    nmzci_json_add_int("upload_wire_bytes", (long long)(zstd ? wire : (uint64_t)(len - sent_from)));
     nmzci_reply_free(&rp);
     return 0;
 }

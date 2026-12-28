@@ -902,7 +902,8 @@ static int watch_job(nmzci_state *st, const char *jid) {
  * or is held, is reported with the reason at once. A failure is printed at once with its reason, and the
  * command fails. */
 static int print_detached(nmzci_state *st, const char *jid, const char *what, int has_output) {
-    reply rp;
+    reply rp, last; /* last: the job's status when it was left (--json: the job object, as `jobs show` writes it) */
+    int have_last = 0;
     char state[24] = "queued", why[240] = "", err[700] = "";
     double t0 = nmzci_now();
     nmzci_prog line;
@@ -925,7 +926,8 @@ static int print_detached(nmzci_state *st, const char *jid, const char *what, in
             snprintf(err, sizeof err, "%s", msg ? msg : name ? name : "");
         }
         if (!(!strcmp(state, "preparing") || (!strcmp(state, "queued") && !waiting && nmzci_now() - t0 < 5))) {
-            nmzci_reply_free(&rp);
+            last = rp;
+            have_last = 1;
             break;
         }
         draw_status(&line, rp.v);
@@ -934,7 +936,15 @@ static int print_detached(nmzci_state *st, const char *jid, const char *what, in
     }
     detach_end(st);
     nmzci_prog_end(&line);
-    nmzci_json_str("job", jid);
+    if (have_last) {
+        nmzci_remote_json_val("job", last.v);
+        nmzci_reply_free(&last);
+    } else { /* (its status was not read: what is known of it) */
+        nmzci_json_begin_obj("job");
+        nmzci_json_str("id", jid);
+        nmzci_json_str("state", state);
+        nmzci_json_end_obj();
+    }
     nmzci_json_str("state", state);
     nmzci_json_bool("detached", 1);
     if (st->remote.queue_batch[0]) nmzci_json_str("batch", st->remote.queue_batch);
@@ -2180,8 +2190,13 @@ static int import_file(nmzci_state *st, const char *model, const nmz_import_file
         nmzci_eprintf("(the connection to %s was lost during the upload of %s: %s; trying again in %d s, from what the "
                         "server received)\n",
                 nmzci_remote_where(st), f->rel, rp.e.message, wait_s[attempt]);
+        if (nmzci_wait_ms(wait_s[attempt] * 1000)) { /* stopped while it waits */
+            rc = nmzci_server_error(st, &rp);
+            nmzci_eprintf("  (the server keeps what it received for 24 hours: the same command resumes the upload)\n");
+            nmzci_reply_free(&rp);
+            return rc;
+        }
         nmzci_reply_free(&rp);
-        nmzci_sleep_ms(wait_s[attempt] * 1000);
     }
 }
 
@@ -3021,34 +3036,77 @@ int nmzci_remote_jobs_output(nmzci_state *st, const char *id, const char *path) 
     req r;
     reply rp;
     nmzp_buf data;
-    FILE *f;
-    int done = 0, i;
+    part_sink sink;
+    char part[1100], sha[65] = "", got[65];
+    long long size = -1;
+    int done = 0, i, resume, restarted = 0;
     if (!importance_output(st, id, path, &done)) return done;
-    nmzp_buf_init(&data);
-    begin(&r, "jobs.output");
-    nmzp_mw_kstr(&r.w, "id", id);
-    if (path && strcmp(path, "-")) nmzci_transfer_begin(NMZC_TRANSFER_RECEIVING, path, 0, 0);
-    i = nmzci_remote_download(st, &r, &data, &rp);
-    nmzci_transfer_end();
-    if (i != 0) {
-        int rc = nmzci_server_error(st, &rp);
-        nmzci_reply_free(&rp);
-        nmzp_buf_free(&data);
-        return rc;
-    }
-    nmzci_reply_free(&rp);
     if (!path || !strcmp(path, "-")) { /* the output */
+        nmzp_buf_init(&data);
+        begin(&r, "jobs.output");
+        nmzp_mw_kstr(&r.w, "id", id);
+        i = nmzci_remote_download(st, &r, &data, &rp);
+        if (i != 0) {
+            int rc = nmzci_server_error(st, &rp);
+            nmzci_reply_free(&rp);
+            nmzp_buf_free(&data);
+            return rc;
+        }
+        nmzci_reply_free(&rp);
         nmzci_fwrite_out(data.data, 1, data.len);
         nmzp_buf_free(&data);
         return 0;
     }
-    f = nmzci_fopen(path, "wb");
-    if (!f || fwrite(data.data, 1, data.len, f) != data.len || fclose(f) != 0) {
-        nmzp_buf_free(&data);
-        return nmzci_fail("cannot write %s", path);
+    /* --out FILE: into FILE.part as it arrives, then checked whole (the SHA-256 the server gave) and named FILE; a
+     * download that broke off goes on from what FILE.part holds, the next time (download-resume), as save does */
+    snprintf(part, sizeof part, "%s.part", path);
+    if (nmzci_fetch_caps(st)) return 1;
+    resume = nmzp_client_has(nmzci_remote_client(st), "download-resume");
+    memset(&rp, 0, sizeof rp);
+    for (;;) {
+        long long have = resume ? nmzci_file_size(part) : -1;
+        sink.n = have > 0 ? have : 0;
+        if (!(sink.f = nmzci_fopen(part, sink.n ? "ab" : "wb"))) return nmzci_fail("cannot write %s", part);
+        begin(&r, "jobs.output");
+        nmzp_mw_kstr(&r.w, "id", id);
+        if (sink.n) nmzp_mw_kint(&r.w, "offset", sink.n); /* the rest of what a download began */
+        if (sink.n) nmzci_printf("(resuming the output of job %s at %.1f MiB: %s holds what came before)\n", id,
+                                 sink.n / 1048576.0, part);
+        nmzci_reply_free(&rp);
+        sink.rp = &rp;
+        nmzci_transfer_begin(NMZC_TRANSFER_RECEIVING, path, 0, sink.n);
+        i = nmzci_remote_download_to(st, &r, part_write, &sink, &rp);
+        nmzci_transfer_end();
+        if (fclose(sink.f)) i = -1;
+        if (rp.v && nmzp_get_str(rp.v, "sha256")) snprintf(sha, sizeof sha, "%s", nmzp_get_str(rp.v, "sha256"));
+        if (rp.v) nmzp_get_int(rp.v, "size", &size);
+        if (i == 0) {
+            if (!sha[0] || (!part_sha256(part, got) && !strcmp(got, sha) && (size < 0 || nmzci_file_size(part) == size)))
+                break; /* whole (a server that gives no SHA-256: as it came) */
+            if (restarted || !sink.n) {
+                nmzci_reply_free(&rp);
+                return nmzci_fail("the output downloaded is not the one the server described (its SHA-256 differs): "
+                                  "`jobs output` again%s", NULL);
+            }
+            nmzci_remove_file(part); /* a part of another output: from the start */
+            restarted = 1;
+            continue;
+        }
+        if (rp.status == 1 && sink.n && !strcmp(rp.e.name, "bad_request") && strstr(rp.e.message, "offset") && !restarted++) {
+            nmzci_remove_file(part); /* a part longer than this output: from the start */
+            continue;
+        }
+        {
+            int rc = nmzci_server_error(st, &rp);
+            if (rp.status != 1 && resume && nmzci_file_size(part) > 0)
+                nmzci_eprintf("  (%s keeps what came: the same command goes on from it)\n", part);
+            nmzci_reply_free(&rp);
+            return rc;
+        }
     }
+    nmzci_reply_free(&rp);
+    if (nmzci_replace_file(part, path)) return nmzci_fail("cannot write %s", path);
     nmzci_wrote_file("jobs output", path); /* one line */
-    nmzp_buf_free(&data);
     return 0;
 }
 

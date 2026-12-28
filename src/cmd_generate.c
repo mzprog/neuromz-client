@@ -638,7 +638,7 @@ int cmd_generate(nmzci_state *st, int argc, char **argv) {
             rc = lib_fail("generate");
             goto out;
         }
-        if (nmzci_json_enabled()) {
+        { /* the step's text (also when it was written as it came: a program reads the step) */
             size_t pl = continuation || !g.prime ? 0 : strlen(g.prime), ol = strlen(out);
             char *text = malloc(pl + ol + 1);
             if (text) {
@@ -647,7 +647,8 @@ int cmd_generate(nmzci_state *st, int argc, char **argv) {
             }
             nmzci_json_str("text", text ? text : out); /* the prime and what follows (--continuation: what follows) */
             free(text);
-        } else if (!dest.out) {
+        }
+        if (!nmzci_json_enabled() && !dest.out) {
             if (prime_pending) nmzci_put_text(prime_pending, strlen(prime_pending)); /* nothing was generated */
             nmzci_printf("\n");
         }

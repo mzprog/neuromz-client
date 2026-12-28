@@ -65,6 +65,8 @@ typedef struct nmzci_remote {
     char gpu_driver[16];   /* --gpu-driver or the profile's gpu_driver: sent with every request that computes */
     int compress;          /* dataset uploads compressed (zstd) when the server takes them: 1 (default), 0 */
     int compress_level;    /* zstd's level, 1..19 (client.conf compress_level; default NMZP_ZSTD_LEVEL) */
+    int reply_timeout_ms;  /* how long an answer is waited for (client.conf reply_timeout_ms; default
+                            * NMZCI_REPLY_TIMEOUT_MS) */
 } nmzci_remote;
 
 typedef struct nmzci_state {
@@ -191,6 +193,8 @@ const char *nmzci_conf_cpu_kernels(void);
 const char *nmzci_conf_gpu_driver(void); /* client.conf's gpu_driver, "" = not set */
 const char *nmzci_conf_compress(void);       /* client.conf's compress, "" = not set */
 const char *nmzci_conf_compress_level(void); /* client.conf's compress_level, "" = not set */
+const char *nmzci_conf_reply_timeout(void);  /* client.conf's reply_timeout_ms, "" = not set */
+#define NMZCI_REPLY_TIMEOUT_MS 600000          /* reply_timeout_ms's default: inference on a big model may take a while */
 const char *nmzci_conf_cudnn_path(void); /* client.conf's cudnn_path, "" = not set */
 const char *nmzci_conf_cuda_module(void); /* client.conf's cuda_module, "" = not set */
 void nmzci_print_outputs(const float *y, int n_out, int n_cls, const char *const *cls, int ce);
@@ -283,6 +287,7 @@ void nmzci_capture_begin(int json);
 void nmzci_capture_end(char **out_text, char **err_text);
 void nmzci_capture_keep(const char *out, const char *err); /* the last command's, for nmzc_result_text */
 char *nmzci_json_run_object(const nmzci_state *st, int rc, int timings);
+char *nmzci_json_stopped_object(const nmzci_state *st, int lines, const char *message); /* (nmzc_stopped_json) */
 /* the caller's facts: is the output (input) a terminal, its columns */
 int nmzci_stdout_is_tty(void);
 int nmzci_stdin_is_tty(void);
@@ -356,6 +361,7 @@ void nmzci_json_num(const char *k, double v);
 void nmzci_json_timing(double at, double step, const char *what); /* NEUROMZ_TIMING with --json */
 void nmzci_json_float(const char *k, float v);
 void nmzci_json_int(const char *k, long long v);
+void nmzci_json_add_int(const char *k, long long v); /* again in one object: the sum */
 void nmzci_json_bool(const char *k, int v);
 void nmzci_json_null(const char *k);
 void nmzci_json_begin_obj(const char *k);

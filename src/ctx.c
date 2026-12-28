@@ -9,6 +9,7 @@
 
 #include <math.h>
 #include <stdarg.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -281,6 +282,15 @@ int nmzci_stopped(void) {
 
 const volatile sig_atomic_t *nmzci_stop_flag(void) { return &CX->stop_flag; }
 
+int nmzci_wait_ms(int ms) {
+    while (ms > 0 && !nmzci_stopped()) {
+        int slice = ms < 100 ? ms : 100;
+        nmzci_sleep_ms(slice);
+        ms -= slice;
+    }
+    return nmzci_stopped();
+}
+
 void nmzci_stoppable(int kind, int on, const char *message) {
     nmzc_ctx *c = CX;
     nmzc_event ev;
@@ -412,11 +422,8 @@ static int start(nmzc_ctx *c, int argc, char **argv, int *shell) {
     c->owned_argc = argc;
     for (i = 1; i < argc; i++) /* ~/x.csv and @~/list.txt that the shell left (quoted; Windows): as in the shell */
         if ((home[i] = nmzci_home_path(argv[i])) != NULL) argv[i] = home[i];
-    for (i = 1; i < argc && strcmp(argv[i], "--"); i++) { /* first --json/--jsonl: every error after is in it */
-        if (!strcmp(argv[i], "--json")) nmzci_json_enable(CLI_JSON_ONE);
-        if (!strcmp(argv[i], "--jsonl")) nmzci_json_enable(CLI_JSON_LINES);
-        if (nmzci_global_kind(argv[i]) == 2) i++;
-    }
+    if ((i = nmzc_args_json(argc, argv)) != 0) /* first --json/--jsonl: every error after is in it */
+        nmzci_json_enable(i == 2 ? CLI_JSON_LINES : CLI_JSON_ONE);
     for (i = 1; i < argc; i++) {
         const char *a = argv[i], *cmd = n_rest ? rest[0] : NULL;
         int kind = ended ? 0 : nmzci_global_kind(a);
@@ -529,6 +536,13 @@ static int start(nmzc_ctx *c, int argc, char **argv, int *shell) {
             return early_fail("client.conf: compress_level is 1..19, not '%s'", lv);
         st->remote.compress_level = (int)level;
         if (no_compress) st->remote.compress = 0;
+    }
+    { /* how long a server's answer is waited for: client.conf's reply_timeout_ms */
+        const char *to = nmzci_conf_reply_timeout();
+        long ms = NMZCI_REPLY_TIMEOUT_MS;
+        if (to[0] && !nmzci_parse_int(to, 1, INT_MAX, &ms))
+            return early_fail("client.conf: reply_timeout_ms is a whole number of milliseconds, 1 or more, not '%s'", to);
+        st->remote.reply_timeout_ms = (int)ms;
     }
     if (model) {
         static char k_load[] = "load";
@@ -651,6 +665,24 @@ char *nmzc_run_json(nmzc_ctx *ctx, int rc) {
     char *s;
     NMZC_ENTER(ctx);
     s = nmzci_json_run_object(&ctx->st, rc, 0);
+    NMZC_LEAVE();
+    return s;
+}
+
+int nmzc_args_json(int argc, char **argv) {
+    int i, json = 0;
+    for (i = 1; i < argc && strcmp(argv[i], "--"); i++) {
+        if (!strcmp(argv[i], "--json")) json = 1;
+        if (!strcmp(argv[i], "--jsonl")) json = 2;
+        if (nmzci_global_kind(argv[i]) == 2) i++;
+    }
+    return json;
+}
+
+char *nmzc_stopped_json(nmzc_ctx *ctx, int lines, const char *message) {
+    char *s;
+    NMZC_ENTER(ctx);
+    s = nmzci_json_stopped_object(&ctx->st, lines, message);
     NMZC_LEAVE();
     return s;
 }

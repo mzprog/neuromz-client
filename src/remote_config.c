@@ -21,6 +21,7 @@ const char *nmzci_conf_gpu_driver(void) { return CX->conf_gpu_driver; }
 /* client.conf's compress and compress_level: top level, or the profile's */
 const char *nmzci_conf_compress(void) { return CX->conf_compress; }
 const char *nmzci_conf_compress_level(void) { return CX->conf_compress_level; }
+const char *nmzci_conf_reply_timeout(void) { return CX->conf_reply_timeout; }
 const char *nmzci_conf_cudnn_path(void) { return CX->conf_cudnn_path; }
 /* client.conf's cuda_module (above every profile): where the CUDA module is when it is not next to the program */
 const char *nmzci_conf_cuda_module(void) { return CX->conf_cuda_module; }
@@ -107,6 +108,8 @@ static int read_profile(const char *want, nmzci_remote *r, int *is_local, int to
                 if (!section[0] && !strcmp(k, "cuda_module")) snprintf(CX->conf_cuda_module, sizeof CX->conf_cuda_module, "%s", v);
                 if (!section[0] && !strcmp(k, "compress")) snprintf(CX->conf_compress, sizeof CX->conf_compress, "%s", v);
                 if (!section[0] && !strcmp(k, "compress_level")) snprintf(CX->conf_compress_level, sizeof CX->conf_compress_level, "%s", v);
+                if (!section[0] && !strcmp(k, "reply_timeout_ms"))
+                    snprintf(CX->conf_reply_timeout, sizeof CX->conf_reply_timeout, "%s", v);
                 continue;
             }
             if (strcmp(section, chosen)) continue;
@@ -123,6 +126,10 @@ static int read_profile(const char *want, nmzci_remote *r, int *is_local, int to
             if (!strcmp(k, "compress") || !strcmp(k, "compress_level")) { /* the same */
                 if (!strcmp(k, "compress")) snprintf(CX->conf_compress, sizeof CX->conf_compress, "%s", v);
                 else snprintf(CX->conf_compress_level, sizeof CX->conf_compress_level, "%s", v);
+                continue;
+            }
+            if (!strcmp(k, "reply_timeout_ms")) { /* the same */
+                snprintf(CX->conf_reply_timeout, sizeof CX->conf_reply_timeout, "%s", v);
                 continue;
             }
             if (!strcmp(k, "mode")) {

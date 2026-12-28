@@ -417,12 +417,16 @@ int nmzci_r_predict(nmzci_state *st, int argc, char **argv) {
 typedef struct {
     nmzp_val **head; /* the RESPONSE's map: set before the first piece */
     const char *prime;
+    nmzci_sbuf text; /* what was printed (the step's text) */
 } r_stream;
 
 static void r_stream_begin(r_stream *s) {
     long long window = 0;
     if (nmzp_get_int(*s->head, "window", &window) && window > 0) nmzci_gen_window_note((int)window);
-    if (s->prime) nmzci_put_text(s->prime, strlen(s->prime));
+    if (s->prime) {
+        nmzci_put_text(s->prime, strlen(s->prime));
+        nmzci_sbuf_put(&s->text, s->prime, strlen(s->prime));
+    }
     s->prime = NULL;
 }
 
@@ -431,6 +435,7 @@ static int r_piece(void *user, const void *p, size_t n) {
     if (nmzci_stopped()) return 1;
     if (s->head) r_stream_begin(s);
     s->head = NULL;
+    nmzci_sbuf_put(&s->text, (const char *)p, n);
     nmzci_put_text((const char *)p, n);
     nmzci_flush(NMZC_OUT);
     return 0;
@@ -689,6 +694,7 @@ again:
         r_stream rs;
         int rc2;
         nmzp_mw_end_map(&r.w);
+        memset(&rs, 0, sizeof rs);
         rs.head = &head;
         rs.prime = continuation ? NULL : prime;
         memset(&rp, 0, sizeof rp);
@@ -701,10 +707,14 @@ again:
         nmzp_val_free(head);
         if (rc2 == 1 && strstr(e.message, "not a model of items")) { /* an items model: the answer whole */
             stream = 0;
+            free(rs.text.p);
             for (k = 0; k < n_stops; k++) free(stops[k]);
             goto again;
         }
         if (!rs.head || rc2 == 0) nmzci_printf("\n"); /* after the text */
+        if (rc2 == 0 || nmzci_stopped()) /* the step's, as without the stream (stopped: what came until then) */
+            nmzci_json_str("text", rs.text.p ? rs.text.p : "");
+        free(rs.text.p);
         if (rc2 != 0 && nmzci_stopped()) { /* stopped: said below */
             k = 0;
             goto done_rc;

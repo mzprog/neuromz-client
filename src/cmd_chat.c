@@ -273,8 +273,7 @@ int cmd_chat(nmzci_state *st, int argc, char **argv) {
             free(a.text);
             free(prompt);
             free(line);
-            rc = 1;
-            if (n_say || !st->interactive) break;
+            rc = 1; /* the error is said; the next prompt goes on */
             continue;
         }
         nmzci_turn(0, 0);

@@ -16,6 +16,7 @@
  * verifier (salt, PBKDF2, StoredKey, ServerKey) here, and `token create`
  * draws the token here and sends its SHA-256 (PROTOCOL §6.2, §12.7). */
 #include <math.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -46,7 +47,8 @@ static int grow_args(int *argc, char **argv, const char *current, const char **n
     *as = take(argc, argv, "--as", 1);
     *name = *argc == 3 ? argv[2] : current && *current ? current : NULL;
     if (!n || *argc > 3 || !*name) return nmzci_fail("usage: models grow [NAME] --add N [--as NEW] (NAME: the model, -m)%s", "");
-    if (!nmzci_parse_int(n, 1, 1000, add)) return nmzci_fail("--add N: the blocks to add, 1 .. 1000, not '%s'", n);
+    /* (no fixed bound on how many: the memory the new blocks take is checked where the model is) */
+    if (!nmzci_parse_int(n, 1, INT_MAX, add)) return nmzci_fail("--add N: the blocks to add, 1 or more, not '%s'", n);
     return 0;
 }
 
@@ -258,18 +260,34 @@ static int c_user(nmzci_state *st, int argc, char **argv) {
     req r;
     reply rp;
     const char *sub = argc > 1 ? argv[1] : "show";
-    if (!strcmp(sub, "list")) {
-        begin(&r, "users.list");
-        nmzp_mw_kint(&r.w, "limit", 1000);
-        if (nmzci_remote_call(st, &r, &rp)) return fail_reply(st, &rp);
-        nmzci_printf("Users on %s:\n", nmzci_remote_where(st));
-        {
-            const nmzp_val *it = nmzp_get(rp.v, "items");
-            size_t i;
-            for (i = 0; it && i < it->n; i++) user_line(it->items[i]);
-            nmzci_remote_json_val("users", it);
-        }
-        nmzci_reply_free(&rp);
+    if (!strcmp(sub, "list")) { /* every user: page after page, each from the one before's "next" */
+        char next[200] = "";
+        int page = 0;
+        do {
+            begin(&r, "users.list");
+            nmzp_mw_kint(&r.w, "limit", 1000); /* (the most that a server sends at once) */
+            if (next[0]) nmzp_mw_kstr(&r.w, "cursor", next);
+            if (nmzci_remote_call(st, &r, &rp)) {
+                if (page) nmzci_json_end_arr();
+                return fail_reply(st, &rp);
+            }
+            if (!page++) {
+                nmzci_printf("Users on %s:\n", nmzci_remote_where(st));
+                nmzci_json_begin_arr("users");
+            }
+            {
+                const nmzp_val *it = nmzp_get(rp.v, "items");
+                const char *more = nmzp_get_str(rp.v, "next");
+                size_t i;
+                for (i = 0; it && i < it->n; i++) {
+                    user_line(it->items[i]);
+                    nmzci_remote_json_val(NULL, it->items[i]);
+                }
+                snprintf(next, sizeof next, "%s", more && it && it->n ? more : "");
+            }
+            nmzci_reply_free(&rp);
+        } while (next[0]);
+        nmzci_json_end_arr();
         return 0;
     }
     if (!strcmp(sub, "show")) {
@@ -279,6 +297,7 @@ static int c_user(nmzci_state *st, int argc, char **argv) {
         nmzci_printf("User on %s:\n", nmzci_remote_where(st));
         user_line(rp.v);
         nmzci_printf("  API tokens: %lld\n", int_or(rp.v, "tokens", 0));
+        nmzci_remote_json_val("user", rp.v);
         nmzci_reply_free(&rp);
         return 0;
     }
@@ -401,6 +420,7 @@ static int c_project(nmzci_state *st, int argc, char **argv) {
         if (nmzci_remote_call(st, &r, &rp)) return fail_reply(st, &rp);
         nmzci_printf("Project on %s:\n", nmzci_remote_where(st));
         project_line(rp.v);
+        nmzci_remote_json_val("project", rp.v);
         nmzci_reply_free(&rp);
         return 0;
     }
@@ -1542,6 +1562,7 @@ static int show_server(nmzci_state *st) {
     nmzci_json_int("uptime_s", int_or(rp.v, "uptime_s", 0));
     nmzci_json_str("user", str_or(u, "name", "?"));
     if (nmzp_get_str(u, "role")) nmzci_json_str("role", nmzp_get_str(u, "role"));
+    if (nmzp_get_str(u, "role")) nmzci_json_str("role_project", str_or(u, "role_project", "?"));
     if (usage >= 0) nmzci_json_int("usage_bytes", usage);
     nmzci_reply_free(&rp);
     begin(&r, "server.capabilities");
@@ -1583,6 +1604,13 @@ static int show_server_full(nmzci_state *st) {
                str_or(rp.v, "name", "?"), str_or(rp.v, "version", "?"), b, str_or(rp.v, "protocol", "?"),
                str_or(rp.v, "library", "?"), lb, int_or(rp.v, "uptime_s", 0), str_or(rp.v, "mode", "?"));
         nmzci_json_str("server_build", nmzp_get_str(rp.v, "build"));
+        nmzci_json_str("server", str_or(rp.v, "name", "?"));
+        nmzci_json_str("version", str_or(rp.v, "version", "?"));
+        nmzci_json_str("protocol", str_or(rp.v, "protocol", "?"));
+        nmzci_json_str("library", str_or(rp.v, "library", "?"));
+        nmzci_json_str("library_build", nmzp_get_str(rp.v, "library_build"));
+        nmzci_json_int("uptime_s", int_or(rp.v, "uptime_s", 0));
+        nmzci_json_str("auth_mode", str_or(rp.v, "mode", "?"));
     }
     {
         const nmzp_val *u = nmzp_get(rp.v, "user");
@@ -1590,16 +1618,25 @@ static int show_server_full(nmzci_state *st) {
                nmzp_get_str(u, "token") ? ", token " : "", str_or(u, "token", ""), str_or(u, "project", "?"),
                nmzp_get_str(u, "role") ? "; " : "", str_or(u, "role", ""), nmzp_get_str(u, "role") ? " in " : "",
                str_or(u, "role_project", ""));
+        nmzci_json_str("user", str_or(u, "name", "?"));
+        nmzci_json_str("auth", str_or(u, "auth", "?"));
+        if (nmzp_get_str(u, "token")) nmzci_json_str("token", nmzp_get_str(u, "token")); /* (its name, not its secret) */
+        nmzci_json_str("project", str_or(u, "project", "?"));
+        if (nmzp_get_str(u, "role")) nmzci_json_str("role", nmzp_get_str(u, "role"));
+        if (nmzp_get_str(u, "role")) nmzci_json_str("role_project", str_or(u, "role_project", ""));
     }
     nmzci_reply_free(&rp);
     begin(&r, "server.capabilities");
     if (nmzci_remote_call(st, &r, &rp)) return fail_reply(st, &rp);
     lim = nmzp_get(rp.v, "limits");
     nmzci_printf("Limits (the server's):\n");
+    nmzci_json_begin_obj("limits");
     for (i = 0; lim && i < lim->n; i++) {
         long long v;
         if (nmzp_int(lim->items[i], &v)) nmzci_printf("  %-24s %lld\n", lim->items[i]->key, v);
+        if (nmzp_int(lim->items[i], &v)) nmzci_json_int(lim->items[i]->key, v);
     }
+    nmzci_json_end_obj();
     { /* the datasets its jobs and requests hold, and the memory available for more */
         const nmzp_val *dm = nmzp_get(rp.v, "datasets");
         if (dm && dm->type == NMZP_MAP) {
@@ -1612,6 +1649,7 @@ static int show_server_full(nmzci_state *st) {
                    "available for more (a model or a dataset is measured against it before it is made)\n",
                    mb, held, CLI_S(held), CLI_S(held), peak, avail);
             nmzci_json_num("datasets_mb", mb);
+            nmzci_remote_json_val("datasets", dm);
         }
     }
     { /* the models it keeps loaded for inference (its model cache) */
@@ -1633,6 +1671,7 @@ static int show_server_full(nmzci_state *st) {
             }
             nmzci_json_int("model_cache_models", n);
             nmzci_json_num("model_cache_mb", mb);
+            nmzci_remote_json_val("model_cache", mc);
         }
     }
     au = nmzp_get(rp.v, "authentication");
@@ -1642,13 +1681,16 @@ static int show_server_full(nmzci_state *st) {
         for (i = 0; m && i < m->n; i++) nmzci_printf(" %s", nmzp_str(m->items[i]) ? nmzp_str(m->items[i]) : "?");
         nmzci_printf("; PBKDF2 %lld iterations; %lld failures lock a name for %lld s\n", int_or(au, "password_iterations", 0),
                int_or(au, "max_failures", 0), int_or(au, "lockout_s", 0));
+        nmzci_remote_json_val("authentication", au);
     }
     set = nmzp_get(nmzp_get(rp.v, "settings"), "values");
     if (set && set->n) {
         nmzci_printf("In force for you in project %s (system -> user -> project):\n", str_or(nmzp_get(rp.v, "settings"), "project", "?"));
         for (i = 0; i < set->n; i++) setting_line(set->items[i]->key, set->items[i]);
+        nmzci_remote_json_val("settings", nmzp_get(rp.v, "settings"));
     }
     caps = nmzp_get(rp.v, "capabilities");
+    nmzci_remote_json_val("capabilities", caps);
     nmzci_printf("Capabilities:");
     for (i = 0; caps && i < caps->n; i++) nmzci_printf(" %s", nmzp_str(caps->items[i]) ? nmzp_str(caps->items[i]) : "?");
     nmzci_printf("\n");
@@ -1659,6 +1701,15 @@ static int show_server_full(nmzci_state *st) {
         if (n)
             nmzci_printf("Older than this program (%s %s, build %s): it lacks %d capabilit%s it uses: %s\n",
                    nmzci_program_name(), nmzci_program_version(), nmzci_build_id(), n, n == 1 ? "y" : "ies", lacks);
+        if (n) { /* the same names, one by one */
+            char *at = lacks, *comma;
+            nmzci_json_begin_arr("lacks");
+            for (; at && *at; at = comma ? comma + 2 : NULL) {
+                if ((comma = strstr(at, ", ")) != NULL) *comma = '\0';
+                nmzci_json_str(NULL, at);
+            }
+            nmzci_json_end_arr();
+        }
     }
     return 0;
 }

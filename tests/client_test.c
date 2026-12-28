@@ -22,6 +22,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -78,6 +81,11 @@ typedef struct tc {
     long long bytes_done, bytes_size; /* the last one's */
     int stop_on_send;       /* the stop callback says stop once bytes are sent: at this many pieces read to send */
     int send_polls;         /* (the pieces read to send so far) */
+    pid_t kill_pid;         /* the server killed once this many pieces are read to send (kill_on_send), and a stop */
+    int kill_on_send;       /* asked stop_after_kill seconds later */
+    double killed_at, stop_after_kill;
+    int stop_on_recv;       /* the stop callback says stop once this many pieces were received */
+    size_t stop_at_out;     /* the stop callback says stop once the output has this many bytes (0: never) */
     int turns[3];           /* NMZC_EVENT_TURN: [0] ended, [1] began, [2] failed */
     int job_events;         /* NMZC_EVENT_JOB: how many, and the last one's */
     char job_seen[32], job_state[24];
@@ -144,9 +152,19 @@ static void on_event(void *user, const nmzc_event *ev) {
     }
 }
 
+static double now_s(void);
+
 static int on_stop(void *user) {
     tc *t = user;
     t->stop_polls++;
+    if (t->kill_on_send && t->bytes[NMZC_TRANSFER_SENDING] > 0 && ++t->send_polls >= t->kill_on_send) {
+        kill(t->kill_pid, SIGKILL); /* the connection is lost during the upload */
+        t->kill_on_send = 0;
+        t->killed_at = now_s();
+    }
+    if (t->killed_at > 0 && now_s() - t->killed_at >= t->stop_after_kill) return 1;
+    if (t->stop_on_recv && t->bytes[NMZC_TRANSFER_RECEIVING] >= t->stop_on_recv) return 1;
+    if (t->stop_at_out && t->out.n >= t->stop_at_out) return 1;
     if (t->stop_on_send && t->bytes[NMZC_TRANSFER_SENDING] > 0 && ++t->send_polls >= t->stop_on_send) return 1;
     return t->stop_after_events > 0 && t->progress[NMZC_PROGRESS_LINE] + t->progress[NMZC_PROGRESS_TEXT] >= t->stop_after_events;
 }
@@ -715,6 +733,76 @@ static void test_server_tokens(void) {
     CHECK(&t, t.job_events >= 2 && t.job_seen[0] == 'j' && !strcmp(t.job_state, "succeeded"),
           "its job's states, told (%d, the last: %s %s)", t.job_events, t.job_seen, t.job_state);
     CHECK(&t, run(&t, "test %s", g_xor) == 0 && has(&t.out, "accuracy 100.0%"), "test on the server");
+    { /* a step that uploads two files: upload_bytes once, their sum (round 4a, item 9) */
+        char tr[1200], val[1200];
+        const char *r, *at;
+        int n = 0;
+        path_in(tr, sizeof tr, g_dir, "xor-train.csv");
+        path_in(val, sizeof val, g_dir, "xor-val.csv");
+        write_file(tr, "x1,x2,xor\n0,0,0\n0,1,1\n1,0,1\n1,1,0\n0,0,0\n0,0,0\n");
+        write_file(val, "x1,x2,xor\n0,0,0\n0,1,1\n1,0,1\n1,1,0\n1,1,0\n");
+        CHECK(&t, run(&t, "train %s --val-file %s --epochs 2", tr, val) == 0, "train with a validation file");
+        r = nmzc_result(t.ctx);
+        for (at = r; (at = strstr(at, "\"upload_bytes\": ")) != NULL; at++) n++;
+        CHECK(&t, n == 1 && strstr(r, "\"upload_bytes\": 86,") && strstr(r, "\"upload_wire_bytes\": "),
+              "upload_bytes once (%d), 46 + 40 bytes: %s", n, r);
+        for (n = 0, at = r; (at = strstr(at, "\"upload_wire_bytes\": ")) != NULL; at++) n++;
+        CHECK(&t, n == 1, "upload_wire_bytes once (%d)", n);
+    }
+    { /* Ctrl-C's object under --json, --jsonl (round 4a, item 6) */
+        char *j = nmzc_stopped_json(t.ctx, 0, "Stopped (Ctrl-C)"), *l = nmzc_stopped_json(t.ctx, 1, "Stopped (Ctrl-C)");
+        CHECK(&t, j && !strncmp(j, "{\"ok\": false, \"stopped\": true, \"server\": {\"host\": ", 49) && strstr(j, "\"steps\": [{") &&
+                      strstr(j, "\"error\": {\"message\": \"Stopped (Ctrl-C)\"}}\n"),
+              "nmzc_stopped_json: %s", j ? j : "(null)");
+        CHECK(&t, l && !strcmp(l, "{\"ok\": false, \"stopped\": true, \"error\": {\"message\": \"Stopped (Ctrl-C)\"}}\n"),
+              "nmzc_stopped_json, a line: %s", l ? l : "(null)");
+        { /* lines 2: the same object with "steps": [], the run's steps between the brackets make it whole */
+            char *e = nmzc_stopped_json(t.ctx, 2, "Stopped (Ctrl-C)"), *run = nmzc_run_json(t.ctx, 0), *at, *rs;
+            int same = 0;
+            if (e && run && j && strlen(j) > strlen(e) && (at = strstr(e, "\"steps\": []")) &&
+                (rs = strstr(run, "\"steps\": [")) != NULL) { /* j: e with the run's steps between the brackets */
+                size_t head = (size_t)(at - e) + strlen("\"steps\": ["), sn = strlen(j) - strlen(e);
+                same = !strncmp(j, e, head) && strlen(rs) > strlen("\"steps\": [") + sn &&
+                       !strncmp(j + head, rs + strlen("\"steps\": ["), sn) && rs[strlen("\"steps\": [") + sn] == ']' &&
+                       !strcmp(j + head + sn, e + head);
+            }
+            CHECK(&t, same, "nmzc_stopped_json without its steps: %s", e ? e : "(null)");
+            free(e);
+            free(run);
+        }
+        free(j);
+        free(l);
+    }
+    { /* a server's generate written as it came: its step has the text (round 4a, item 10) */
+        char vocab[1200], want[600];
+        size_t n;
+        path_in(vocab, sizeof vocab, g_dir, "run.txt");
+        CHECK(&t, run(&t, "new text 16 16:embed 16 29:out --vocab %s --seed 1 --name ct-text", vocab) == 0, "a text model there");
+        CHECK(&t, run(&t, "generate the --seed 3 --length 10") == 0 && t.out.n > 3, "its generate");
+        n = t.out.n;
+        while (n > 0 && t.out.p[n - 1] == '\n') n--;
+        snprintf(want, sizeof want, "\"text\": \"%.*s\"", (int)n, t.out.p);
+        CHECK(&t, strstr(nmzc_result(t.ctx), want) != NULL, "the step has the text (%s): %s", want, nmzc_result(t.ctx));
+        { /* stopped while it streams: the step has the text that came until then */
+            const char *stop;
+            t.stop_at_out = 40;
+            CHECK(&t, run(&t, "generate the --seed 3 --length 100000") == 0, "a long generate, stopped");
+            t.stop_at_out = 0;
+            stop = t.out.p ? strstr(t.out.p, "\nStopped") : NULL;
+            n = stop ? (size_t)(stop - t.out.p) : 0;
+            { /* as JSON writes it (a model's text may end with a newline) */
+                size_t i, w = (size_t)snprintf(want, sizeof want, "\"text\": \"");
+                for (i = 0; i < n && w + 4 < sizeof want; i++) {
+                    if (t.out.p[i] == '\n' || t.out.p[i] == '"' || t.out.p[i] == '\\') want[w++] = '\\';
+                    want[w++] = t.out.p[i] == '\n' ? 'n' : t.out.p[i];
+                }
+                snprintf(want + w, sizeof want - w, "\"");
+            }
+            CHECK(&t, n > 3 && strstr(nmzc_result(t.ctx), want) && strstr(nmzc_result(t.ctx), "\"interrupted\": true"),
+                  "its step has the text until the stop (%s): %s", want, nmzc_result(t.ctx));
+        }
+        CHECK(&t, run(&t, "models delete ct-text") == 0 && run(&t, "load ct-xor") == 0, "back to ct-xor");
+    }
     CHECK(&t, run(&t, "predict 1 0") == 0 && t.out.n > 0, "predict on the server");
     CHECK(&t, run(&t, "models list") == 0 && has(&t.out, "ct-xor"), "models list");
     CHECK(&t, run(&t, "models copy ct-xor ct-copy") == 0 && has(&t.out, "Copied"), "models copy");
@@ -766,6 +854,12 @@ static void test_server_tokens(void) {
           "train --detach");
     job_id(&t.out, jid, sizeof jid);
     CHECK(&t, jid[0] == 'j', "a job id: %s", jid);
+    { /* --detach: the job object, as jobs show has it (round 4a, item 5) */
+        char want[200];
+        snprintf(want, sizeof want, "\"job\": {\"id\": \"%s\", \"type\": \"train\"", jid);
+        CHECK(&t, strstr(nmzc_result(t.ctx), want) && strstr(nmzc_result(t.ctx), "\"detached\": true"),
+              "train --detach's job object: %s", nmzc_result(t.ctx));
+    }
     CHECK(&t, run(&t, "jobs list") == 0 && has(&t.out, jid), "jobs list");
     CHECK(&t, run(&t, "jobs show %s", jid) == 0, "jobs show");
     sp.ctx = t.ctx;
@@ -799,7 +893,55 @@ static void test_server_tokens(void) {
     t.stop_after_events = 0;
     CHECK(&t, run(&t, "jobs cancel %s", jid2) == 0, "cancelled");
     CHECK(&t, run(&t, "jobs wait %s", jid2) == 1, "the second job ends cancelled");
+    { /* jobs output --out stopped while it downloads: the next one goes on from FILE.part (round 4a, item 7) */
+        char rows[1200], out[1200], whole[1200], part[1300], pj[64];
+        struct stat a, b;
+        path_in(rows, sizeof rows, g_dir, "rows.csv");
+        path_in(out, sizeof out, g_dir, "rows-out.csv");
+        path_in(whole, sizeof whole, g_dir, "rows-whole.csv");
+        snprintf(part, sizeof part, "%s.part", out);
+        write_big(rows, 300000);
+        CHECK(&t, run(&t, "predict --data %s --detach", rows) == 0, "a predict job with an output");
+        job_id(&t.out, pj, sizeof pj);
+        CHECK(&t, run(&t, "jobs wait %s", pj) == 0, "it ends");
+        CHECK(&t, run(&t, "jobs output %s --out %s", pj, whole) == 0, "its output whole");
+        memset(t.bytes, 0, sizeof t.bytes);
+        t.stop_on_recv = 2;
+        CHECK(&t, run(&t, "jobs output %s --out %s", pj, out) != 0 && stat(part, &a) == 0 && a.st_size > 0 && stat(out, &b) != 0,
+              "stopped while it downloads: FILE.part holds what came");
+        t.stop_on_recv = 0;
+        CHECK(&t, run(&t, "jobs output %s --out %s", pj, out) == 0 && has(&t.out, "resuming the output of job"),
+              "the next one goes on from it");
+        CHECK(&t, stat(out, &a) == 0 && stat(whole, &b) == 0 && a.st_size == b.st_size && stat(part, &b) != 0,
+              "the same output, FILE.part gone");
+        {
+            FILE *x = fopen(out, "rb"), *y = fopen(whole, "rb");
+            int same = x && y, c1 = 0, c2 = 0;
+            while (same && (c1 = fgetc(x)) != EOF) same = (c2 = fgetc(y)) == c1;
+            CHECK(&t, same && fgetc(y) == EOF, "byte for byte");
+            if (x) fclose(x);
+            if (y) fclose(y);
+        }
+    }
     CHECK(&t, run(&t, "models delete ct-xor") == 0, "delete the model");
+    { /* the connection lost during an upload: a stop while it waits to try again ends it at once (round 4a, item 3;
+       * the server is gone after this) */
+        char lost[1200];
+        double took;
+        int rc;
+        path_in(lost, sizeof lost, g_dir, "lost.csv");
+        write_big(lost, 70000);
+        t.kill_pid = s.pid;
+        t.kill_on_send = 3;
+        t.send_polls = 0;
+        t.stop_after_kill = 0.5;
+        memset(t.bytes, 0, sizeof t.bytes);
+        rc = run(&t, "datasets upload %s", lost);
+        took = now_s() - t.killed_at;
+        CHECK(&t, t.killed_at > 0 && rc != 0 && has(&t.err, "trying again in 2 s") && took < 1.5,
+              "stopped in the wait: rc %d, %.2f s after the server went (the wait is 2 s)", rc, took);
+        t.killed_at = 0;
+    }
     nmzc_finish(t.ctx, 0);
     tc_free(&t);
     server_stop(&s);
@@ -847,6 +989,17 @@ static void test_server_users(void) {
     r.secret = "alice password 1"; /* --password-stdin: through read_secret */
     CHECK(&r, run(&r, "user create alice --password-stdin") == 0 && has(&r.out, "Created user alice"), "user create");
     CHECK(&r, run(&r, "user list") == 0 && has(&r.out, "alice"), "user list");
+    { /* more users than a page of users.list (1000): user list has them all (round 4a, item 2) */
+        int i, made = 0, lines = 0;
+        const char *at;
+        for (i = 0; i < 1001; i++) made += run(&r, "user create many%04d --no-password", i) == 0;
+        CHECK(&r, made == 1001, "1001 users made (%d)", made);
+        CHECK(&r, run(&r, "user list") == 0, "user list of them all");
+        for (at = buf_s(&r.out); (at = strstr(at, "\n  many")) != NULL; at++) lines++; /* (a line each) */
+        CHECK(&r, lines == 1001 && has(&r.out, "many1000"), "every user listed: %d of 1001", lines);
+        for (i = 0, made = 0; i < 1001; i++) made += run(&r, "user delete many%04d", i) == 0;
+        CHECK(&r, made == 1001, "and deleted (%d)", made);
+    }
     {
         char *argv[] = {"client_test", "--profile", "alice", NULL};
         int shell = 0;
@@ -862,6 +1015,27 @@ static void test_server_users(void) {
         CHECK(&a, stat(state, &sb) == 0 && (sb.st_mode & 077) == 0, "client.state beside the test's client.conf, private");
     }
     CHECK(&a, run(&a, "models list") == 0 && has(&a.out, "Models in shared"), "models in the project");
+    { /* --json: every field that show server, project show and user show print (round 4a, item 1) */
+        tc j;
+        char *argv[] = {"client_test", "--json", "--profile", "root", NULL};
+        int shell = 0;
+        tc_init(&j, "users json", dir, 0);
+        tc_env(&j, "CT_ROOT_PW", "root password 1234");
+        CHECK(&j, nmzc_start(j.ctx, 4, argv, &shell) == 0, "root's --json session");
+        CHECK(&j, run(&j, "show server") == 0 && strstr(nmzc_result(j.ctx), "\"protocol\": ") &&
+                      strstr(nmzc_result(j.ctx), "\"library_build\": ") && strstr(nmzc_result(j.ctx), "\"auth\": \"password\"") &&
+                      strstr(nmzc_result(j.ctx), "\"limits\": {") && strstr(nmzc_result(j.ctx), "\"model_cache\": {") &&
+                      strstr(nmzc_result(j.ctx), "\"authentication\": {") && strstr(nmzc_result(j.ctx), "\"settings\": {") &&
+                      strstr(nmzc_result(j.ctx), "\"capabilities\": ["),
+              "show server --json has what its text has: %s", nmzc_result(j.ctx));
+        CHECK(&j, run(&j, "user show alice") == 0 && strstr(nmzc_result(j.ctx), "\"user\": {\"name\": \"alice\"") &&
+                      strstr(nmzc_result(j.ctx), "\"tokens\": ") && strstr(nmzc_result(j.ctx), "\"projects\": ["),
+              "user show --json: %s", nmzc_result(j.ctx));
+        CHECK(&j, run(&j, "project show shared") == 0 && strstr(nmzc_result(j.ctx), "\"project\": {\"name\": \"shared\""),
+              "project show --json: %s", nmzc_result(j.ctx));
+        nmzc_finish(j.ctx, 0);
+        tc_free(&j);
+    }
     CHECK(&a, run(&a, "project use -") == 0, "back to the default project");
     CHECK(&a, run(&a, "grant root reader --project shared") == 0 && has(&a.out, "root is reader of project shared"), "grant");
     CHECK(&a, run(&a, "revoke root --project shared") == 0, "revoke");
@@ -914,6 +1088,81 @@ static void test_server_users(void) {
     server_stop(&s);
 }
 
+/* client.conf's reply_timeout_ms: how long an answer is waited for (round 4a, item 4). A server that never answers:
+ * a socket that listens and says nothing */
+static void test_reply_timeout(void) {
+    tc u;
+    char dir[1100], conf[1400];
+    struct sockaddr_in a;
+    socklen_t al = sizeof a;
+    int s = socket(AF_INET, SOCK_STREAM, 0), rc;
+    double t0, took;
+    memset(&a, 0, sizeof a);
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (s < 0 || bind(s, (struct sockaddr *)&a, sizeof a) || listen(s, 4) || getsockname(s, (struct sockaddr *)&a, &al)) {
+        CHECK(NULL, 0, "a silent socket");
+        if (s >= 0) close(s);
+        return;
+    }
+    snprintf(dir, sizeof dir, "%s/silent", g_dir);
+    mkdir(dir, 0700);
+    tc_init(&u, "reply timeout", dir, 0);
+    snprintf(conf, sizeof conf, "reply_timeout_ms = 300\n[q]\nhost = 127.0.0.1:%d\ntoken = silent-test-token\n", ntohs(a.sin_port));
+    write_file(u.conf, conf);
+    chmod(u.conf, 0600);
+    {
+        char *argv[] = {"client_test", "--profile", "q", NULL};
+        int shell = 0;
+        CHECK(&u, nmzc_start(u.ctx, 3, argv, &shell) == 0, "a session on the silent server");
+    }
+    t0 = now_s();
+    rc = run(&u, "show server");
+    took = now_s() - t0;
+    CHECK(&u, rc != 0 && took < 3, "no answer: given up after reply_timeout_ms (rc %d, %.2f s)", rc, took);
+    nmzc_finish(u.ctx, 0);
+    tc_free(&u);
+    tc_init(&u, "reply timeout bad", dir, 0);
+    snprintf(conf, sizeof conf, "reply_timeout_ms = soon\n[q]\nhost = 127.0.0.1:%d\ntoken = silent-test-token\n", ntohs(a.sin_port));
+    write_file(u.conf, conf);
+    {
+        char *argv[] = {"client_test", "--profile", "q", NULL};
+        int shell = 0;
+        CHECK(&u, nmzc_start(u.ctx, 3, argv, &shell) != 0 && has(&u.err, "reply_timeout_ms is a whole number"),
+              "a bad reply_timeout_ms, refused");
+    }
+    tc_free(&u);
+    close(s);
+}
+
+/* generate's step (NMZC_EVENT_STEP, nmzc_result) has the text it made also when the text was written as it came
+ * (round 4a, item 10) */
+static void test_generate_step(void) {
+    tc u;
+    char vocab[1200];
+    path_in(vocab, sizeof vocab, g_dir, "run.txt");
+    write_file(vocab, "the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog.\n");
+    tc_init(&u, "generate step", g_dir, 0);
+    CHECK(&u, run(&u, "new text 16 16:embed 16 29:out --vocab %s --seed 1", vocab) == 0, "a text model");
+    CHECK(&u, run(&u, "generate the --seed 3 --length 10") == 0 && u.out.n > 3, "generate writes its text");
+    {
+        char want[600];
+        size_t n = u.out.n;
+        while (n > 0 && u.out.p[n - 1] == '\n') n--;
+        snprintf(want, sizeof want, "\"text\": \"%.*s\"", (int)n, u.out.p);
+        CHECK(&u, strstr(nmzc_result(u.ctx), want) != NULL, "the step has the text (%s): %s", want, nmzc_result(u.ctx));
+    }
+    /* chat: a turn that fails is said, and the next prompt goes on (round 4a, item 8) */
+    CHECK(&u, run(&u, "new text 16 16:embed 16 29:out --vocab %s --seed 1 --chat-user \"u \" --chat-agent \"a \"", vocab) == 0,
+          "a chat model");
+    memset(u.turns, 0, sizeof u.turns);
+    CHECK(&u, run(&u, "chat --say ZZZ --say the --length 5 --seed 1") == 1 && has(&u.err, "not in the model's vocabulary") &&
+                  has(&u.out, "u the\na "),
+          "the second prompt after the first failed");
+    CHECK(&u, u.turns[2] == 1 && u.turns[0] == 1, "one turn failed, one ended (%d, %d)", u.turns[2], u.turns[0]);
+    tc_free(&u);
+}
+
 int main(int argc, char **argv) {
     const char *tmp = getenv("TMPDIR");
     int i, keep = 0;
@@ -943,6 +1192,8 @@ int main(int argc, char **argv) {
     test_progress_and_stop();
     test_failure_and_turns();
     test_threads();
+    test_generate_step();
+    test_reply_timeout();
     if (g_server) {
         test_server_tokens();
         test_server_users();

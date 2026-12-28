@@ -48,6 +48,7 @@ struct nmzc_ctx {
     char *jbuf;
     size_t jlen, jcap;
     int jdepth_first[32];
+    size_t jdepth_start[32]; /* where each open object or array begins in jbuf (nmzci_json_add_int) */
     int jdepth;
     nmzci_sbuf jsteps;
     int jn_steps, jall_ok;
@@ -68,6 +69,7 @@ struct nmzc_ctx {
     char job_told[32], job_state_told[24]; /* the last NMZC_EVENT_JOB */
     /* remote_config.c */
     char conf_kernels[16], conf_gpu_driver[16], conf_cudnn_path[1024], conf_compress[8], conf_compress_level[8];
+    char conf_reply_timeout[24];
     char conf_cuda_module[1024];
     int conf_warned;
     char server_buf[400], on_buf[1200], where_buf[1000];
@@ -110,6 +112,7 @@ void nmzci_leave(nmzc_ctx *before);
 /* the stop of stoppable work: on = begins (the flag cleared) or ends; kind NMZC_STOP_*; message: DETACH's */
 void nmzci_stoppable(int kind, int on, const char *message);
 int nmzci_stopped(void); /* asked to stop (nmzc_request_stop, the stop callback) */
+int nmzci_wait_ms(int ms); /* a wait that a stop ends at once: 1 = it was stopped */
 const volatile sig_atomic_t *nmzci_stop_flag(void);
 /* a progress event */
 void nmzci_progress(const nmzc_progress *p);

@@ -196,6 +196,15 @@ NMZC_API void nmzc_failure_get(const nmzc_ctx *ctx, nmzc_failure *f);
 NMZC_API const char *nmzc_result(const nmzc_ctx *ctx);
 /* the run's whole object so far (as --json writes it at the end): malloc'd, the caller frees it */
 NMZC_API char *nmzc_run_json(nmzc_ctx *ctx, int rc);
+/* what a program writes under --json or --jsonl when Ctrl-C ends it: malloc'd, ended by a newline. lines = 0
+ * (--json): the run's object so far with "ok": false, "stopped": true and "error": {"message": message}; lines = 1
+ * (--jsonl): one line {"ok": false, "stopped": true, "error": {"message": message}}; lines 2: the object of lines 0
+ * with "steps": [] (a program that keeps the steps NMZC_EVENT_STEP gives puts them between its brackets, joined by
+ * ", ": cheaper than the whole run again after each step). Built beforehand (also before
+ * nmzc_start), so that a signal handler only writes it */
+NMZC_API char *nmzc_stopped_json(nmzc_ctx *ctx, int lines, const char *message);
+/* what nmzc_start's arguments ask for: 0 text, 1 --json, 2 --jsonl (before it runs a command) */
+NMZC_API int nmzc_args_json(int argc, char **argv);
 /* the last command's output while the output is JSON (--json, --jsonl), where it is not written:
  * stream NMZC_OUT or NMZC_ERR; "" otherwise */
 NMZC_API const char *nmzc_result_text(const nmzc_ctx *ctx, int stream);
