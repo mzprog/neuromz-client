@@ -1052,6 +1052,25 @@ static void test_server_users(void) {
         for (i = 0, made = 0; i < 1001; i++) made += run(&r, "user delete many%04d", i) == 0;
         CHECK(&r, made == 1001, "and deleted (%d)", made);
     }
+    { /* more batches than a page of batches.list (1000), and a --limit over 1000: batch list and show progress-status
+       * read the pages until it (round 4c, item 21) */
+        int i, made = 0, lines = 0;
+        const char *at;
+        for (i = 0; i < 1005; i++) made += run(&r, "batch create") == 0;
+        CHECK(&r, made == 1005, "1005 batches made (%d)", made);
+        CHECK(&r, run(&r, "batch list --limit 2000") == 0, "batch list --limit 2000");
+        for (at = buf_s(&r.out); (at = strstr(at, " finished, ")) != NULL; at++) lines++; /* (a line each) */
+        CHECK(&r, lines == 1005 && !has(&r.out, "... more"), "every batch listed: %d of 1005", lines);
+        CHECK(&r, run(&r, "batch list --limit 1003") == 0, "batch list --limit 1003");
+        for (at = buf_s(&r.out), lines = 0; (at = strstr(at, " finished, ")) != NULL; at++) lines++;
+        CHECK(&r, lines == 1003 && has(&r.out, "  ... more: --limit N shows more\n"), "1003 of them, and more: %d", lines);
+        CHECK(&r, run(&r, "batch list") == 0, "batch list");
+        for (at = buf_s(&r.out), lines = 0; (at = strstr(at, " finished, ")) != NULL; at++) lines++;
+        CHECK(&r, lines == 50 && has(&r.out, "(50, newest first)") && has(&r.out, "... more"), "the newest 50 (the server counts no total): %d", lines);
+        CHECK(&r, run(&r, "show progress-status --limit 2000") == 0, "show progress-status --limit 2000");
+        for (at = buf_s(&r.out), lines = 0; (at = strstr(at, "\n  batch ")) != NULL; at++) lines++;
+        CHECK(&r, lines == 1005, "every batch's progress: %d of 1005", lines);
+    }
     {
         char *argv[] = {"client_test", "--profile", "alice", NULL};
         int shell = 0;
@@ -1139,6 +1158,15 @@ static void test_server_users(void) {
             CHECK(&b, rc != 0 && !has(&b.out, "You: alice"), "--token: the token, not the saved password");
             tc_free(&b);
         }
+    }
+    { /* settings set --system asks for the system level, which the server keeps to its configuration file; it changes
+       * not the default project in its place (round 4c, item 10) */
+        CHECK(&r, run(&r, "settings show --project default") == 0 && !has(&r.out, "(set here)"), "nothing set in default");
+        CHECK(&r, run(&r, "settings set max_epochs 5 --system") != 0 &&
+                      has(&r.err, "the system's settings are the configuration file's") && !has(&r.out, "Set max_epochs"),
+              "settings set --system: the server's refusal as it wrote it");
+        CHECK(&r, run(&r, "settings show --project default") == 0 && !has(&r.out, "(set here)"),
+              "and the default project is as it was");
     }
     CHECK(&r, run(&r, "user delete alice") == 0 && has(&r.out, "Deleted user alice"), "user delete");
     nmzc_finish(r.ctx, 0);
@@ -1493,6 +1521,82 @@ static void test_presets_devices(void) {
     }
 }
 
+/* the queue's order with orders that are not numbers (a NaN that arrived): such an order counts as none (0), as a
+ * missing one does, and the others keep theirs (round 4c, item 23) */
+static void test_queue_nan(void) {
+    static const double orders[] = {5, -1, 3, 4, -1, 1, 2, -1, 6, 0.5}; /* (-1: a NaN) */
+    enum { N = sizeof orders / sizeof orders[0] };
+    nmzp_buf b;
+    nmzp_mw w;
+    nmzp_val *v;
+    const struct nmzp_val *q[N];
+    char err[200];
+    double last = -1e300, x;
+    size_t i;
+    int ok = 1, nans = 0;
+    nmzp_buf_init(&b);
+    nmzp_mw_init(&w, &b);
+    nmzp_mw_arr(&w);
+    for (i = 0; i < N; i++) {
+        nmzp_mw_map(&w);
+        nmzp_mw_key(&w, "order");
+        if (orders[i] < 0) nmzp_mw_float32(&w, nanf("")); /* (float 64 writes a NaN as nil) */
+        else nmzp_mw_float(&w, orders[i]);
+        nmzp_mw_end_map(&w);
+    }
+    nmzp_mw_end_arr(&w);
+    v = nmzp_decode_value(b.data, b.len, err, sizeof err);
+    CHECK(NULL, v && v->n == N, "the jobs decoded (%s)", v ? "" : err);
+    if (v && v->n == N) {
+        for (i = 0; i < N; i++) q[i] = v->items[i];
+        nmzc_queue_order(q, N);
+        for (i = 0; i < N; i++) {
+            if (!nmzp_get_num(q[i], "order", &x)) x = 0;
+            if (x != x) {
+                x = 0;
+                nans++;
+            }
+            if (x < last) ok = 0;
+            last = x;
+        }
+        CHECK(NULL, ok && nans == 3, "the queue's order with NaN orders: the NaNs as 0, the rest in order (%d)", nans);
+    }
+    nmzp_val_free(v);
+    nmzp_buf_free(&b);
+}
+
+/* a context's cuda_module is its own: another context of the program, without one, looks for the CUDA module as if
+ * none were set (round 4c, item 22). The library loads the module once per process: the first context to ask
+ * decides, so the other one asks first here. */
+static void test_cuda_module_own(void) {
+    tc a, b;
+    char dir[1100], adir[1200], conf[1400];
+    char *argv[] = {"client_test", "--quiet", NULL};
+    int shell = 0;
+    snprintf(dir, sizeof dir, "%s/cudamod", g_dir);
+    mkdir(dir, 0700);
+    snprintf(adir, sizeof adir, "%s/a", dir);
+    mkdir(adir, 0700);
+    tc_init(&a, "cuda_module, a", adir, 0);
+    snprintf(conf, sizeof conf, "default = here\ncuda_module = %s/nowhere-a\n[here]\nmode = local\n", adir);
+    write_file(a.conf, conf);
+    chmod(a.conf, 0600);
+    CHECK(&a, nmzc_start(a.ctx, 2, argv, &shell) == 0, "a session with a cuda_module");
+    tc_init(&b, "cuda_module, b", dir, 0);
+    write_file(b.conf, "default = here\n[here]\nmode = local\n");
+    chmod(b.conf, 0600);
+    CHECK(&b, nmzc_start(b.ctx, 2, argv, &shell) == 0, "a session without one");
+    {
+        int rc = run(&b, "show device --full");
+        CHECK(&b, rc == 0 && has(&b.out, "  cuda ") && !has(&b.out, "nowhere-a"),
+              "the other context's cuda_module is not this one's (%d): %s%s", rc, buf_s(&b.out), buf_s(&b.err));
+    }
+    nmzc_finish(b.ctx, 0);
+    tc_free(&b);
+    nmzc_finish(a.ctx, 0);
+    tc_free(&a);
+}
+
 /* a context that keeps no steps: its run's object stays as it was */
 static void test_no_run_object(void) {
     tc t;
@@ -1608,7 +1712,9 @@ int main(int argc, char **argv) {
     path_in(g_model, sizeof g_model, g_dir, "m.nmz");
     write_file(g_xor, "x1,x2,xor\n0,0,0\n0,1,1\n1,0,1\n1,1,0\n");
     write_big(g_big, 4000);
+    test_cuda_module_own(); /* (first: the library asks for the CUDA module once per process) */
     test_basics();
+    test_queue_nan();
     test_models_local();
     test_progress_and_stop();
     test_failure_and_turns();

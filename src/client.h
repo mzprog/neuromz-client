@@ -58,6 +58,7 @@ typedef struct nmzci_remote {
     int detach;          /* --detach: a job is submitted, its id printed, and the command returns */
     char queue_batch[32]; /* --queue-batch B: the job joins batch B */
     char last_job[32];    /* the job a detached command submitted last (train --stages) */
+    int stage_unsaid;     /* train --stages on an older server: a stage's job is not in the step (the run says them) */
     char tags[104];       /* --tag T (repeatable): the job's tags, comma-separated */
     int shown_where;     /* the "(computed on ...)" line was printed in this session */
     int quiet;           /* --quiet: no provenance lines */

@@ -941,7 +941,9 @@ static int print_detached(nmzci_state *st, const char *jid, const char *what, in
     }
     detach_end(st);
     nmzci_prog_end(&line);
-    if (have_last) {
+    if (st->remote.stage_unsaid) { /* (one stage of several: the run says them all, once) */
+        if (have_last) nmzci_reply_free(&last);
+    } else if (have_last) {
         nmzci_remote_json_val("job", last.v);
         nmzci_reply_free(&last);
     } else { /* (its status was not read: what is known of it) */
@@ -950,12 +952,14 @@ static int print_detached(nmzci_state *st, const char *jid, const char *what, in
         nmzci_json_str("state", state);
         nmzci_json_end_obj();
     }
-    nmzci_json_str("state", state);
-    nmzci_json_bool("detached", 1);
-    if (st->remote.queue_batch[0]) nmzci_json_str("batch", st->remote.queue_batch);
+    if (!st->remote.stage_unsaid) {
+        nmzci_json_str("state", state);
+        nmzci_json_bool("detached", 1);
+        if (st->remote.queue_batch[0]) nmzci_json_str("batch", st->remote.queue_batch);
+    }
     if (job_ended(state) && strcmp(state, "succeeded")) {
         char named[1600];
-        nmzci_json_str("error", err);
+        if (!st->remote.stage_unsaid) nmzci_json_str("error", err);
         nmzci_eprintf("error: job %s (%s) %s on %s%s%s\n", jid, what, state, nmzci_remote_where(st), err[0] ? ": " : "",
                 err[0] ? nmzci_with_files(err, named, sizeof named) : "");
         return 1;
@@ -1300,10 +1304,15 @@ static int r_train(nmzci_state *st, int argc, char **argv) {
                 av[na++] = stage;
             }
             st->remote.last_job[0] = '\0';
+            st->remote.stage_unsaid = !(detach && k == n_files - 1); /* (detached: the last one is said, as a plan's) */
             if (r_train(st, na, av) || !st->remote.last_job[0]) ok = 0;
             else snprintf(ids[n++], sizeof ids[0], "%s", st->remote.last_job);
+            st->remote.stage_unsaid = 0;
         }
         st->remote.detach = detach;
+        nmzci_json_begin_arr("jobs"); /* the stages' ids, as a plan's (once in the step) */
+        for (j = 0; j < n; j++) nmzci_json_str(NULL, ids[j]);
+        nmzci_json_end_arr();
         free(av);
         nmzp_buf_free(&r.b);
         if (!ok) {
@@ -1318,7 +1327,7 @@ static int r_train(nmzci_state *st, int argc, char **argv) {
         {
             char *pids[64];
             for (j = 0; j < n; j++) pids[j] = ids[j];
-            rc = nmzci_remote_jobs_wait(st, n, pids, 1) ? 1 : 0;
+            rc = nmzci_remote_jobs_wait(st, n, pids, 0) ? 1 : 0; /* (`jobs` is the ids already) */
         }
         goto out;
     }

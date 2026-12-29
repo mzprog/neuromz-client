@@ -158,7 +158,7 @@ static void user_line(const nmzp_val *u) {
     (void)when;
 }
 
-static int set_setting(nmzci_state *st, const char *user, const char *proj, const char *key, const char *value);
+static int set_setting(nmzci_state *st, const char *user, const char *proj, int sys, const char *key, const char *value);
 static int has_cap(nmzci_state *st, const char *cap, const char *what);
 
 static void size_words(long long b, char *out, size_t n) {
@@ -352,7 +352,7 @@ static int c_user(nmzci_state *st, int argc, char **argv) {
             char *av[4] = {"show", "storage", "--user", argv[2]};
             return nmzci_remote_show_storage(st, 4, av);
         }
-        return set_setting(st, argv[2], NULL, "quota_mb", argv[3]);
+        return set_setting(st, argv[2], NULL, 0, "quota_mb", argv[3]);
     }
     return nmzci_fail("usage: user create|list|show|delete|passwd|quota ... (got '%s')", sub);
 }
@@ -519,13 +519,14 @@ static int show_settings(nmzci_state *st, const char *user, const char *proj, in
     return 0;
 }
 
-static int set_setting(nmzci_state *st, const char *user, const char *proj, const char *key, const char *value) {
+/* (--system asks for the system level: the server says whether that may be changed) */
+static int set_setting(nmzci_state *st, const char *user, const char *proj, int sys, const char *key, const char *value) {
     req r;
     reply rp;
     char *end;
     long v;
     begin(&r, "settings.set");
-    target(&r, user, proj ? proj : user ? NULL : st->remote.project[0] ? st->remote.project : NULL, 0);
+    target(&r, user, proj ? proj : user || sys ? NULL : st->remote.project[0] ? st->remote.project : NULL, sys);
     nmzp_mw_kstr(&r.w, "key", key);
     if (!strcmp(value, "inherit")) nmzp_mw_knil(&r.w, "value");
     else if (!strcmp(value, "unlimited")) nmzp_mw_kint(&r.w, "value", 0);
@@ -547,7 +548,7 @@ static int c_settings(nmzci_state *st, int argc, char **argv, const char *word) 
     const char *sub = argc > 1 ? argv[1] : "show";
     if (!strcmp(word, "quota")) {
         if (!strcmp(sub, "show")) return show_settings(st, user, proj, sys, "quota");
-        if (!strcmp(sub, "set") && argc > 2) return set_setting(st, user, proj, "quota_mb", argv[2]);
+        if (!strcmp(sub, "set") && argc > 2) return set_setting(st, user, proj, sys, "quota_mb", argv[2]);
         return nmzci_fail("usage: quota show | quota set MB|unlimited|inherit [--user U | --project P]%s", "");
     }
     if (!strcmp(word, "retention")) {
@@ -558,13 +559,13 @@ static int c_settings(nmzci_state *st, int argc, char **argv, const char *word) 
                             : !strcmp(argv[2], "client-models") ? "client_model_retention"
                                                                  : NULL;
             if (!k) return nmzci_fail("retention set datasets|models|client-models POLICY, got '%s'", argv[2]);
-            return set_setting(st, user, proj, k, argv[3]);
+            return set_setting(st, user, proj, sys, k, argv[3]);
         }
         return nmzci_fail("usage: retention show | retention set datasets|models|client-models POLICY|inherit [--user U | "
                         "--project P]\n  POLICY: keep, or delete_after_training, downloaded, ttl:HOURS (comma-separated)%s", "");
     }
     if (!strcmp(sub, "show")) return show_settings(st, user, proj, sys, NULL);
-    if (!strcmp(sub, "set") && argc > 3) return set_setting(st, user, proj, argv[2], argv[3]);
+    if (!strcmp(sub, "set") && argc > 3) return set_setting(st, user, proj, sys, argv[2], argv[3]);
     return nmzci_fail("usage: settings show [--user U | --project P | --system] | settings set KEY VALUE|inherit%s", "");
 }
 
@@ -1126,6 +1127,48 @@ static const char *held_words(const nmzp_val *b, char *buf, size_t n) {
     return buf;
 }
 
+/* the newest `limit` batches, page after page (the server sends at most 1000 at a time): *out to free; *more: there
+ * are others; *total: the server's count (-1: it gave none). 0 = ok; else *fail is the answer that failed */
+static int read_batches(nmzci_state *st, long limit, nmzci_pages *out, int *more, long long *total, reply *fail) {
+    char cursor[200] = "";
+    memset(out, 0, sizeof *out);
+    memset(fail, 0, sizeof *fail);
+    *more = 0;
+    *total = -1;
+    do {
+        req r;
+        reply rp, *grown;
+        const nmzp_val *it, **items;
+        size_t i, want = (size_t)(limit - (long)out->count > 1000 ? 1000 : limit - (long)out->count);
+        begin(&r, "batches.list");
+        nmzp_mw_kint(&r.w, "limit", (long long)want);
+        if (cursor[0]) nmzp_mw_kstr(&r.w, "cursor", cursor);
+        if (nmzci_remote_call(st, &r, &rp)) {
+            nmzci_pages_free(out);
+            *fail = rp;
+            return 1;
+        }
+        if (*total < 0 && nmzp_get(rp.v, "total")) *total = int_or(rp.v, "total", 0);
+        it = nmzp_get(rp.v, "items");
+        grown = realloc(out->pages, (out->page_count + 1) * sizeof *grown);
+        items = grown && it && it->n ? realloc((void *)out->items, (out->count + it->n) * sizeof *items) : NULL;
+        if (grown) out->pages = grown;
+        if (!grown || (it && it->n && !items)) {
+            nmzci_reply_free(&rp);
+            nmzci_pages_free(out);
+            fail->status = -1;
+            snprintf(fail->e.message, sizeof fail->e.message, "out of memory");
+            return 1;
+        }
+        out->pages[out->page_count++] = rp;
+        if (items) out->items = items;
+        for (i = 0; it && i < it->n && (long)out->count < limit; i++) out->items[out->count++] = it->items[i];
+        snprintf(cursor, sizeof cursor, "%s", nmzp_get_str(rp.v, "next") && it && it->n ? nmzp_get_str(rp.v, "next") : "");
+    } while (cursor[0] && (long)out->count < limit);
+    *more = cursor[0] != '\0';
+    return 0;
+}
+
 static void batch_line(const nmzp_val *b) {
     long long done = int_or(b, "done", 0), total = int_or(b, "total", 0);
     char when[32], held[64];
@@ -1190,19 +1233,20 @@ static int c_batch(nmzci_state *st, int argc, char **argv) {
         return 0;
     }
     if (!strcmp(sub, "list")) {
-        const nmzp_val *it;
+        nmzci_pages all;
         size_t i;
         long limit = lim ? atol(lim) : 50;
-        begin(&r, "batches.list");
-        nmzp_mw_kint(&r.w, "limit", limit > 0 && limit <= 1000 ? limit : 50);
-        if (nmzci_remote_call(st, &r, &rp)) return fail_reply(st, &rp);
-        it = nmzp_get(rp.v, "items");
+        long long total;
+        int more;
+        if (read_batches(st, limit > 0 ? limit : 50, &all, &more, &total, &rp)) return fail_reply(st, &rp);
         nmzci_printf("Batches on %s (%lld, newest first):\n", nmzci_remote_where(st),
-               int_or(rp.v, "total", it ? (long long)it->n : 0));
-        for (i = 0; it && i < it->n; i++) batch_line(it->items[i]);
-        nmzci_remote_json_val("batches", it);
-        if (nmzp_get_str(rp.v, "next")) nmzci_printf("  ... more: --limit N shows more\n");
-        nmzci_reply_free(&rp);
+               total >= 0 ? total : (long long)all.count);
+        for (i = 0; i < all.count; i++) batch_line(all.items[i]);
+        nmzci_json_begin_arr("batches");
+        for (i = 0; i < all.count; i++) nmzci_remote_json_val(NULL, all.items[i]);
+        nmzci_json_end_arr();
+        if (more) nmzci_printf("  ... more: --limit N shows more\n");
+        nmzci_pages_free(&all);
         return 0;
     }
     if (argc < 3) return nmzci_fail(BATCH_USAGE "%s", "");
@@ -1216,20 +1260,20 @@ static int c_batch(nmzci_state *st, int argc, char **argv) {
 
 /* show progress-status: one line per batch and per job */
 static int progress_status(nmzci_state *st, int argc, char **argv) {
-    req r;
     reply rp;
     const char *lim = take(&argc, argv, "--limit", 1);
     long limit = lim ? atol(lim) : 20;
-    const nmzp_val *it;
+    long long count;
+    nmzci_pages all;
+    int more;
     size_t i;
-    begin(&r, "batches.list");
-    nmzp_mw_kint(&r.w, "limit", limit > 0 && limit <= 1000 ? limit : 20);
-    if (nmzci_remote_call(st, &r, &rp)) return fail_reply(st, &rp);
+    if (read_batches(st, limit > 0 ? limit : 20, &all, &more, &count, &rp)) return fail_reply(st, &rp);
     nmzci_printf("Progress on %s:\n", nmzci_remote_where(st));
-    it = nmzp_get(rp.v, "items");
-    nmzci_remote_json_val("batches", it);
-    for (i = 0; it && i < it->n; i++) {
-        const nmzp_val *b = it->items[i];
+    nmzci_json_begin_arr("batches");
+    for (i = 0; i < all.count; i++) nmzci_remote_json_val(NULL, all.items[i]);
+    nmzci_json_end_arr();
+    for (i = 0; i < all.count; i++) {
+        const nmzp_val *b = all.items[i];
         long long done = int_or(b, "done", 0), total = int_or(b, "total", 0);
         char held[64];
         nmzci_printf("  batch %-6s %-11s jobs %lld/%lld finished%s, %lld/%lld%s mini-batches%s%s\n", str_or(b, "id", "?"),
@@ -1237,7 +1281,7 @@ static int progress_status(nmzci_state *st, int argc, char **argv) {
                held_words(b, held, sizeof held), done, total, int_or(b, "total_unknown", 0) ? "+" : "",
                nmzp_get_str(b, "label") ? "  " : "", str_or(b, "label", ""));
     }
-    nmzci_reply_free(&rp);
+    nmzci_pages_free(&all);
     return list_jobs(st, NULL, NULL, NULL, 0, limit > 0 ? limit : 20, "Jobs");
 }
 

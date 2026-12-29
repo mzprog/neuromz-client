@@ -171,11 +171,16 @@ no_memory_freed:
 
 /* ---------------------------------------------------------- the order of the queue */
 
+/* a job's order; none, or one that is not a number (a NaN that arrived), is 0: a NaN compared is neither less nor more
+ * than anything, which leaves the sort's order undefined */
+static double order_of(const nmzp_val *j) {
+    double x = 0;
+    if (!nmzp_get_num(j, "order", &x) || x != x) x = 0;
+    return x;
+}
+
 static int in_turn(const void *pa, const void *pb) {
-    const nmzp_val *a = *(const nmzp_val *const *)pa, *b = *(const nmzp_val *const *)pb;
-    double x = 0, y = 0;
-    if (!nmzp_get_num(a, "order", &x)) x = 0;
-    if (!nmzp_get_num(b, "order", &y)) y = 0;
+    double x = order_of(*(const nmzp_val *const *)pa), y = order_of(*(const nmzp_val *const *)pb);
     return x < y ? -1 : x > y;
 }
 

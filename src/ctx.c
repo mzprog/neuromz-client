@@ -31,10 +31,12 @@ const char *nmzc_build(void) { return NMZC_LAYER_BUILD_ID; }
 nmzc_ctx *nmzci_cur(void) { return t_cur; }
 
 /* the library's CPU kernels and GPU driver on this thread: those of the context that runs (another context of the
- * program has its own) */
+ * program has its own); and where the CUDA module is looked for: the context's cuda_module ("": none; the library
+ * loads the module once per process, so the context that asks first decides) */
 static void apply_settings(const nmzc_ctx *ctx) {
     nmz_cpu_kernels_set_thread(ctx ? ctx->cpu_kernels : -1);
     nmz_gpu_driver_set_thread(ctx ? ctx->gpu_driver : -1);
+    nmz_cuda_module_set(ctx ? ctx->cuda_module : "");
 }
 
 nmzc_ctx *nmzci_enter(nmzc_ctx *ctx) {
@@ -539,7 +541,8 @@ static int start(nmzc_ctx *c, int argc, char **argv, int *shell) {
             snprintf(st->remote.gpu_driver, sizeof st->remote.gpu_driver, "%s", want);
         }
         if (nmzci_conf_cudnn_path()[0]) nmz_cudnn_path_set(nmzci_conf_cudnn_path());
-        if (nmzci_conf_cuda_module()[0]) nmz_cuda_module_set(nmzci_conf_cuda_module()); /* before "cuda" is used */
+        snprintf(CX->cuda_module, sizeof CX->cuda_module, "%s", nmzci_conf_cuda_module()); /* (this context's) */
+        nmz_cuda_module_set(CX->cuda_module); /* before "cuda" is used */
     }
     { /* compressed uploads: --no-compress, else client.conf's compress (yes/no) and compress_level (1..19) */
         const char *cz = nmzci_conf_compress(), *lv = nmzci_conf_compress_level();

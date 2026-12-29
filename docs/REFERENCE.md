@@ -38,8 +38,11 @@ outside it. Strings are UTF-8.
 | `no_run_object` | the run's object (`nmzc_run_json`) is never wanted: the steps are not kept, so a context that runs commands for long does not grow |
 
 A profile's `password = ...` is always taken (NeuroMZ Lab saves it there when its user asks); `--user` and `--token`
-on the command line come before it. Each context has its own CPU kernels and GPU driver (`cpu_kernels`,
-`gpu_driver`, `--cpu-kernels`, `--gpu-driver`): two contexts in one program do not change each other's.
+on the command line come before it. Each context has its own CPU kernels, GPU driver and CUDA module (`cpu_kernels`,
+`gpu_driver`, `cuda_module`, `--cpu-kernels`, `--gpu-driver`): two contexts in one program do not change each other's.
+(The library loads the CUDA module once per process: the first context that uses the GPU decides which one.)
+`settings set ... --system` asks the server for the system level, which a server keeps to its configuration file:
+its refusal is the command's error, in its own words.
 
 `void nmzc_set_password(ctx, password)`: the profile user's password for the commands that follow, before
 its `password_command` and the environment (as a program's dialog took it): copied, wiped with the context.
@@ -129,11 +132,12 @@ what went wrong in `nmzc_failure_get`, as a command says it, and writes nothing.
 | `nmzc_ask_download(ctx, request, n, &head, write, user)` | the same of a download: `*head` (the first map) is there before the first `write`; free it, also after a failure |
 | `nmzc_has(ctx, capability)`, `nmzc_disconnect(ctx)`, `nmzc_link_get(ctx, &l)` | a capability of the server; the connection closed (the next request makes it anew); the connection's state |
 | `nmzc_plan(ctx, project, model, batch_in, batch, n, &jobs)` | the jobs of a model's plan, as `train` and `jobs` choose it (NULL project: the session's), in the plan's order |
-| `nmzc_queue_order(jobs, n)` | jobs in the queue's order, as `jobs queue` sorts them |
+| `nmzc_queue_order(jobs, n)` | jobs in the queue's order, as `jobs queue` sorts them (an `order` that is NaN counts as 0) |
 | `nmzc_preset_list`, `nmzc_preset_args`, `nmzc_preset_save`, `nmzc_preset_delete`, `nmzc_preset_restore`, `nmzc_shipped_preset` | the presets, as the `preset` command keeps them (the shipped ones written first) |
 | `nmzc_devices_get(ctx, &d)` | what `show device --full` tells, with the context's own settings |
 
-The commands that read a server's list (`projects list`, `jobs queue`, `status`, `jobs wait`) read every page it sends.
+The commands that read a server's list (`projects list`, `jobs queue`, `status`, `jobs wait`, `batch list`,
+`show progress-status`, `user list`) read every page it sends, with no cap.
 
 ## Threads
 

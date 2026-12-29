@@ -31,6 +31,7 @@ struct nmzc_ctx {
     char **start_rest;
     int started; /* nmzc_start ran (nmzc_run starts a session of its own without it) */
     int cpu_kernels, gpu_driver; /* this context's: in force on its thread while it runs (-1: the process's) */
+    char cuda_module[1024];      /* this context's cuda_module ("": none), where the library looks while it runs */
 
     /* stopping */
     volatile sig_atomic_t stop_flag;
