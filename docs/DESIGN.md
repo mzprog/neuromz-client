@@ -28,5 +28,11 @@
   `nmzci_` (internal), so the layer never meets a name of the program that links it.
 - **Configuration, not constants.** Paths, servers, limits and defaults come from `client.conf`,
   the environment the caller gives, or the command's options, as in the program.
+- **Sizes are 64-bit.** Every size the layer keeps, reads, computes or prints (a dimension, a count of
+  rows, samples or elements, an index) is an `int64_t`, a byte size a `size_t` (never a `long`: it is
+  32-bit on Windows); options that take one are bounded only where the protocol, a format or the
+  library says so. A size past 2^31 − 1 goes only to a server that reads it whole (the protocol's
+  `wide-sizes`); to an older one the request is not sent, and the command says why as the
+  protocol words it (`payload_too_large`). Everything within 32 bits works with every 2.x server.
 - **The program's tests are the layer's contract.** The `neuromz` program's output, text and JSON,
   locally and against a server, is the layer's output; the program's test suite runs on it unchanged.

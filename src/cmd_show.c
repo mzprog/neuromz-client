@@ -19,7 +19,8 @@ static void show_filters(nmzci_state *st) {
     for (li = 0; li < nmz_net_layer_count(st->net); li++) {
         nmz_layer *l = nmz_net_layer(st->net, li);
         const nmz_tensor *W;
-        int F, C, kh, kw, f, c, y, per_row = 8;
+        int64_t F, C, kh, kw, f, c, y;
+        int per_row = 8, wd;
         if (strcmp(nmz_layer_type(l), "conv2d")) continue;
         if (!found) nmzci_json_begin_arr("conv_layers");
         found = 1;
@@ -34,24 +35,27 @@ static void show_filters(nmzci_state *st) {
         nmzci_json_int("channels", C);
         nmzci_json_int("kernel_h", kh);
         nmzci_json_int("kernel_w", kw);
-        nmzci_json_floats("weights", W->data, (int)W->size);
+        nmzci_json_floats("weights", W->data, W->size);
         nmzci_json_end_obj();
-        nmzci_printf("[layer %d] conv2d: %d filters of %dx%d over %d channel(s)   (each filter scaled to its own min..max: "
-               "' ' lowest, '@' highest)\n", li, F, kh, kw, C);
+        nmzci_printf("[layer %d] conv2d: %" PRId64 " filters of %" PRId64 "x%" PRId64 " over %" PRId64 " channel(s)   (each "
+               "filter scaled to its own min..max: ' ' lowest, '@' highest)\n", li, F, kh, kw, C);
+        wd = kw < INT_MAX / 2 - 3 ? (int)(kw * 2 + 3) : INT_MAX; /* (a printf width is an int) */
         for (c = 0; c < 1; c++) {
-            int f0;
-            if (C > 1) nmzci_printf("  input channel 1 of %d (each filter has one %dx%d kernel per input channel)\n", C, kh, kw);
+            int64_t f0;
+            if (C > 1)
+                nmzci_printf("  input channel 1 of %" PRId64 " (each filter has one %" PRId64 "x%" PRId64 " kernel per input "
+                             "channel)\n", C, kh, kw);
             for (f0 = 0; f0 < F; f0 += per_row) {
-                int f1 = f0 + per_row < F ? f0 + per_row : F;
+                int64_t f1 = f0 + per_row < F ? f0 + per_row : F;
                 nmzci_printf("  ");
-                for (f = f0; f < f1; f++) nmzci_printf(" f%-*d", kw * 2 + 3, f + 1);
+                for (f = f0; f < f1; f++) nmzci_printf(" f%-*" PRId64, wd, f + 1);
                 nmzci_printf("\n");
                 for (y = 0; y < kh; y++) {
                     nmzci_printf("  ");
                     for (f = f0; f < f1; f++) {
-                        const float *k = W->data + ((size_t)f * C + (size_t)c) * kh * kw;
+                        const float *k = W->data + ((size_t)f * (size_t)C + (size_t)c) * (size_t)kh * (size_t)kw;
                         double lo = k[0], hi = k[0];
-                        int i, x;
+                        int64_t i, x;
                         for (i = 1; i < kh * kw; i++) {
                             if (k[i] < lo) lo = k[i];
                             if (k[i] > hi) hi = k[i];
@@ -69,8 +73,8 @@ static void show_filters(nmzci_state *st) {
             }
         }
         for (f = 0; f < F && f < 4; f++) {
-            const float *k = W->data + (size_t)f * C * kh * kw;
-            nmzci_printf("  filter %d, channel 1, row by row:", f + 1);
+            const float *k = W->data + (size_t)f * (size_t)C * (size_t)kh * (size_t)kw;
+            nmzci_printf("  filter %" PRId64 ", channel 1, row by row:", f + 1);
             for (y = 0; y < kh * kw; y++) nmzci_printf("%s%6.3f%s", y % kw ? " " : "  [", (double)k[y], y % kw == kw - 1 ? "]" : "");
             nmzci_printf("\n");
         }
@@ -81,33 +85,34 @@ static void show_filters(nmzci_state *st) {
 }
 
 /* the model's input normalization applied to a sample's values (0: none fitted, out untouched) */
-static int normalized(const nmz_net *net, const float *x, int n, float *out) {
-    int fitted = 0, groups = 0, i;
+static int normalized(const nmz_net *net, const float *x, int64_t n, float *out) {
+    int fitted = 0;
+    int64_t groups = 0, i;
     const float *off = NULL, *sc = NULL;
     if (!net || nmz_net_normalization(net, &fitted, &groups, &off, &sc) == NMZ_NORM_NONE || !fitted || groups < 1 || !off ||
         !sc)
         return 0;
     for (i = 0; i < n; i++) { /* a group per feature (the last dimension) or per input value */
-        int g = groups == n ? i : i % groups;
+        int64_t g = groups == n ? i : i % groups;
         out[i] = (x[i] - off[g]) * sc[g];
     }
     return 1;
 }
 
 /* a window's values, a row a time step, a column a feature */
-static void print_window(const char *title, const char *key, const float *x, int T, int F, const nmz_dataset *ds) {
-    int t, f, nf = F < 12 ? F : 12;
+static void print_window(const char *title, const char *key, const float *x, int64_t T, int64_t F, const nmz_dataset *ds) {
+    int64_t t, f, nf = F < 12 ? F : 12;
     nmzci_printf("  %s:\n  %5s", title, "row");
     for (f = 0; f < nf; f++)
         nmzci_printf(" %12.12s", ds->input_names && f < ds->n_input_names && ds->input_names[f] ? ds->input_names[f] : "");
     nmzci_printf(F > nf ? " ...\n" : "\n");
     for (t = 0; t < T; t++) {
         if (t == 20 && T > 40) { /* the first and the last rows */
-            nmzci_printf("  %5s (%d more rows; --json has them all)\n", "...", T - 40);
+            nmzci_printf("  %5s (%" PRId64 " more rows; --json has them all)\n", "...", T - 40);
             t = T - 20;
         }
-        nmzci_printf("  %5d", t + 1);
-        for (f = 0; f < nf; f++) nmzci_printf(" %12.6g", (double)x[(size_t)t * F + f]);
+        nmzci_printf("  %5" PRId64, t + 1);
+        for (f = 0; f < nf; f++) nmzci_printf(" %12.6g", (double)x[(size_t)t * (size_t)F + (size_t)f]);
         nmzci_printf(F > nf ? " ...\n" : "\n");
     }
     nmzci_json_floats(key, x, T * F);
@@ -115,19 +120,20 @@ static void print_window(const char *title, const char *key, const float *x, int
 
 /* show sample N --data FILE [data options]: the sample as the net sees it; with window options the window raw
  * (the file's rows), scaled (the window's scaling) and normalized (the model's input normalization) */
-static int show_sample(nmzci_state *st, long idx, const char *spec, const nmzci_data_opts *dop) {
+static int show_sample(nmzci_state *st, int64_t idx, const char *spec, const nmzci_data_opts *dop) {
     nmz_dataset *ds = NULL, *raw_ds = NULL;
     const float *x;
     float *xrow = NULL, *raw = NULL, *nx = NULL;
-    int i, rc = 0, has_norm = 0;
+    int64_t i;
+    int rc = 0, has_norm = 0;
     nmzci_data_opts d = *dop;
     d.inputs_only = nmzci_data_used(&d); /* the sample's inputs: the target columns may be missing */
     d.want_names = nmzci_data_used(&d);
     if (nmzci_data_check(&d)) return 1;
-    if (nmzci_data_used(&d) ? nmzci_load_data_ex(st, spec, 1, &d, &ds) : nmzci_load_data(st, spec, 1, (int)idx, d.header, 0, &ds))
+    if (nmzci_data_used(&d) ? nmzci_load_data_ex(st, spec, 1, &d, &ds) : nmzci_load_data(st, spec, 1, idx, d.header, 0, &ds))
         return 1;
     if (idx < 1 || idx > ds->n_samples) {
-        nmzci_eprintf("error: sample %ld is out of range (1..%d)\n", idx, ds->n_samples);
+        nmzci_eprintf("error: sample %" PRId64 " is out of range (1..%" PRId64 ")\n", idx, ds->n_samples);
         nmz_dataset_free(ds);
         return 1;
     }
@@ -144,8 +150,8 @@ static int show_sample(nmzci_state *st, long idx, const char *spec, const nmzci_
     xrow = malloc((size_t)ds->n_inputs * sizeof *xrow + 1);
     nx = malloc((size_t)ds->n_inputs * sizeof *nx + 1);
     raw = raw_ds ? malloc((size_t)ds->n_inputs * sizeof *raw + 1) : NULL;
-    if (!xrow || !nx || (raw_ds && !raw) || nmz_dataset_inputs(ds, NULL, (int)(idx - 1), 1, xrow) != NMZ_OK ||
-        (raw && nmz_dataset_inputs(raw_ds, NULL, (int)(idx - 1), 1, raw) != NMZ_OK)) {
+    if (!xrow || !nx || (raw_ds && !raw) || nmz_dataset_inputs(ds, NULL, idx - 1, 1, xrow) != NMZ_OK ||
+        (raw && nmz_dataset_inputs(raw_ds, NULL, idx - 1, 1, raw) != NMZ_OK)) {
         free(xrow);
         free(nx);
         free(raw);
@@ -156,9 +162,10 @@ static int show_sample(nmzci_state *st, long idx, const char *spec, const nmzci_
     nmz_dataset_free(raw_ds);
     x = xrow; /* (cut now from lazy windows) */
     has_norm = ds->sample_rank != 3 && normalized(st->net, x, ds->n_inputs, nx);
-    nmzci_printf("Sample %ld of %s", idx, spec);
+    nmzci_printf("Sample %" PRId64 " of %s", idx, spec);
     if (ds->n_classes)
-        nmzci_printf(", label %s\n", ds->class_names[nmzci_argmax(ds->y + (size_t)(idx - 1) * ds->n_outputs, ds->n_outputs)]);
+        nmzci_printf(", label %s\n",
+                     ds->class_names[nmzci_argmax(ds->y + (size_t)(idx - 1) * (size_t)ds->n_outputs, ds->n_outputs)]);
     else
         nmzci_printf("\n");
     if (ds->sample_rank == 3) {
@@ -167,7 +174,7 @@ static int show_sample(nmzci_state *st, long idx, const char *spec, const nmzci_
         nmzci_printf("+\n");
         {
             /* raw pixel values are 0..255: use a fixed scale so faint strokes stay faint */
-            int y, xx, w = ds->sample_shape[2];
+            int64_t y, xx, w = ds->sample_shape[2];
             for (y = 0; y < ds->sample_shape[1]; y++) {
                 nmzci_printf("  |");
                 for (xx = 0; xx < w; xx++) {
@@ -182,7 +189,7 @@ static int show_sample(nmzci_state *st, long idx, const char *spec, const nmzci_
         for (i = 0; i < ds->sample_shape[2] * 2; i++) nmzci_putchar('-');
         nmzci_printf("+\n");
     } else if (ds->sample_rank == 2) { /* a window: [T, F] */
-        int T = ds->sample_shape[0], F = ds->sample_shape[1];
+        int64_t T = ds->sample_shape[0], F = ds->sample_shape[1];
         if (raw) print_window("raw (the file's rows)", "raw", raw, T, F, ds);
         print_window(raw ? "scaled (the window's scaling)" : "inputs", "scaled", x, T, F, ds);
         if (has_norm) print_window("normalized (the model's input normalization: what the first layer reads)",
@@ -204,7 +211,8 @@ static int show_sample(nmzci_state *st, long idx, const char *spec, const nmzci_
             nmzci_printf("  (the model normalizes nothing: its first layer reads these values)\n");
     }
     if (st->net) {
-        int n = nmz_net_output_size(st->net), k, best, ncls = nmz_net_class_count(st->net);
+        int64_t n = nmz_net_output_size(st->net), k, best;
+        int ncls = nmz_net_class_count(st->net);
         float *y = malloc(sizeof(float) * (size_t)n);
         /* a server's model is its structure here: the server predicts */
         int remote = nmz_net_is_structure_only(st->net) && st->remote.active,
@@ -232,10 +240,10 @@ static int show_sample(nmzci_state *st, long idx, const char *spec, const nmzci_
             }
         } else if (ok) { /* class probabilities */
             best = nmzci_argmax(y, n);
-            nmzci_printf("  prediction: %s (%.1f%%)\n", ncls == n ? nmz_net_class_name(st->net, best) : "", 100.0 * y[best]);
+            nmzci_printf("  prediction: %s (%.1f%%)\n", ncls == n ? nmz_net_class_name(st->net, (int)best) : "", 100.0 * y[best]);
             for (k = 0; k < n && n <= 20; k++) {
                 int bar = (int)(y[k] * 40 + 0.5), b;
-                nmzci_printf("  %6s %6.2f%% ", ncls == n ? nmz_net_class_name(st->net, k) : "", 100.0 * y[k]);
+                nmzci_printf("  %6s %6.2f%% ", ncls == n ? nmz_net_class_name(st->net, (int)k) : "", 100.0 * y[k]); /* (< ncls) */
                 for (b = 0; b < bar; b++) nmzci_putchar('#');
                 nmzci_printf("%s\n", k == best ? "  <" : "");
             }
@@ -257,7 +265,7 @@ static void print_shape(const nmz_layer *l) {
     int i;
     for (i = 0; i < l->in_rank; i++) {
         if (l->in_shape[i] == NMZ_ANY_LENGTH) nmzci_printf(i ? "xT" : "T");
-        else nmzci_printf(i ? "x%d" : "%d", l->in_shape[i]);
+        else nmzci_printf(i ? "x%" PRId64 : "%" PRId64, l->in_shape[i]);
     }
 }
 
@@ -306,7 +314,7 @@ void nmzci_print_importance(const nmz_importance *imp, const char *data) {
         it[k].v = isnan(imp->delta[k]) ? -HUGE_VAL : imp->delta[k];
     }
     qsort(it, (size_t)imp->n_groups, sizeof *it, by_delta);
-    nmzci_printf("Input importance on %s: %d samples, %d group(s), %d permutation(s) each; loss with nothing permuted "
+    nmzci_printf("Input importance on %s: %" PRId64 " samples, %d group(s), %d permutation(s) each; loss with nothing permuted "
            "%.6g\n", data, imp->samples, imp->n_groups, imp->repeats, imp->base_loss);
     nmzci_printf("  %4s  %-24s %6s  %-26s %-12s\n", "rank", "group", "inputs", "loss increase (95% interval)", "weight RMS");
     nmzci_json_int("samples", imp->samples);
@@ -323,7 +331,7 @@ void nmzci_print_importance(const nmz_importance *imp, const char *data) {
         else snprintf(w, sizeof w, "%.4g", imp->weight[g]);
         count[verdict]++;
         if (shown < 40 || k == imp->n_groups - 1) {
-            nmzci_printf("  %4d  %-24.24s %6d  %-26s %-12s%s%s\n", k + 1, imp->names[g], imp->size[g], ci, w,
+            nmzci_printf("  %4d  %-24.24s %6" PRId64 "  %-26s %-12s%s%s\n", k + 1, imp->names[g], imp->size[g], ci, w,
                    k_verdict[verdict].label[0] ? "  " : "", k_verdict[verdict].label);
             shown++;
         } else if (shown == 40) {
@@ -342,17 +350,20 @@ void nmzci_print_importance(const nmz_importance *imp, const char *data) {
         if (imp->repeat_delta) { /* each repeat's increase, beside its seed */
             int r;
             nmzci_json_begin_arr("repeats");
-            for (r = 0; r < imp->repeats; r++) nmzci_json_num(NULL, imp->repeat_delta[(size_t)g * imp->repeats + r]);
+            for (r = 0; r < imp->repeats; r++)
+                nmzci_json_num(NULL, imp->repeat_delta[(size_t)g * (size_t)imp->repeats + (size_t)r]);
             nmzci_json_end_arr();
         }
         if (imp->target_delta && imp->n_targets > 0) { /* each target's own term (they add up to delta) */
-            int t;
+            int64_t t;
             nmzci_json_begin_arr("targets");
-            for (t = 0; t < imp->n_targets; t++) nmzci_json_num(NULL, imp->target_delta[(size_t)g * imp->n_targets + t]);
+            for (t = 0; t < imp->n_targets; t++)
+                nmzci_json_num(NULL, imp->target_delta[(size_t)g * (size_t)imp->n_targets + (size_t)t]);
             nmzci_json_end_arr();
             if (imp->target_ci) { /* each target's 95% half-width */
                 nmzci_json_begin_arr("targets_ci95");
-                for (t = 0; t < imp->n_targets; t++) nmzci_json_num(NULL, imp->target_ci[(size_t)g * imp->n_targets + t]);
+                for (t = 0; t < imp->n_targets; t++)
+                    nmzci_json_num(NULL, imp->target_ci[(size_t)g * (size_t)imp->n_targets + (size_t)t]);
                 nmzci_json_end_arr();
             }
         }
@@ -371,25 +382,28 @@ void nmzci_print_importance(const nmz_importance *imp, const char *data) {
         nmzci_printf("\n");
     }
     if (imp->target_delta && imp->target_base && imp->n_targets > 0) {
-        int t, nt = imp->n_targets < 8 ? imp->n_targets : 8, rows = 0;
+        int64_t t, nt = imp->n_targets < 8 ? imp->n_targets : 8;
+        int rows = 0;
         nmzci_json_begin_arr("target_base");
         for (t = 0; t < imp->n_targets; t++) nmzci_json_num(NULL, imp->target_base[t]);
         nmzci_json_end_arr();
         if (imp->n_targets > 1) {
             nmzci_printf("  loss increase per target (each target's own term of the loss; a row adds up to the group's "
                    "increase)%s:\n  %-24s", imp->n_targets > 8 ? ", the first 8 (--json has them all)" : "", "group");
-            for (t = 0; t < nt; t++) nmzci_printf(" %11s%d", "target", t);
+            for (t = 0; t < nt; t++) nmzci_printf(" %11s%" PRId64, "target", t);
             nmzci_printf("\n  %-24s", "(nothing permuted)");
             for (t = 0; t < nt; t++) nmzci_printf(" %12.4g", imp->target_base[t]);
             nmzci_printf("\n");
             for (k = 0; k < imp->n_groups && rows < 40; k++, rows++) {
                 int g = it[k].g;
                 nmzci_printf("  %-24.24s", imp->names[g]);
-                for (t = 0; t < nt; t++) nmzci_printf(" %12.4g", imp->target_delta[(size_t)g * imp->n_targets + t]);
+                for (t = 0; t < nt; t++)
+                    nmzci_printf(" %12.4g", imp->target_delta[(size_t)g * (size_t)imp->n_targets + (size_t)t]);
                 nmzci_printf("\n");
-                if (imp->target_ci && !isnan(imp->target_ci[(size_t)g * imp->n_targets])) { /* each one's 95% */
+                if (imp->target_ci && !isnan(imp->target_ci[(size_t)g * (size_t)imp->n_targets])) { /* each one's 95% */
                     nmzci_printf("  %-24s", "  +/- (95%)");
-                    for (t = 0; t < nt; t++) nmzci_printf(" %12.2g", imp->target_ci[(size_t)g * imp->n_targets + t]);
+                    for (t = 0; t < nt; t++)
+                        nmzci_printf(" %12.2g", imp->target_ci[(size_t)g * (size_t)imp->n_targets + (size_t)t]);
                     nmzci_printf("\n");
                 }
             }
@@ -419,7 +433,8 @@ void nmzci_print_importance(const nmz_importance *imp, const char *data) {
 /* the time a run takes, said after its first pass; Ctrl-C stops it between passes */
 typedef struct {
     double t0;
-    int samples, groups, repeats, said;
+    int64_t samples;
+    int groups, repeats, said;
     nmzci_prog line; /* the progress: "pass 3 of 81", the part done, the time left */
 } imp_watch;
 
@@ -433,7 +448,7 @@ static int imp_pass(int done, int total, void *user) {
         double one = nmzci_now() - w->t0, all = one * total;
         w->said = 1;
         if (all >= 2.0)
-            nmzci_eprintf("importance: about %s (%d passes over %d samples: %d group(s) x %d repeat(s) and the "
+            nmzci_eprintf("importance: about %s (%d passes over %" PRId64 " samples: %d group(s) x %d repeat(s) and the "
                             "base); Ctrl-C keeps the groups finished by then\n",
                     CLI_DUR(all), total, w->samples, w->groups, w->repeats);
     }
@@ -451,7 +466,7 @@ static int show_importance(nmzci_state *st, int argc, char **argv) {
     nmz_dataset *ds = NULL;
     int i, rc = 1;
     char *gbuf = NULL;
-    long n;
+    int64_t n;
     nmzci_data_opts d;
     nmzci_data_defaults(&d);
     if (!need_net(st)) return 1;
@@ -475,8 +490,8 @@ static int show_importance(nmzci_state *st, int argc, char **argv) {
             if (!nmzci_parse_limit(argc, argv, &i, &io.limit)) return 1;
         } else if (!strcmp(argv[i], "--sample")) { /* rows at random */
             if (!(v = nmzci_opt_value(argc, argv, &i))) return 1;
-            if (!nmzci_parse_int(v, 2, INT_MAX, &n)) return fail("--sample needs 2 or more rows, got '%s'", v);
-            io.sample = (int)n;
+            if (!nmzci_parse_int(v, 2, INT64_MAX, &n)) return fail("--sample needs 2 or more rows, got '%s'", v);
+            io.sample = n;
         } else if (nmzci_parse_header_opt(argv[i], &d.header)) {
             continue;
         } else if ((r = nmzci_data_option(argc, argv, &i, &d)) != 0) {
@@ -533,12 +548,12 @@ out:
 int cmd_pack(nmzci_state *st, int argc, char **argv) {
     const char *in = NULL, *out = NULL, *f64 = NULL;
     char *def = NULL; /* (the default name, whole: it was def[1100]) */
-    int i, header = -1, c, n64 = 0;
+    int i, header = -1, n64 = 0;
+    int64_t c;
     nmz_table *t = NULL;
     nmz_table_opts to = nmz_table_defaults();
     double t0 = nmzci_now();
     long long a = 0, b = 0;
-    FILE *f;
     (void)st;
     for (i = 1; i < argc; i++) {
         if (nmzci_parse_header_opt(argv[i], &header)) continue;
@@ -587,16 +602,8 @@ int cmd_pack(nmzci_state *st, int argc, char **argv) {
         }
     }
     nmz_table_free(t);
-    if ((f = nmzci_fopen(in, "rb")) != NULL) {
-        fseek(f, 0, SEEK_END);
-        a = ftell(f);
-        fclose(f);
-    }
-    if ((f = nmzci_fopen(out, "rb")) != NULL) {
-        fseek(f, 0, SEEK_END);
-        b = ftell(f);
-        fclose(f);
-    }
+    if ((a = nmzci_file_size(in)) < 0) a = 0; /* (whole past 2 GiB: ftell's long is 32-bit on Windows) */
+    if ((b = nmzci_file_size(out)) < 0) b = 0;
     if (nmz_table_load(&t, out, NULL) != NMZ_OK) {
         free(def);
         return lib_fail("reading the packed file back");
@@ -606,7 +613,7 @@ int cmd_pack(nmzci_state *st, int argc, char **argv) {
         nmzci_wrote_file("pack", out);
         goto json;
     }
-    nmzci_printf("Packed %s into %s: %d rows x %d columns, %lld -> %lld bytes (%.0f%%), %s\n", in, out, nmz_table_rows(t),
+    nmzci_printf("Packed %s into %s: %" PRId64 " rows x %" PRId64 " columns, %lld -> %lld bytes (%.0f%%), %s\n", in, out, nmz_table_rows(t),
            nmz_table_cols(t), a, b, a > 0 ? 100.0 * (double)b / (double)a : 0.0, CLI_DUR(nmzci_now() - t0));
     nmzci_printf("  columns:");
     for (c = 0; c < nmz_table_cols(t) && c < 12; c++)
@@ -661,11 +668,11 @@ static int write_weights_csv(nmzci_state *st, const char *path) {
             char shape[96] = "";
             size_t n = 1;
             for (d = 0; d < v->rank; d++) {
-                snprintf(shape + strlen(shape), sizeof shape - strlen(shape), "%s%d", d ? "x" : "", v->shape[d]);
+                snprintf(shape + strlen(shape), sizeof shape - strlen(shape), "%s%" PRId64, d ? "x" : "", v->shape[d]);
                 n *= (size_t)v->shape[d];
             }
             for (k = 0; k < n; k++)
-                fprintf(f, "%d,%s,%s,%lu,%.9g\n", i, nmz_layer_param_name(l, j), shape, (unsigned long)k, (double)v->data[k]);
+                fprintf(f, "%d,%s,%s,%zu,%.9g\n", i, nmz_layer_param_name(l, j), shape, k, (double)v->data[k]);
             total += (long long)n;
         }
     }
@@ -728,9 +735,10 @@ static int show_tokens(nmzci_state *st) {
 }
 
 int cmd_show(nmzci_state *st, int argc, char **argv) {
-    int i, j, weights = 0, filters = 0, n_cls, fitted = 0, groups = 0, header = -1, full = nmzci_full();
+    int i, j, weights = 0, filters = 0, n_cls, fitted = 0, header = -1, full = nmzci_full();
+    int64_t groups = 0;
     nmz_explain_opts eo = nmzci_explain_opts();
-    long sample = 0;
+    int64_t sample = 0;
     const char *data = "mnist:test", *csv = NULL;
     nmzci_data_opts dop;
     char *desc;
@@ -762,7 +770,7 @@ int cmd_show(nmzci_state *st, int argc, char **argv) {
         else if (!strcmp(argv[i], "vocab"))
             filters = 2;
         else if (!strcmp(argv[i], "sample")) {
-            if (i + 1 >= argc || !nmzci_parse_int(argv[i + 1], 1, INT_MAX, &sample))
+            if (i + 1 >= argc || !nmzci_parse_int(argv[i + 1], 1, INT64_MAX, &sample))
                 return fail("usage: show sample N [--data mnist:test|FILE]%s", NULL);
             i++;
         } else if (!strcmp(argv[i], "--data")) {
@@ -843,9 +851,10 @@ int cmd_show(nmzci_state *st, int argc, char **argv) {
         if (nmz_net_is_sequence(st->net)) {
             const nmz_vocab *v = nmz_net_vocab(st->net);
             nmz_diffusion df;
-            int diffusion = nmz_net_diffusion(st->net, &df), c = 0, h = 0, w = 0;
+            int diffusion = nmz_net_diffusion(st->net, &df);
+            int64_t c = 0, h = 0, w = 0;
             nmz_net_image_output(st->net, &c, &h, &w);
-            if (diffusion) nmzci_printf("a text, an image %dx%dx%d with noise and its timestep: CSV rows of text,image\n", c, h, w);
+            if (diffusion) nmzci_printf("a text, an image %" PRId64 "x%" PRId64 "x%" PRId64 " with noise and its timestep: CSV rows of text,image\n", c, h, w);
             else nmzci_printf("text: T %s ids per sequence (any T)%s\n", nmz_net_unit_count(st->net) ? nmz_net_unit_name(st->net, 0) : "character",
                    v && v->items ? ", one item per line" : "");
             if (v) nmzci_printf("  vocabulary   %d characters (`show vocab` lists them)%s\n", v->size,
@@ -882,7 +891,7 @@ int cmd_show(nmzci_state *st, int argc, char **argv) {
         shown:;
         } else {
             print_shape(nmz_net_layer(st->net, 0));
-            nmzci_printf(" (%d value(s) per sample)\n", nmz_net_input_size(st->net));
+            nmzci_printf(" (%" PRId64 " value(s) per sample)\n", nmz_net_input_size(st->net));
         }
     }
     norm = nmz_net_normalization(st->net, &fitted, &groups, NULL, NULL);
@@ -895,7 +904,7 @@ int cmd_show(nmzci_state *st, int argc, char **argv) {
     for (i = 0; i < nmz_net_layer_count(st->net); i++) {
         nmz_layer *l = nmz_net_layer(st->net, i);
         size_t count = 0;
-        for (j = 0; j < nmz_layer_param_count(l); j++) count += nmz_layer_param_value(l, j)->size;
+        for (j = 0; j < nmz_layer_param_count(l); j++) count += (size_t)nmz_layer_param_value(l, j)->size;
         desc = nmzci_layer_text(l); /* (whole: it was desc[160]) */
         if (count)
             nmzci_printf("  [layer %d]  %-58s %zu params\n", i, desc ? desc : "?", count);
@@ -913,13 +922,13 @@ int cmd_show(nmzci_state *st, int argc, char **argv) {
     nmzci_json_int("params", (long long)nmz_net_param_count(st->net));
     nmzci_json_int("steps", nmz_net_step(st->net));
     if (norm != NMZ_NORM_NONE) nmzci_json_str("normalization", nmz_norm_name(norm));
-    nmzci_printf("  parameters   %zu\n", nmz_net_param_count(st->net));
-    nmzci_printf("  steps        %ld backward pass(es) so far\n", nmz_net_step(st->net));
+    nmzci_printf("  parameters   %" PRId64 "\n", nmz_net_param_count(st->net));
+    nmzci_printf("  steps        %" PRId64 " backward pass(es) so far\n", nmz_net_step(st->net));
     {
-        long t = 0;
+        int64_t t = 0;
         int k = nmz_net_optimizer_state(st->net, &t);
         if (k == NMZ_OPT_ADAM)
-            nmzci_printf("  optimizer    Adam state stored (t = %ld): training continues where it stopped\n", t);
+            nmzci_printf("  optimizer    Adam state stored (t = %" PRId64 "): training continues where it stopped\n", t);
         else if (k == NMZ_OPT_SGD)
             nmzci_printf("  optimizer    SGD velocity stored: training continues where it stopped\n");
     }
@@ -944,7 +953,8 @@ int cmd_show(nmzci_state *st, int argc, char **argv) {
                 char name[64];
                 const nmz_tensor *v = nmz_layer_param_value(l, j);
                 if (nmzci_json_enabled()) {
-                    int d, cols = v->rank ? v->shape[v->rank - 1] : 1, keep = full || cols <= 12 ? cols : 12;
+                    int d;
+                    int64_t cols = v->rank ? v->shape[v->rank - 1] : 1, keep = full || cols <= 12 ? cols : 12;
                     size_t e;
                     nmzci_json_begin_obj(NULL);
                     nmzci_json_int("layer", i);
@@ -953,8 +963,8 @@ int cmd_show(nmzci_state *st, int argc, char **argv) {
                     for (d = 0; d < v->rank; d++) nmzci_json_int(NULL, v->shape[d]);
                     nmzci_json_end_arr();
                     nmzci_json_begin_arr("values");
-                    for (e = 0; e < v->size; e++)
-                        if ((int)(e % (size_t)(cols > 0 ? cols : 1)) < keep) nmzci_json_float(NULL, v->data[e]);
+                    for (e = 0; e < (size_t)v->size; e++)
+                        if ((int64_t)(e % (size_t)(cols > 0 ? cols : 1)) < keep) nmzci_json_float(NULL, v->data[e]);
                     nmzci_json_end_arr();
                     if (keep < cols) nmzci_json_int("columns_kept", keep);
                     nmzci_json_end_obj();
@@ -968,7 +978,8 @@ int cmd_show(nmzci_state *st, int argc, char **argv) {
                     view.rank = 2;
                     view.shape[0] = v->shape[0] * v->shape[1] * v->shape[2];
                     view.shape[1] = v->shape[3];
-                    nmzci_printf("  %s  (%d filters x %d channels, rows grouped by filter/channel, %d rows each)\n", name,
+                    nmzci_printf("  %s  (%" PRId64 " filters x %" PRId64 " channels, rows grouped by filter/channel, %" PRId64
+                                 " rows each)\n", name,
                            v->shape[0], v->shape[1], v->shape[2]);
                     nmz_explain_matrix(NULL, &view, 0, full ? 0 : 12, &eo, nmzci_print_line, NULL);
                 }

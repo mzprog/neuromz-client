@@ -53,6 +53,9 @@ nmzp_client *nmzci_remote_client(nmzci_state *st) {
 /* a request map being written: "op" first, then the project (where it applies) */
 nmzp_mw *nmzci_remote_begin(nmzci_state *st, req *r, const char *op) {
     snprintf(r->op, sizeof r->op, "%s", op);
+    r->refused = 0;
+    r->refused_what = NULL;
+    r->refused_v = 0;
     nmzp_buf_init(&r->b);
     nmzp_mw_init(&r->w, &r->b);
     nmzp_mw_map(&r->w);
@@ -209,9 +212,41 @@ int nmzci_server_error(nmzci_state *st, const reply *rp) {
     return 1;
 }
 
+int nmzci_req_size(nmzci_state *st, req *r, const char *what, long long v) {
+    nmzp_client *c;
+    if (r->refused) return 0;
+    if (v <= NMZP_NARROW_MAX && v >= -NMZP_NARROW_MAX - 1) return 1; /* (every server reads it) */
+    if (!(c = nmzci_remote_client(st))) return 1; /* (no connection: the call says why) */
+    if (!c->connected) { /* the server's capabilities come with its greeting */
+        nmzp_error e = {0};
+        int r2 = nmzp_client_connect(c, &e);
+        nmzp_error_clear(&e);
+        if (r2) return 1; /* (the call connects again and says why not) */
+    }
+    if (nmzp_client_size_fits(c, what, v, NULL)) return 1;
+    r->refused = 1; /* (nothing kept but the name and the value: a request dropped after it leaks nothing) */
+    r->refused_what = what;
+    r->refused_v = v;
+    return 0;
+}
+
+int nmzci_req_refused(nmzci_state *st, req *r, reply *rp) {
+    nmzp_client *c = (nmzp_client *)st->remote.client;
+    if (!r->refused) return 0;
+    memset(rp, 0, sizeof *rp);
+    rp->status = 1; /* the protocol's message, as the server would answer it (the client says it before sending) */
+    if (!c || nmzp_client_size_fits(c, r->refused_what, r->refused_v, &rp->e))
+        nmzp_error_set(&rp->e, NMZP_E_PAYLOAD_TOO_LARGE, "payload_too_large", "%s of %lld is past 2^31-1 (2147483647)",
+                       r->refused_what ? r->refused_what : "a size", r->refused_v); /* (the connection went since) */
+    nmzp_buf_free(&r->b);
+    return 1;
+}
+
 /* send r (consumed) and wait for its answer */
 int nmzci_remote_call(nmzci_state *st, req *r, reply *rp) {
-    nmzp_client *c = nmzci_remote_client(st);
+    nmzp_client *c;
+    if (nmzci_req_refused(st, r, rp)) return rp->status;
+    c = nmzci_remote_client(st);
     memset(rp, 0, sizeof *rp);
     nmzp_mw_end_map(&r->w);
     if (!c) {
@@ -228,7 +263,9 @@ int nmzci_remote_call(nmzci_state *st, req *r, reply *rp) {
 }
 
 int nmzci_upload(nmzci_state *st, req *r, const void *data, size_t n, reply *rp) {
-    nmzp_client *c = nmzci_remote_client(st);
+    nmzp_client *c;
+    if (nmzci_req_refused(st, r, rp)) return rp->status;
+    c = nmzci_remote_client(st);
     memset(rp, 0, sizeof *rp);
     nmzp_mw_kint(&r->w, "size", (long long)n);
     nmzp_mw_end_map(&r->w);
@@ -246,7 +283,9 @@ long nmzci_file_read(void *user, void *buf, size_t max) {
 }
 
 int nmzci_upload_file(nmzci_state *st, req *r, FILE *in, long long n, reply *rp) {
-    nmzp_client *c = nmzci_remote_client(st);
+    nmzp_client *c;
+    if (nmzci_req_refused(st, r, rp)) return rp->status;
+    c = nmzci_remote_client(st);
     memset(rp, 0, sizeof *rp);
     nmzp_mw_kint(&r->w, "size", n);
     nmzp_mw_end_map(&r->w);
@@ -333,7 +372,9 @@ static int counted_write(void *user, const void *p, size_t n) {
 
 /* a download (a model file, a trace) into out; rp->v = its head */
 int nmzci_remote_download(nmzci_state *st, req *r, nmzp_buf *out, reply *rp) {
-    nmzp_client *c = nmzci_remote_client(st);
+    nmzp_client *c;
+    if (nmzci_req_refused(st, r, rp)) return rp->status;
+    c = nmzci_remote_client(st);
     memset(rp, 0, sizeof *rp);
     nmzp_mw_end_map(&r->w);
     nmzci_timing("%s: request built", r->op);
@@ -344,7 +385,9 @@ int nmzci_remote_download(nmzci_state *st, req *r, nmzp_buf *out, reply *rp) {
 }
 
 int nmzci_remote_download_to(nmzci_state *st, req *r, nmzp_write_fn write, void *user, reply *rp) {
-    nmzp_client *c = nmzci_remote_client(st);
+    nmzp_client *c;
+    if (nmzci_req_refused(st, r, rp)) return rp->status;
+    c = nmzci_remote_client(st);
     memset(rp, 0, sizeof *rp);
     nmzp_mw_end_map(&r->w);
     rp->status = c ? nmzp_call_download(c, &r->b, &rp->v, write, user, &rp->e) : -1;
@@ -1013,14 +1056,63 @@ static uint32_t le32(const unsigned char *p) {
     return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
 }
 
+/* a little-endian number of w bytes (4 or 8) */
+static uint64_t le_n(const unsigned char *p, size_t w) {
+    uint64_t v = 0;
+    size_t i;
+    for (i = w; i-- > 0;) v = v << 8 | p[i];
+    return v;
+}
+
+void nmzci_read_n_keep(const unsigned char *b, size_t n, int64_t T, int wide, int64_t **out) {
+    size_t w = wide ? 8 : 4, t;
+    *out = NULL;
+    if (!b || T <= 0 || n / w != (size_t)T || n % w || !(*out = malloc((size_t)T * sizeof **out))) return;
+    for (t = 0; t < (size_t)T; t++, b += w) /* (int32: its sign kept) */
+        (*out)[t] = wide ? (int64_t)le_n(b, 8) : (int64_t)(int32_t)le32(b);
+}
+
+int nmzci_read_parameters(nmz_net *net, const unsigned char *p, size_t n, int wide) {
+    const unsigned char *end = p + n;
+    size_t w = wide ? 8 : 4;
+    while ((size_t)(end - p) >= 8 + 2 * w) { /* layer, parameter, rank and columns kept: a tensor of rank 0 */
+        uint32_t li = le32(p), pi = le32(p + 4);
+        uint64_t rank = le_n(p + 8, w), d, keep;
+        size_t cols, rows, rr, c;
+        nmz_tensor *t;
+        p += 8 + w;
+        if (rank > NMZ_MAX_RANK || (size_t)(end - p) < w * (rank + 1) || li >= (uint32_t)nmz_net_layer_count(net) ||
+            pi >= (uint32_t)nmz_layer_param_count(nmz_net_layer(net, (int)li)))
+            return 1;
+        t = nmz_layer_param_value(nmz_net_layer(net, (int)li), (int)pi);
+        if (!t || rank != (uint64_t)t->rank) t = NULL;
+        for (d = 0; t && d < rank; d++)
+            if (le_n(p + w * d, w) != (uint64_t)t->shape[d]) t = NULL;
+        p += w * rank;
+        keep = le_n(p, w);
+        p += w;
+        if (!t) return 1;
+        cols = rank ? (size_t)t->shape[rank - 1] : 1;
+        rows = cols ? (size_t)t->size / cols : 0;
+        if (keep > cols || (size_t)(end - p) / 4 / (keep ? keep : 1) < (keep ? rows : 0)) return 1;
+        if (nmz_tensor_reshape((nmz_tensor *)t, t->rank, t->shape) != NMZ_OK) return 2; /* a structure's: allocated now */
+        memset(t->data, 0, (size_t)t->size * sizeof(float));
+        for (rr = 0; rr < rows; rr++)
+            for (c = 0; c < keep; c++, p += 4) {
+                uint32_t u = le32(p);
+                memcpy(&t->data[rr * cols + c], &u, 4);
+            }
+    }
+    return p != end;
+}
+
 /* the values of some parameters into the fetched structure: layers (NULL = every one), max_columns (0 =
  * every column; else the first N of each row: what `show weights` prints). The rest of a tensor is 0. */
 int nmzci_fetch_values(nmzci_state *st, const int *layers, int n_layers, int max_columns) {
     req r;
     reply rp;
     nmzp_buf data;
-    const unsigned char *p, *end;
-    int i, rc = 0;
+    int i, rc, wide = 0;
     if (!st->net || !nmz_net_is_structure_only(st->net)) return 0; /* the whole model (an older server's) */
     nmzp_buf_init(&data);
     begin(&r, "models.parameters");
@@ -1038,41 +1130,13 @@ int nmzci_fetch_values(nmzci_state *st, const int *layers, int n_layers, int max
         nmzp_buf_free(&data);
         return rc;
     }
+    if (nmzp_get_bool(rp.v, "wide", &wide) != 1) wide = 0; /* (1.3) the 64-bit layout, only when it says so */
     nmzci_reply_free(&rp);
-    p = (const unsigned char *)data.data;
-    end = p + data.len;
-    while (p + 16 <= end) {
-        uint32_t li = le32(p), pi = le32(p + 4), rank = le32(p + 8), d, keep;
-        size_t cols, rows, rr, c;
-        nmz_tensor *t;
-        p += 12;
-        if (rank > NMZ_MAX_RANK || p + 4 * (rank + 1) > end || (int)li >= nmz_net_layer_count(st->net) ||
-            (int)pi >= nmz_layer_param_count(nmz_net_layer(st->net, (int)li)))
-            break;
-        t = nmz_layer_param_value(nmz_net_layer(st->net, (int)li), (int)pi);
-        for (d = 0; d < rank; d++)
-            if ((int)le32(p + 4 * d) != t->shape[d] || (int)rank != t->rank) t = NULL;
-        p += 4 * rank;
-        keep = le32(p);
-        p += 4;
-        if (!t) break;
-        cols = rank ? (size_t)t->shape[rank - 1] : 1;
-        rows = cols ? t->size / cols : 0;
-        if (keep > cols || (size_t)(end - p) < rows * keep * 4) break;
-        if (nmz_tensor_reshape((nmz_tensor *)t, t->rank, t->shape) != NMZ_OK) { /* a structure's tensor: allocated now */
-            rc = nmzci_fail("out of memory%s", NULL);
-            break;
-        }
-        memset(t->data, 0, t->size * sizeof(float));
-        for (rr = 0; rr < rows; rr++)
-            for (c = 0; c < keep; c++, p += 4) {
-                uint32_t u = le32(p);
-                memcpy(&t->data[rr * cols + c], &u, 4);
-            }
-    }
-    if (p != end) rc = nmzci_fail("the server's parameters do not fit the model's structure%s", NULL);
+    rc = nmzci_read_parameters(st->net, (const unsigned char *)data.data, data.len, wide != 0);
     nmzp_buf_free(&data);
-    return rc;
+    if (rc == 2) return nmzci_fail("out of memory%s", NULL);
+    if (rc) return nmzci_fail("the server's parameters do not fit the model's structure%s", NULL);
+    return 0;
 }
 
 /* --json: a value of a server's answer as it is (lists, settings, progress), its keys kept */

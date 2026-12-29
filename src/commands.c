@@ -22,8 +22,8 @@ void nmzci_state_free(nmzci_state *st) {
     nmzci_set_path(st, NULL);
 }
 
-int nmzci_argmax(const float *v, int n) {
-    int i, b = 0;
+int64_t nmzci_argmax(const float *v, int64_t n) {
+    int64_t i, b = 0;
     for (i = 1; i < n; i++)
         if (v[i] > v[b]) b = i;
     return b;
@@ -37,12 +37,12 @@ int nmzci_parse_header_opt(const char *a, int *header) {
 }
 
 /* --limit N */
-int nmzci_parse_limit(int argc, char **argv, int *i, int *limit) {
-    long n;
+int nmzci_parse_limit(int argc, char **argv, int *i, int64_t *limit) {
+    int64_t n;
     const char *v = nmzci_opt_value(argc, argv, i);
     if (!v) return 0;
-    if (!nmzci_parse_int(v, 1, INT_MAX, &n)) return !fail("--limit needs a positive integer, got '%s'", v);
-    *limit = (int)n;
+    if (!nmzci_parse_int(v, 1, INT64_MAX, &n)) return !fail("--limit needs a positive integer, got '%s'", v);
+    *limit = n;
     return 1;
 }
 
@@ -51,7 +51,7 @@ int nmzci_parse_limit(int argc, char **argv, int *i, int *limit) {
 typedef struct sample_args {
     float *x, *t;
     int have_t;
-    long sample; /* --sample N (1-based), 0 = values on the command line */
+    int64_t sample; /* --sample N (1-based), 0 = values on the command line */
     const char *data;
     const char *out; /* --out FILE.json: the trace as one JSON object */
     print_opts po;
@@ -68,7 +68,8 @@ static void sample_free(sample_args *a) {
 /* x1 .. xn | --sample N [--data SPEC]   [--target T.. | CLASS]  [--out F] [--at F,Y,X] [train opts] (--full: global) */
 static int parse_sample(nmzci_state *st, int argc, char **argv, sample_args *a, int allow_train_opts, int need_target) {
     /* n_out: the targets the loss reads (a gauss loss reads one per mean) */
-    int n_in = nmz_net_input_size(st->net), n_out = nmz_net_target_size(st->net), i = 1, header = -1;
+    int64_t n_in = nmz_net_input_size(st->net), n_out = nmz_net_target_size(st->net);
+    int i = 1, header = -1;
     memset(a, 0, sizeof *a);
     a->o = *nmz_net_train_config(st->net);
     a->data = "mnist:test";
@@ -97,7 +98,7 @@ static int parse_sample(nmzci_state *st, int argc, char **argv, sample_args *a, 
             a->have_t = 1;
         } else if (!strcmp(s, "--sample")) {
             const char *v = nmzci_opt_value(argc, argv, &i);
-            if (!v || !nmzci_parse_int(v, 1, INT_MAX, &a->sample))
+            if (!v || !nmzci_parse_int(v, 1, INT64_MAX, &a->sample))
                 return v ? fail("--sample needs a positive integer (1-based), got '%s'", v) : 1;
             i++;
         } else if (!strcmp(s, "--data")) {
@@ -108,9 +109,9 @@ static int parse_sample(nmzci_state *st, int argc, char **argv, sample_args *a, 
             i++;
         } else if (!strcmp(s, "--at")) {
             const char *v = nmzci_opt_value(argc, argv, &i);
-            int c = 0, y = 0, x = 0;
+            long long c = 0, y = 0, x = 0;
             char extra;
-            if (!v || sscanf(v, "%d,%d,%d%c", &c, &y, &x, &extra) != 3 || c < 1 || y < 1 || x < 1)
+            if (!v || sscanf(v, "%lld,%lld,%lld%c", &c, &y, &x, &extra) != 3 || c < 1 || y < 1 || x < 1)
                 return v ? fail("--at needs CHANNEL,ROW,COL (1-based), e.g. --at 1,14,14, got '%s'", v) : 1;
             a->po.at_set = 1;
             a->po.at_c = c - 1;
@@ -129,21 +130,22 @@ static int parse_sample(nmzci_state *st, int argc, char **argv, sample_args *a, 
     }
     if (a->sample) {
         nmz_dataset *ds = NULL;
-        if (nmzci_load_data(st, a->data, 1, (int)a->sample, header, 0, &ds)) return 1;
+        if (nmzci_load_data(st, a->data, 1, a->sample, header, 0, &ds)) return 1;
         if (a->sample > ds->n_samples) {
-            nmzci_eprintf("error: sample %ld is out of range (1..%d)\n", a->sample, ds->n_samples);
+            nmzci_eprintf("error: sample %" PRId64 " is out of range (1..%" PRId64 ")\n", a->sample, ds->n_samples);
             nmz_dataset_free(ds);
             return 1;
         }
-        nmz_dataset_inputs(ds, NULL, (int)(a->sample - 1), 1, a->x); /* (cut now from lazy windows) */
+        nmz_dataset_inputs(ds, NULL, a->sample - 1, 1, a->x); /* (cut now from lazy windows) */
         if (!a->have_t) {
-            memcpy(a->t, ds->y + (size_t)(a->sample - 1) * n_out, sizeof(float) * (size_t)n_out);
+            memcpy(a->t, ds->y + (size_t)(a->sample - 1) * (size_t)n_out, sizeof(float) * (size_t)n_out);
             a->have_t = 1;
         }
         nmz_dataset_free(ds);
     }
     if (need_target && !a->have_t) {
-        nmzci_eprintf("error: a target is needed to compute the loss and gradients: add --target with %d value(s)%s\n",
+        nmzci_eprintf("error: a target is needed to compute the loss and gradients: add --target with %" PRId64
+                      " value(s)%s\n",
                 n_out, nmz_net_class_count(st->net) == n_out ? " or a class name" : "");
         return 1;
     }
@@ -154,8 +156,8 @@ static int parse_sample(nmzci_state *st, int argc, char **argv, sample_args *a, 
 }
 
 /* one sample's outputs, as `predict` prints them (local and remote alike) */
-void nmzci_print_outputs(const float *y, int n_out, int n_cls, const char *const *cls, int ce) {
-    int k, b = 0;
+void nmzci_print_outputs(const float *y, int64_t n_out, int n_cls, const char *const *cls, int ce) {
+    int64_t k, b = 0;
     nmzci_printf("output:");
     for (k = 0; k < n_out; k++) {
         if (y[k] > y[b]) b = k;
@@ -165,14 +167,15 @@ void nmzci_print_outputs(const float *y, int n_out, int n_cls, const char *const
     nmzci_printf("\n");
     if (n_out > 1 && ce) {
         if (n_cls == n_out) nmzci_printf("predicted class: %s (%.1f%%)", cls[b], 100.0 * y[b]);
-        else nmzci_printf("predicted class: %d (%.1f%%)", b + 1, 100.0 * y[b]);
+        else nmzci_printf("predicted class: %" PRId64 " (%.1f%%)", b + 1, 100.0 * y[b]);
     }
 }
 
 /* predict --rows FILE|-: every line a sample */
 static int predict_rows(nmzci_state *st, const char *path) {
     float *x = NULL, *y = NULL;
-    int n = 0, n_in = nmz_net_input_size(st->net), n_out = nmz_net_output_size(st->net), r, k, rc = 1;
+    int64_t n = 0, n_in = nmz_net_input_size(st->net), n_out = nmz_net_output_size(st->net), r;
+    int k, rc = 1;
     int n_cls = nmz_net_class_count(st->net), ce = nmz_net_loss_kind(st->net) == NMZ_LOSS_CROSS_ENTROPY;
     const char **cls = NULL;
     if (nmz_net_is_sequence(st->net)) return fail("predict --rows is for rows of numbers; a text model generates%s", NULL);
@@ -185,9 +188,9 @@ static int predict_rows(nmzci_state *st, const char *path) {
     }
     nmzci_json_begin_arr("rows");
     for (r = 0; r < n; r++) {
-        nmzci_print_outputs(y + (size_t)r * n_out, n_out, cls ? n_cls : 0, cls, ce);
+        nmzci_print_outputs(y + (size_t)r * (size_t)n_out, n_out, cls ? n_cls : 0, cls, ce);
         if (n_out > 1 && ce) nmzci_printf("\n");
-        nmzci_json_floats(NULL, y + (size_t)r * n_out, n_out);
+        nmzci_json_floats(NULL, y + (size_t)r * (size_t)n_out, n_out);
     }
     nmzci_json_end_arr();
     rc = 0;
@@ -200,7 +203,8 @@ out:
 
 static int cmd_predict(nmzci_state *st, int argc, char **argv) {
     sample_args a;
-    int n_out, k, n_cls, rc = 1, has_data = 0, has_sample = 0;
+    int64_t n_out, k;
+    int n_cls, rc = 1, has_data = 0, has_sample = 0;
     float *y = NULL;
     if (!need_net(st)) return 1;
     if (argc == 3 && !strcmp(argv[1], "--rows")) return predict_rows(st, argv[2]);
@@ -220,20 +224,20 @@ static int cmd_predict(nmzci_state *st, int argc, char **argv) {
     nmzci_printf("output:");
     for (k = 0; k < n_out; k++) {
         if (n_cls == n_out)
-            nmzci_printf("  %s %.4f", nmz_net_class_name(st->net, k), (double)y[k]);
+            nmzci_printf("  %s %.4f", nmz_net_class_name(st->net, (int)k), (double)y[k]); /* (k < n_cls, an int) */
         else
             nmzci_printf("  %s", nmzci_fmt_output(y[k]));
     }
     nmzci_printf("\n");
     nmzci_json_floats("outputs", y, n_out);
     if (n_out > 1 && nmz_net_loss_kind(st->net) == NMZ_LOSS_CROSS_ENTROPY) {
-        int b = nmzci_argmax(y, n_out);
+        int64_t b = nmzci_argmax(y, n_out);
         if (n_cls == n_out)
-            nmzci_printf("predicted class: %s (%.1f%%)", nmz_net_class_name(st->net, b), 100.0 * y[b]);
+            nmzci_printf("predicted class: %s (%.1f%%)", nmz_net_class_name(st->net, (int)b), 100.0 * y[b]);
         else
-            nmzci_printf("predicted class: %d (%.1f%%)", b + 1, 100.0 * y[b]);
+            nmzci_printf("predicted class: %" PRId64 " (%.1f%%)", b + 1, 100.0 * y[b]);
         if (a.sample && a.have_t && n_cls == n_out)
-            nmzci_printf("   true class: %s", nmz_net_class_name(st->net, nmzci_argmax(a.t, n_out)));
+            nmzci_printf("   true class: %s", nmz_net_class_name(st->net, (int)nmzci_argmax(a.t, n_out)));
         nmzci_printf("\n");
     }
     rc = 0;
@@ -291,8 +295,8 @@ static nmz_status write_event(const nmz_trace_event *ev, FILE *f) {
 }
 
 /* the trace as one JSON object: what went in, then the events by phase; one loss event is an object */
-int nmzci_write_trace(const char *path, const nmz_trace_recorder *rec, const char *model, const float *x, int nx,
-                    const char *text, const float *t, int nt) {
+int nmzci_write_trace(const char *path, const nmz_trace_recorder *rec, const char *model, const float *x, int64_t nx,
+                    const char *text, const float *t, int64_t nt) {
     static const struct {
         nmz_trace_phase ph;
         const char *key;
@@ -300,7 +304,7 @@ int nmzci_write_trace(const char *path, const nmz_trace_recorder *rec, const cha
                     {NMZ_TRACE_UPDATE, "update"}};
     FILE *f = nmzci_fopen(path, "wb");
     size_t i, k, n = nmz_trace_recorder_count(rec);
-    int j;
+    int64_t j;
     if (!f) return fail("cannot write %s", path);
     fputs("{\"model\": ", f);
     if (model) put_jstr(f, model);
@@ -343,25 +347,28 @@ int nmzci_write_trace(const char *path, const nmz_trace_recorder *rec, const cha
 }
 
 static int sample_tensors(nmzci_state *st, const sample_args *a, nmz_tensor *x, nmz_tensor *t) {
-    int shape[NMZ_MAX_RANK], i;
+    int64_t shape[NMZ_MAX_RANK];
+    int i;
     nmz_layer *l0 = nmz_net_layer(st->net, 0);
     shape[0] = 1;
     for (i = 0; i < l0->in_rank; i++) shape[i + 1] = l0->in_shape[i];
     if (nmz_tensor_init(x, l0->in_rank + 1, shape) != NMZ_OK) return 1;
-    memcpy(x->data, a->x, x->size * sizeof(float));
+    memcpy(x->data, a->x, (size_t)x->size * sizeof(float));
     shape[1] = nmz_net_target_size(st->net); /* the loss's targets (heads, gauss) */
     if (nmz_tensor_init(t, 2, shape) != NMZ_OK) return 1;
-    memcpy(t->data, a->t, t->size * sizeof(float));
+    memcpy(t->data, a->t, (size_t)t->size * sizeof(float));
     return 0;
 }
 
 /* ------------------------------------------------------ trace on a sequence */
 
 typedef struct seq_args {
-    int *ids, *tgt, T, unit, layer, pos, head, attn_n;
+    int *ids, *tgt;
+    int64_t T, pos;
+    int unit, layer, head, attn_n;
     float *image;  /* a join model's (--image FILE, or the --sample's row): npx values, P positions before the text */
-    int npx, P;
-    long sample;
+    int64_t npx, P;
+    int64_t sample;
     const char *data, *out, *text;
     print_opts po;
     nmz_train_opts o;
@@ -370,8 +377,7 @@ typedef struct seq_args {
 
 static int parse_seq_args(nmzci_state *st, int argc, char **argv, seq_args *a) {
     int i;
-    long n;
-    int c, h, w;
+    int64_t n, c, h, w;
     const char *image = NULL;
     memset(a, 0, sizeof *a); /* first: the callers free a->ids, a->tgt and a->image even when this fails */
     if (nmz_net_diffusion(st->net, NULL)) /* its rows (a noisy image, a step) are made as it trains */
@@ -387,11 +393,11 @@ static int parse_seq_args(nmzci_state *st, int argc, char **argv, seq_args *a) {
         if (!strcmp(s, "--pos") || !strcmp(s, "--head")) {
             if (!(val = nmzci_opt_value(argc, argv, &i))) return 1;
             if (!nmzci_net_has_attention(st->net)) return fail("%s applies to Transformer models (attention)", s);
-            if (!nmzci_parse_int(val, 0, INT_MAX, &n)) {
+            if (!nmzci_parse_int(val, 0, !strcmp(s, "--pos") ? INT64_MAX : INT_MAX, &n)) { /* (--head: a head's number) */
                 nmzci_eprintf("error: %s needs an integer, got '%s'\n", s, val);
                 return 1;
             }
-            if (!strcmp(s, "--pos")) a->pos = (int)n; /* 0-based, like the trace's position numbers */
+            if (!strcmp(s, "--pos")) a->pos = n; /* 0-based, like the trace's position numbers */
             else if (n < 1) return fail("--head is 1-based, got '%s'", val);
             else a->head = (int)n - 1;
             continue;
@@ -404,7 +410,8 @@ static int parse_seq_args(nmzci_state *st, int argc, char **argv, seq_args *a) {
             else if (!strcmp(s, "--data")) a->data = val;
             else if (!strcmp(s, "--out")) a->out = val;
             else if (!strcmp(s, "--sample")) {
-                if (!nmzci_parse_int(val, 1, INT_MAX, &a->sample)) return fail("--sample needs a positive integer, got '%s'", val);
+                if (!nmzci_parse_int(val, 1, INT64_MAX, &a->sample))
+                    return fail("--sample needs a positive integer, got '%s'", val);
             } else if (!strcmp(s, "--layer")) {
                 if (!nmzci_parse_int(val, 1, INT_MAX, &n)) return fail("--layer needs a positive integer (1-based), got '%s'", val);
                 if (nmzci_net_has_attention(st->net)) {
@@ -435,7 +442,8 @@ static int parse_seq_args(nmzci_state *st, int argc, char **argv, seq_args *a) {
         return fail("--image: this model reads no image%s", "");
     }
     if (a->text) { /* in the model's units: its characters (normalised as it was trained, e.g. no tashkeel), tokens */
-        int *u = NULL, m = 0, k;
+        int *u = NULL;
+        int64_t m = 0, k;
         uint32_t bad = 0;
         if (!nmz_net_unit_count(st->net) || nmz_net_unit_count(st->net) != nmz_net_output_size(st->net))
             return fail("--text needs a text model (a vocabulary or tokenizer of its output's size)%s", NULL);
@@ -448,7 +456,7 @@ static int parse_seq_args(nmzci_state *st, int argc, char **argv, seq_args *a) {
         }
         if (m < 2) { /* (any number more: it was at most 10000) */
             free(u);
-            nmzci_eprintf("error: --text has %d %s; it needs %s %s (the net predicts each next one)\n", m,
+            nmzci_eprintf("error: --text has %" PRId64 " %s; it needs %s %s (the net predicts each next one)\n", m,
                     nmz_net_unit_name(st->net, m != 1), "at least 2", nmz_net_unit_name(st->net, 1));
             return 1;
         }
@@ -466,11 +474,11 @@ static int parse_seq_args(nmzci_state *st, int argc, char **argv, seq_args *a) {
         free(u);
     } else if (a->sample) {
         nmz_dataset *ds = NULL;
-        int t;
+        int64_t t;
         if (!a->data) return fail("--sample N needs --data FILE (the text to take sequence N from)%s", NULL);
-        if (nmzci_load_data(st, a->data, 0, (int)a->sample, -1, a->o.seq_len, &ds)) return 1;
+        if (nmzci_load_data(st, a->data, 0, a->sample, -1, a->o.seq_len, &ds)) return 1;
         if (a->sample > ds->n_samples) {
-            nmzci_eprintf("error: sequence %ld is out of range (1..%d)\n", a->sample, ds->n_samples);
+            nmzci_eprintf("error: sequence %" PRId64 " is out of range (1..%" PRId64 ")\n", a->sample, ds->n_samples);
             nmz_dataset_free(ds);
             return 1;
         }
@@ -481,24 +489,25 @@ static int parse_seq_args(nmzci_state *st, int argc, char **argv, seq_args *a) {
             nmz_dataset_free(ds);
             return fail("out of memory%s", NULL);
         }
-        if (a->npx) memcpy(a->image, ds->x + (size_t)(a->sample - 1) * ds->n_inputs, (size_t)a->npx * sizeof *a->image);
+        if (a->npx)
+            memcpy(a->image, ds->x + (size_t)(a->sample - 1) * (size_t)ds->n_inputs, (size_t)a->npx * sizeof *a->image);
         for (t = 0; t < a->T; t++) {
-            a->ids[t] = (int)ds->x[(size_t)(a->sample - 1) * ds->n_inputs + a->npx + t];
-            a->tgt[t] = (int)ds->y[(size_t)(a->sample - 1) * ds->time_steps + a->P + t];
+            a->ids[t] = (int)ds->x[(size_t)(a->sample - 1) * (size_t)ds->n_inputs + (size_t)(a->npx + t)];
+            a->tgt[t] = (int)ds->y[(size_t)(a->sample - 1) * (size_t)ds->time_steps + (size_t)(a->P + t)];
         }
         nmz_dataset_free(ds);
     } else {
         return fail("give a sequence: trace --text \"some text\" (or --sample N --data FILE)%s", NULL);
     }
     if (a->pos >= a->T) {
-        nmzci_eprintf("error: --pos %d: the text has positions 0..%d\n", a->pos, a->T - 1);
+        nmzci_eprintf("error: --pos %" PRId64 ": the text has positions 0..%" PRId64 "\n", a->pos, a->T - 1);
         return 1;
     }
     {
-        int ctx = nmz_net_context_length(st->net);
+        int64_t ctx = nmz_net_context_length(st->net);
         if (ctx > 0 && a->T > ctx) {
-            nmzci_eprintf("error: the text has %d positions but the model's context window is %d %s (use a "
-                            "shorter --text)\n", a->T, ctx, nmz_net_unit_name(st->net, 1));
+            nmzci_eprintf("error: the text has %" PRId64 " positions but the model's context window is %" PRId64
+                          " %s (use a shorter --text)\n", a->T, ctx, nmz_net_unit_name(st->net, 1));
             return 1;
         }
     }
@@ -511,8 +520,8 @@ static int parse_seq_args(nmzci_state *st, int argc, char **argv, seq_args *a) {
 
 /* the sample's ids [1, T] and (t not NULL) its next ids one-hot [1, T, V]; a join model's: its image's values
  * first [1, npx + T], and P positions without targets [1, P + T, V] */
-static int seq_tensors(const seq_args *a, int V, int last_only, nmz_tensor *x, nmz_tensor *t) {
-    int xs[2], ts[3], k;
+static int seq_tensors(const seq_args *a, int64_t V, int last_only, nmz_tensor *x, nmz_tensor *t) {
+    int64_t xs[2], ts[3], k;
     xs[0] = ts[0] = 1;
     xs[1] = a->npx + a->T;
     ts[1] = a->P + a->T;
@@ -522,23 +531,23 @@ static int seq_tensors(const seq_args *a, int V, int last_only, nmz_tensor *x, n
     if (a->npx) memcpy(x->data, a->image, (size_t)a->npx * sizeof *x->data);
     for (k = 0; k < a->T; k++) {
         x->data[a->npx + k] = (float)a->ids[k];
-        if (t && (!last_only || k == a->T - 1)) t->data[(size_t)(a->P + k) * V + a->tgt[k]] = 1.0f;
+        if (t && (!last_only || k == a->T - 1)) t->data[(size_t)(a->P + k) * (size_t)V + (size_t)a->tgt[k]] = 1.0f;
     }
     return 0;
 }
 
 /* every parameter after the other (a host copy): the size of a step's update */
 static float *params_copy(nmz_net *net) {
-    size_t n = nmz_net_param_count(net), at = 0;
-    float *p = malloc((n ? n : 1) * sizeof *p);
+    size_t n = (size_t)nmz_net_param_count(net), at = 0;
+    float *p = n <= SIZE_MAX / sizeof *p ? malloc((n ? n : 1) * sizeof *p) : NULL;
     int i, j;
     for (i = 0; p && i < nmz_net_layer_count(net); i++) {
         nmz_layer *l = nmz_net_layer(net, i);
         for (j = 0; j < nmz_layer_param_count(l); j++) {
             const nmz_tensor *v = nmz_layer_param_value(l, j);
-            if (at + v->size > n) break;
-            memcpy(p + at, v->data, v->size * sizeof *p);
-            at += v->size;
+            if (at + (size_t)v->size > n) break;
+            memcpy(p + at, v->data, (size_t)v->size * sizeof *p);
+            at += (size_t)v->size;
         }
     }
     return p;
@@ -548,7 +557,7 @@ static float *params_copy(nmz_net *net) {
  * update's size */
 static void step_summary(nmz_net *net, const float *before, double L, double L_after, double secs) {
     float *after = params_copy(net);
-    size_t i, n = nmz_net_param_count(net);
+    size_t i, n = (size_t)nmz_net_param_count(net);
     double sq = 0, mx = 0;
     for (i = 0; before && after && i < n; i++) {
         double d = fabs((double)after[i] - before[i]);
@@ -556,7 +565,7 @@ static void step_summary(nmz_net *net, const float *before, double L, double L_a
         if (d > mx) mx = d;
     }
     free(after);
-    nmzci_printf("step %ld done in %s, loss %.4g -> %.4g\n", nmz_net_step(net), CLI_DUR(secs), L, L_after);
+    nmzci_printf("step %" PRId64 " done in %s, loss %.4g -> %.4g\n", nmz_net_step(net), CLI_DUR(secs), L, L_after);
     nmzci_json_int("step_number", nmz_net_step(net));
     nmzci_json_num("loss_after", L_after);
     nmzci_json_num("update_norm", sqrt(sq));
@@ -574,28 +583,28 @@ static nmz_explain_opts view_opts(const print_opts *po) {
     return o;
 }
 
-static void seq_header(nmzci_state *st, int apply, int T) {
+static void seq_header(nmzci_state *st, int apply, int64_t T) {
     if (nmz_net_image_input(st->net, NULL, NULL, NULL, NULL))
-        nmzci_printf("%s of one image and its text (%d position%s after the image's): every value of the forward and "
-               "backward pass\n", apply ? "STEP" : "TRACE", T, T == 1 ? "" : "s");
+        nmzci_printf("%s of one image and its text (%" PRId64 " position%s after the image's): every value of the "
+               "forward and backward pass\n", apply ? "STEP" : "TRACE", T, T == 1 ? "" : "s");
     else if (nmzci_net_has_attention(st->net))
-        nmzci_printf("%s of one sequence (%d position%s) through a Transformer: attention step by step\n",
+        nmzci_printf("%s of one sequence (%" PRId64 " position%s) through a Transformer: attention step by step\n",
                apply ? "STEP" : "TRACE", T, T == 1 ? "" : "s");
     else
-        nmzci_printf("%s of one sequence (%d step%s): every value of the forward and backward pass, unrolled through time\n",
+        nmzci_printf("%s of one sequence (%" PRId64 " step%s): every value of the forward and backward pass, unrolled through time\n",
                apply ? "STEP" : "TRACE", T, T == 1 ? "" : "s");
 }
 
 static void sample_header(int apply, const sample_args *a) {
     nmzci_printf("%s for one sample: every value of the forward and backward pass\n", apply ? "STEP" : "TRACE");
-    if (a->sample) nmzci_printf("(sample %ld of %s)\n", a->sample, a->data);
+    if (a->sample) nmzci_printf("(sample %" PRId64 " of %s)\n", a->sample, a->data);
 }
 
 /* after a printed view: the step's or the trace's last line */
-static void view_end(int apply, int seq, long step, double L) {
+static void view_end(int apply, int seq, int64_t step, double L) {
     nmzci_printf("\n");
     nmzci_print_rule();
-    if (apply) nmzci_printf("Weights updated (step %ld). Loss before: %.6g\n", step, L);
+    if (apply) nmzci_printf("Weights updated (step %" PRId64 "). Loss before: %.6g\n", step, L);
     else if (seq) nmzci_printf("Loss %.6g (perplexity %.3f). Nothing changed; `step` applies the update.\n", L, exp(L));
     else nmzci_printf("Loss %.6g. Nothing changed; `step` applies the update.\n", L);
 }
@@ -608,8 +617,8 @@ static int run_trace_seq(nmzci_state *st, int argc, char **argv, int apply) {
     nmz_explain_seq seq;
     double L = 0, L_after = 0, t0 = nmzci_now();
     float *before = NULL;
-    long step = 0;
-    int rc = 1, V = nmz_net_output_size(st->net), print, remote = on_server(st), ids;
+    int64_t step = 0, V = nmz_net_output_size(st->net);
+    int rc = 1, print, remote = on_server(st), ids;
     memset(&p, 0, sizeof p);
     if (parse_seq_args(st, argc, argv, &a)) goto out;
     if (nmz_net_unit_count(st->net) != V) {
@@ -658,7 +667,8 @@ static int run_trace_seq(nmzci_state *st, int argc, char **argv, int apply) {
     if (apply) st->dirty = 1;
     if (a.out) {
         float *xf = malloc(sizeof(float) * (size_t)a.T), *tf = malloc(sizeof(float) * (size_t)a.T);
-        int k, w;
+        int64_t k;
+        int w;
         for (k = 0; xf && tf && k < a.T; k++) {
             xf[k] = (float)a.ids[k];
             tf[k] = (float)a.tgt[k];
@@ -673,7 +683,7 @@ static int run_trace_seq(nmzci_state *st, int argc, char **argv, int apply) {
         if (w) goto out;
         if (!nmzci_verbose()) nmzci_wrote_file(apply ? "step" : "trace", a.out);
         if (print) {
-            if (apply) nmzci_printf("Weights updated (step %ld). Loss before: %.6g\n", nmz_net_step(st->net), L);
+            if (apply) nmzci_printf("Weights updated (step %" PRId64 "). Loss before: %.6g\n", nmz_net_step(st->net), L);
             else nmzci_printf("Loss %.6g (perplexity %.3f). Nothing changed; `step` applies the update.\n", L, exp(L));
         }
     } else if (print) {
@@ -709,7 +719,7 @@ static int run_trace(nmzci_state *st, int argc, char **argv, int apply) {
     int rc = 1, print;
     double L = 0, L_after = 0, t0 = nmzci_now();
     float *before = NULL;
-    long step = 0;
+    int64_t step = 0;
     memset(&p, 0, sizeof p);
     if (!need_net(st)) return 1;
     if (nmz_net_layer_count(st->net) == 0) return fail("the network has no layers%s", NULL);
@@ -752,7 +762,7 @@ static int run_trace(nmzci_state *st, int argc, char **argv, int apply) {
             goto out;
         if (!nmzci_verbose()) nmzci_wrote_file(apply ? "step" : "trace", a.out);
         if (print) {
-            if (apply) nmzci_printf("Weights updated (step %ld). Loss before: %.6g\n", nmz_net_step(st->net), L);
+            if (apply) nmzci_printf("Weights updated (step %" PRId64 "). Loss before: %.6g\n", nmz_net_step(st->net), L);
             else nmzci_printf("Loss %.6g. Nothing changed; `step` applies the update.\n", L);
         }
     } else if (print) {
@@ -866,7 +876,8 @@ static int cmd_load(nmzci_state *st, int argc, char **argv) {
     nmzci_json_int("inputs", nmz_net_input_size(net));
     nmzci_json_int("outputs", nmz_net_output_size(net));
     if (st->oneshot) return 0; /* -m FILE: stay quiet */
-    nmzci_printf("Loaded %s: %d input%s %s %d output%s, %zu parameters\n", argv[1], nmz_net_input_size(net),
+    nmzci_printf("Loaded %s: %" PRId64 " input%s %s %" PRId64 " output%s, %" PRId64 " parameters\n", argv[1],
+           nmz_net_input_size(net),
            CLI_S(nmz_net_input_size(net)), nmzci_sym("→", "->"), nmz_net_output_size(net), CLI_S(nmz_net_output_size(net)),
            nmz_net_param_count(net));
     return 0;
@@ -889,7 +900,7 @@ static int cmd_import(nmzci_state *st, int argc, char **argv) {
                          ".bin, .onnx)");
     if (nmz_import_ex(&net, argv[1], import_line, NULL, &rep) != NMZ_OK) return lib_fail("import");
     nmzci_replace_net(st, net, NULL);
-    nmzci_printf("Imported %s: %s parameters, context %d tokens\n", argv[1],
+    nmzci_printf("Imported %s: %s parameters, context %" PRId64 " tokens\n", argv[1],
            nmzci_fmt_count((long long)nmz_net_param_count(net), size, sizeof size), nmz_net_context_length(net));
     if (rep.dequantised[0]) /* a quantised GGUF file: said always, in one line */
         nmzci_printf("Weights dequantised to float32 from %s.\n", rep.dequantised);
@@ -938,7 +949,7 @@ static int set_device(nmzci_state *st, const char *d) {
  * argv[*i] is one (*i at its value), 0 when not, -1 on a bad value (printed). */
 int nmzci_gen_setting(int argc, char **argv, int *i, nmzci_gen_set *gs) {
     const char *a = argv[*i], *v;
-    long n;
+    int64_t n;
     double d;
     if (strcmp(a, "length") && strcmp(a, "temperature") && strcmp(a, "end") && strcmp(a, "chat-user") &&
         strcmp(a, "chat-agent"))
@@ -947,9 +958,9 @@ int nmzci_gen_setting(int argc, char **argv, int *i, nmzci_gen_set *gs) {
     v = argv[++*i];
     if (!strcmp(a, "length")) {
         if (!strcmp(v, "none")) n = 0;
-        else if (!nmzci_parse_int(v, 1, INT_MAX, &n))
+        else if (!nmzci_parse_int(v, 1, INT64_MAX, &n))
             return nmzci_fail("set length needs the number of characters (tokens) to generate, or none; got '%s'", v), -1;
-        gs->length = (int)n;
+        gs->length = n;
         gs->has_length = 1;
     } else if (!strcmp(a, "temperature")) {
         if (!strcmp(v, "none")) d = 0;
@@ -1005,7 +1016,7 @@ void nmzci_print_chat_text(const char *u, const char *a) {
 }
 
 /* --json: "generate": {"length" (0: none), "temperature" (the one used), "end" ("": none)} */
-void nmzci_json_gen(int length, double temperature, const char *end) {
+void nmzci_json_gen(int64_t length, double temperature, const char *end) {
     char t[32];
     snprintf(t, sizeof t, "%g", temperature > 0 ? temperature : (double)NMZ_GEN_TEMPERATURE);
     nmzci_json_begin_obj("generate");
@@ -1016,9 +1027,9 @@ void nmzci_json_gen(int length, double temperature, const char *end) {
 }
 
 /* "length 150, temperature 0.7 (default), end "_done_"" */
-void nmzci_print_gen_settings(int length, double temperature, const char *end) {
+void nmzci_print_gen_settings(int64_t length, double temperature, const char *end) {
     char t[32];
-    if (length > 0) nmzci_printf("length %d", length);
+    if (length > 0) nmzci_printf("length %" PRId64, length);
     else nmzci_printf("length none (generate --length N, or set length N)");
     snprintf(t, sizeof t, "%g", temperature > 0 ? temperature : (double)NMZ_GEN_TEMPERATURE);
     nmzci_printf(", temperature %s%s, end ", t, temperature > 0 ? "" : " (default)");

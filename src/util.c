@@ -37,14 +37,14 @@ int nmzci_need_net(nmzci_state *st) {
     return 0;
 }
 
-int nmzci_parse_int(const char *s, long lo, long hi, long *out) {
+int nmzci_parse_int(const char *s, int64_t lo, int64_t hi, int64_t *out) {
     char *end;
-    long v;
+    long long v; /* (64-bit everywhere: a long is 32-bit on Windows) */
     if (!s || !*s) return 0;
     errno = 0;
-    v = strtol(s, &end, 10);
+    v = strtoll(s, &end, 10);
     if (*end || errno || v < lo || v > hi) return 0;
-    *out = v;
+    *out = (int64_t)v;
     return 1;
 }
 
@@ -187,17 +187,17 @@ void nmzci_replace_net(nmzci_state *st, nmz_net *net, const char *path) {
 
 /* the configuration a run follows (the library's wording): its end rate and warm-up worked out for its
  * per_epoch batches, as training will, then where a share of the run came from */
-void nmzci_print_train_config(const nmz_train_opts *o, long per_epoch) {
+void nmzci_print_train_config(const nmz_train_opts *o, int64_t per_epoch) {
     char line[600];
     nmz_train_opts run = *o;
-    long updates = per_epoch * o->max_epochs;
+    int64_t updates = per_epoch * o->max_epochs;
     int warm = o->schedule == NMZ_SCHED_WARMUP_COSINE && o->warmup_fraction > 0.0f,
         end = (o->schedule == NMZ_SCHED_COSINE || o->schedule == NMZ_SCHED_WARMUP_COSINE) && o->min_lr_fraction > 0.0f;
     nmz_train_resolve(&run, updates);
     nmz_train_describe(&run, line, sizeof line);
     nmzci_printf("%s\n", line);
     if (warm)
-        nmzci_printf("  (warm-up: %g%% of the run's %ld updates, %ld batches per epoch x %d epochs, at least 10)\n",
+        nmzci_printf("  (warm-up: %g%% of the run's %" PRId64 " updates, %" PRId64 " batches per epoch x %d epochs, at least 10)\n",
                100.0 * o->warmup_fraction, updates, per_epoch, o->max_epochs);
     if (end) nmzci_printf("  (end rate: %g%% of the run's rate %g)\n", 100.0 * o->min_lr_fraction, (double)o->learning_rate);
 }
@@ -225,8 +225,8 @@ static int file_exists(const char *p) {
 
 static int check_fit(nmzci_state *st, const char *spec, int inputs_only, int learn, nmz_dataset **out);
 static int load_diffusion(nmzci_state *st, const char *spec, const nmzci_data_opts *d, nmz_dataset **out);
-static int load_data(nmzci_state *st, const char *spec, int want_test, int limit, int header, int seq_len, int learn,
-                     nmz_dataset **out);
+static int load_data(nmzci_state *st, const char *spec, int want_test, int64_t limit, int header, int64_t seq_len,
+                     int learn, nmz_dataset **out);
 
 int nmzci_is_csv(const char *path) {
     size_t n = strlen(path);
@@ -236,8 +236,8 @@ int nmzci_is_csv(const char *path) {
 /* a text model's data: a CSV of input,output rows (the columns named by in_col and out_col, default
  * "input" and "output"), a one-item-per-line text (a sequence per line) or running text (windows of
  * seq_len); rows and items are limited to the model's context window */
-static int load_text(nmzci_state *st, const char *spec, int limit, int seq_len, const char *in_col, const char *out_col,
-                     int resize, nmz_dataset **out) {
+static int load_text(nmzci_state *st, const char *spec, int64_t limit, int64_t seq_len, const char *in_col,
+                     const char *out_col, int resize, nmz_dataset **out) {
     nmz_text_opts to = nmz_text_defaults();
     const nmz_vocab *v = nmz_net_vocab(st->net);
     int csv = nmzci_is_csv(spec);
@@ -265,14 +265,14 @@ static int load_text(nmzci_state *st, const char *spec, int limit, int seq_len, 
 
 /* "mnist", "mnist:train", "mnist:test", "cifar10", "cifar10:train",
  * "cifar10:test", an IDX image file (labels found by name), or a CSV file. */
-int nmzci_load_data(nmzci_state *st, const char *spec, int want_test, int limit, int header, int seq_len,
+int nmzci_load_data(nmzci_state *st, const char *spec, int want_test, int64_t limit, int header, int64_t seq_len,
                   nmz_dataset **out) {
     return load_data(st, spec, want_test, limit, header, seq_len, 0, out);
 }
 
 /* learn: training data, whose class labels a new model takes as its classes */
-static int load_data(nmzci_state *st, const char *spec, int want_test, int limit, int header, int seq_len, int learn,
-                     nmz_dataset **out) {
+static int load_data(nmzci_state *st, const char *spec, int want_test, int64_t limit, int header, int64_t seq_len,
+                     int learn, nmz_dataset **out) {
     nmz_status s;
     *out = NULL;
     if (st->net && nmz_net_diffusion(st->net, NULL)) { /* text,image rows */
@@ -384,13 +384,13 @@ static int check_fit(nmzci_state *st, const char *spec, int inputs_only, int lea
     if (st->net && ((*out)->n_inputs != nmz_net_input_size(st->net) ||
                     (!inputs_only && (*out)->n_outputs != nmz_net_target_size(st->net)))) {
         if (nmz_net_target_size(st->net) != nmz_net_output_size(st->net))
-            nmzci_eprintf("error: %s has %d input(s) and %d target value(s) per sample, but the network has %d "
-                            "input(s) and its loss (%d outputs) reads %d target(s)\n",
+            nmzci_eprintf("error: %s has %" PRId64 " input(s) and %" PRId64 " target value(s) per sample, but the network "
+                            "has %" PRId64 " input(s) and its loss (%" PRId64 " outputs) reads %" PRId64 " target(s)\n",
                     spec, (*out)->n_inputs, (*out)->n_outputs, nmz_net_input_size(st->net), nmz_net_output_size(st->net),
                     nmz_net_target_size(st->net));
         else
-            nmzci_eprintf("error: %s has %d input(s) and %d target value(s) per sample%s, but the network has %d "
-                            "input(s) and %d output(s)\n",
+            nmzci_eprintf("error: %s has %" PRId64 " input(s) and %" PRId64 " target value(s) per sample%s, but the network "
+                            "has %" PRId64 " input(s) and %" PRId64 " output(s)\n",
                     spec, (*out)->n_inputs, (*out)->n_outputs, (*out)->n_classes ? " (one-hot classes)" : "",
                     nmz_net_input_size(st->net), nmz_net_output_size(st->net));
         nmz_dataset_free(*out);
@@ -453,24 +453,16 @@ int nmzci_checkpoint_arg(const char *v, long *epochs, long *minutes) {
  * file, NULL for a spec given as it is. 0 = ok */
 int nmzci_groups_arg(const char *spec, char **out) {
     char *text, *p, *res;
-    size_t n = 0, len;
-    FILE *f;
+    size_t n = 0, len = 0;
     *out = NULL;
     if (spec[0] != '@') return 0;
-    if (!(f = nmzci_fopen(spec + 1, "rb"))) return nmzci_fail_file("--groups @FILE", spec + 1);
-    fseek(f, 0, SEEK_END);
-    len = (size_t)ftell(f);
-    fseek(f, 0, SEEK_SET);
-    text = malloc(len + 1);
-    res = malloc(len + 2);
-    if (!text || !res || fread(text, 1, len, f) != len) {
-        fclose(f);
+    text = nmzci_read_file(spec + 1, &len); /* (whole, NUL-terminated: not by ftell's long, 32-bit on Windows) */
+    res = text ? malloc(len + 2) : NULL;
+    if (!text || !res) {
         free(text);
         free(res);
         return nmzci_fail_file("--groups @FILE", spec + 1);
     }
-    fclose(f);
-    text[len] = '\0';
     for (p = text; *p;) {
         char *e = strchr(p, '\n'), *a = p, *b;
         if (e) *e = '\0';
@@ -496,18 +488,18 @@ int nmzci_groups_arg(const char *spec, char **out) {
 
 /* predict --rows FILE|-: rows of numbers, one sample per line (commas or
  * spaces between them; blank lines skipped), each of n_in values */
-int nmzci_read_rows(const char *path, int n_in, float **out, int *n_rows) {
+int nmzci_read_rows(const char *path, int64_t n_in, float **out, int64_t *n_rows) {
     int from_input = !strcmp(path, "-"); /* "-": the user's input, through the caller (nmzc_callbacks.read_line) */
     FILE *f = from_input ? NULL : nmzci_fopen(path, "r");
     char *line;
     float *x = NULL;
-    int n = 0, cap = 0, lineno = 0;
+    int64_t n = 0, cap = 0, lineno = 0;
     *out = NULL;
     *n_rows = 0;
     if (!f && !from_input) return nmzci_fail_file(NULL, path);
     while ((line = f ? nmzci_read_line(f) : nmzci_input_line()) != NULL) {
         char *p = line, *end;
-        int k = 0;
+        int64_t k = 0;
         lineno++;
         while (*p == ' ' || *p == '\t' || *p == '\r') p++;
         if (!*p) {
@@ -515,7 +507,10 @@ int nmzci_read_rows(const char *path, int n_in, float **out, int *n_rows) {
             continue;
         }
         if (n == cap) {
-            float *nx = realloc(x, (size_t)(cap = cap ? cap * 2 : 256) * (size_t)n_in * sizeof *nx);
+            size_t rows = (size_t)(cap ? cap * 2 : 256);
+            size_t per = (size_t)(n_in > 0 ? n_in : 1);
+            float *nx = rows <= SIZE_MAX / sizeof *nx / per ? realloc(x, rows * per * sizeof *nx) : NULL;
+            if (nx) cap = (int64_t)rows;
             if (!nx) {
                 free(line);
                 free(x);
@@ -527,20 +522,22 @@ int nmzci_read_rows(const char *path, int n_in, float **out, int *n_rows) {
         while (*p) {
             double v = strtod(p, &end);
             if (end == p || k == n_in) {
-                nmzci_eprintf("error: %s:%d: expected %d number%s on a line (the model's inputs)%s\n", path, lineno, n_in, CLI_S(n_in),
+                nmzci_eprintf("error: %s:%" PRId64 ": expected %" PRId64 " number%s on a line (the model's inputs)%s\n", path,
+                              lineno, n_in, CLI_S(n_in),
                         end == p ? ", found something else" : ", found more");
                 free(line);
                 free(x);
                 if (f) fclose(f);
                 return 1;
             }
-            x[(size_t)n * n_in + k++] = (float)v;
+            x[(size_t)n * (size_t)n_in + (size_t)k++] = (float)v;
             p = end;
             while (*p == ' ' || *p == '\t' || *p == ',' || *p == ';' || *p == '\r') p++;
         }
         free(line);
         if (k != n_in) {
-            nmzci_eprintf("error: %s:%d: %d number%s, the model takes %d\n", path, lineno, k, CLI_S(k), n_in);
+            nmzci_eprintf("error: %s:%" PRId64 ": %" PRId64 " number%s, the model takes %" PRId64 "\n", path, lineno, k,
+                          CLI_S(k), n_in);
             free(x);
             if (f) fclose(f);
             return 1;
@@ -574,7 +571,7 @@ int nmzci_data_option(int argc, char **argv, int *i, nmzci_data_opts *d) {
                                                  "--val-window-rows", "--stride", "--horizon", "--window-scale",
                                                  "--scale-targets", NULL};
     const char *a = argv[*i], *v;
-    long n;
+    int64_t n;
     int k;
     for (k = 0; window_options[k] && !d->window_option; k++)
         if (!strcmp(a, window_options[k])) d->window_option = window_options[k];
@@ -605,17 +602,17 @@ int nmzci_data_option(int argc, char **argv, int *i, nmzci_data_opts *d) {
     }
     if (!strcmp(a, "--window") || !strcmp(a, "--stride") || !strcmp(a, "--horizon")) {
         if (!(v = nmzci_opt_value(argc, argv, i))) return -1;
-        if (!nmzci_parse_int(v, !strcmp(a, "--horizon") ? 0 : 1, INT_MAX, &n)) {
+        if (!nmzci_parse_int(v, !strcmp(a, "--horizon") ? 0 : 1, INT64_MAX, &n)) {
             nmzci_fail("%s needs a whole number", a);
             return -1;
         }
         if (!strcmp(a, "--window")) {
-            d->win.window = (int)n;
+            d->win.window = n;
             d->windowed = 1;
         } else if (!strcmp(a, "--stride")) {
-            d->win.stride = (int)n;
+            d->win.stride = n;
         } else {
-            d->win.horizon = (int)n;
+            d->win.horizon = n;
         }
         return 1;
     }
@@ -709,7 +706,7 @@ int nmzci_nmzd_version(const char *path) {
     return (int)((unsigned)b[8] | (unsigned)b[9] << 8 | (unsigned)b[10] << 16 | (unsigned)b[11] << 24);
 }
 
-int nmzci_image_output_input(nmz_net *net, int *c, int *h, int *w) {
+int nmzci_image_output_input(nmz_net *net, int64_t *c, int64_t *h, int64_t *w) {
     const nmz_layer *l0 = net && nmz_net_layer_count(net) ? nmz_net_layer(net, 0) : NULL;
     if (!nmz_net_image_output(net, NULL, NULL, NULL) || !l0 || l0->in_rank != 3) return 0;
     *c = l0->in_shape[0];
@@ -722,7 +719,7 @@ int nmzci_image_output_input(nmz_net *net, int *c, int *h, int *w) {
  * --noise the inputs noisy */
 static int load_images(nmzci_state *st, const char *spec, const nmzci_data_opts *d, nmz_dataset **out) {
     nmz_text_opts to = nmz_text_defaults();
-    int c, h, w;
+    int64_t c, h, w;
     if (!nmzci_is_csv(spec)) return nmzci_fail("an image-output model reads a CSV with an image column; '%s' is not a .csv", spec);
     if (d->targets) return nmzci_fail("--targets: an image-output model's targets are its images%s", "");
     if (d->noise > 0 && !(nmzci_image_output_input(st->net, &to.image[0], &to.image[1], &to.image[2]) &&

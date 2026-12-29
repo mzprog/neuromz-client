@@ -332,6 +332,43 @@ int nmzc_has(nmzc_ctx *ctx, const char *capability) {
     return has;
 }
 
+int nmzc_size_fits(nmzc_ctx *ctx, const char *what, long long v) {
+    NMZC_ENTER(ctx);
+    nmzci_state *st = &ctx->st;
+    int rc = 1;
+    nmzci_failure_clear(ctx);
+    if (v > NMZP_NARROW_MAX || v < -NMZP_NARROW_MAX - 1) { /* (within 32 bits: every server reads it) */
+        if (!st->remote.active) {
+            rc = no_server();
+        } else {
+            req r;
+            nmzp_client *c;
+            memset(&r, 0, sizeof r); /* (no request: the check alone) */
+            fresh_link(st);
+            nmzci_capture_begin(1);
+            nmzci_req_size(st, &r, what, v);
+            {
+                char *out = NULL, *err = NULL;
+                nmzci_capture_end(&out, &err);
+                free(out);
+                free(err);
+            }
+            c = (nmzp_client *)st->remote.client;
+            if (r.refused) {
+                reply rp;
+                nmzci_req_refused(st, &r, &rp);
+                failed(st, &rp);
+                nmzci_reply_free(&rp);
+                rc = 0;
+            } else if (!c || !c->connected) {
+                rc = -1;
+            }
+        }
+    }
+    NMZC_LEAVE();
+    return rc;
+}
+
 void nmzc_disconnect(nmzc_ctx *ctx) {
     NMZC_ENTER(ctx);
     nmzp_client *c = (nmzp_client *)ctx->st.remote.client;

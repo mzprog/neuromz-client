@@ -116,10 +116,11 @@ int cmd_chat(nmzci_state *st, int argc, char **argv) {
     const nmz_bpe *b;
     format f;
     turn *t = NULL;
-    int n = 0, cap = 0, i, n_say = 0, rc = 0, ctx, turned = 0, remote = st->remote.active;
+    int n = 0, cap = 0, i, n_say = 0, rc = 0, turned = 0, remote = st->remote.active;
+    int64_t ctx;
     const char **say = NULL;
     uint64_t seed = 1;
-    long v;
+    int64_t v;
     double d;
     char *sid = NULL; /* a server's chat session (whole: it is opaque; it was sid[40]) */
     if (!nmzci_need_net(st)) return 1; /* on a server: the model's structure, fetched (its format, tokenizer) */
@@ -156,8 +157,8 @@ int cmd_chat(nmzci_state *st, int argc, char **argv) {
         }
         if (!strcmp(a, "--say")) say[n_say++] = val; /* a scripted turn (repeatable): no reading from stdin */
         else if (!strcmp(a, "--length")) {
-            if (!nmzci_parse_int(val, 1, INT_MAX, &v)) rc = nmzci_fail("--length needs a positive integer, got '%s'", val);
-            else g.length = (int)v;
+            if (!nmzci_parse_int(val, 1, INT64_MAX, &v)) rc = nmzci_fail("--length needs a positive integer, got '%s'", val);
+            else g.length = v;
         } else if (!strcmp(a, "--temperature")) {
             if (!nmzci_parse_double(val, &d) || d <= 0) rc = nmzci_fail("--temperature must be > 0, got '%s'", val);
             else g.temperature = (float)d;
@@ -185,12 +186,13 @@ int cmd_chat(nmzci_state *st, int argc, char **argv) {
     }
     if (st->interactive && !n_say) {
         nmzci_printf("Chat with the model (");
-        if (ctx > 0) nmzci_printf("context %d %s, ", ctx, b ? "tokens" : "characters");
+        if (ctx > 0) nmzci_printf("context %" PRId64 " %s, ", ctx, b ? "tokens" : "characters");
         nmzci_printf("temperature %g, top-k %d). /reset starts over, /quit or Ctrl-D ends.\n", (double)g.temperature, g.top_k);
     }
     for (i = 0;; i++) {
         char *line = NULL, *prompt = NULL;
-        int from = 0, reused = 0, failed;
+        int from = 0, failed;
+        int64_t reused = 0;
         nmzci_answer a;
         if (n_say) {
             if (i >= n_say) break;
@@ -237,7 +239,7 @@ int cmd_chat(nmzci_state *st, int argc, char **argv) {
         }
         if (from > 0) nmzci_printf("(the %d oldest turn%s no longer fit the context window: dropped)\n", from, from > 1 ? "s" : "");
         if (ctx > 0 && count_units(b, prompt) >= (size_t)ctx) {
-            nmzci_eprintf("error: this line alone does not fit the context window (%d %s)\n", ctx,
+            nmzci_eprintf("error: this line alone does not fit the context window (%" PRId64 " %s)\n", ctx,
                     b ? "tokens" : "characters");
             free(prompt);
             free(line);
@@ -281,7 +283,7 @@ int cmd_chat(nmzci_state *st, int argc, char **argv) {
         nmzci_printf("\n");
         nmzci_flush(NMZC_OUT);
         if (!a.text) a.text = nmzci_strdup("");
-        nmzci_timing("chat: %d positions of the prompt from the session's cache", reused);
+        nmzci_timing("chat: %" PRId64 " positions of the prompt from the session's cache", reused);
         if (!turned) nmzci_json_begin_arr("turns"); /* --json: {user, agent, cached} per turn */
         nmzci_json_begin_obj(NULL);
         nmzci_json_str("user", line);

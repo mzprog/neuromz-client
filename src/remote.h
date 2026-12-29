@@ -10,7 +10,10 @@
 typedef struct req {
     nmzp_buf b;
     nmzp_mw w;
-    char op[40]; /* its operation (NEUROMZ_TIMING) */
+    char op[40];        /* its operation (NEUROMZ_TIMING) */
+    int refused;           /* it carries a size of data the server cannot read (nmzci_req_size): it is not sent */
+    const char *refused_what; /* ... the first such size, named as the caller named it (its text: the caller's, */
+    long long refused_v;      /* living as long as the request), and its value: the refusal is said from them */
 } req;
 
 typedef struct reply {
@@ -27,6 +30,14 @@ nmzp_client *nmzci_remote_client(nmzci_state *st);
 nmzp_mw *nmzci_remote_begin(nmzci_state *st, req *r, const char *op);
 /* send r (consumed) and wait for the answer: 0, 1 (ERROR), -1 (no connection) */
 int nmzci_remote_call(nmzci_state *st, req *r, reply *rp);
+/* A size of data that r carries (PROTOCOL §4.5; what names it in the message, e.g. "--limit"): 1 = it may go (it fits
+ * in 32 bits, or the server reads sizes whole: wide-sizes); 0 = it may not, and r is refused: the calls below answer
+ * it as the error payload_too_large without sending it (the connection is made first when it is not yet, to know
+ * the server). A size within 32 bits needs no connection. */
+int nmzci_req_size(nmzci_state *st, req *r, const char *what, long long v);
+/* for the requests sent another way: 1 = r was refused (rp has the refusal as an ERROR, status 1; r's buffer is
+ * freed); 0 = send it */
+int nmzci_req_refused(nmzci_state *st, req *r, reply *rp);
 /* the request with a stream of n bytes (§8.1): "size" added, the map closed (remote_data.c) */
 int nmzci_upload(nmzci_state *st, req *r, const void *data, size_t n, reply *rp);
 /* the same, the stream the n bytes of the open file `in` from where it is, read as they are sent */
@@ -35,7 +46,7 @@ void nmzci_remote_json_val(const char *k, const nmzp_val *v); /* --json: a serve
 int nmzci_remote_download(nmzci_state *st, req *r, nmzp_buf *out, reply *rp);
 /* the same, each piece to write(user, p, n) as it arrives (nothing held in memory) */
 int nmzci_remote_download_to(nmzci_state *st, req *r, nmzp_write_fn write, void *user, reply *rp);
-int nmzci_remote_predict_one(nmzci_state *st, const float *x, int n_in, float *y, int n_out); /* show sample */
+int nmzci_remote_predict_one(nmzci_state *st, const float *x, int64_t n_in, float *y, int64_t n_out); /* show sample */
 void nmzci_reply_free(reply *rp);
 
 /* every page of a listing (§7.5), each from the one before's "next": its items in order, and the answers they are in */

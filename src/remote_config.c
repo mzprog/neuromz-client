@@ -470,9 +470,9 @@ int nmzci_remote_setup(nmzci_state *st, const char *profile, const char *host, c
 
 /* a number setting of client.conf ("" = not set: def), from lo up: 0 = right; else -1, and *why (malloc'd) says
  * why without "error: " */
-static int conf_number(int key, long lo, long def, const char *what, int *out, char **why) {
+static int conf_number(int key, int64_t lo, int64_t def, const char *what, int *out, char **why) {
     const char *v = nmzci_conf(key);
-    long x = def;
+    int64_t x = def;
     *why = NULL;
     if (v[0] && !nmzci_parse_int(v, lo, INT_MAX, &x)) {
         *why = nmzci_aprintf("client.conf: %s is %s, not '%s'", nmzci_conf_key(key), what, v);
@@ -522,7 +522,7 @@ static void numbers_into(nmzc_profile *p) {
 static int conf_problem(void) {
     nmz_cpu_kernels k;
     nmz_gpu_driver d;
-    long v;
+    int64_t v;
     int x;
     size_t i;
     const char *cz = nmzci_conf_compress(), *lv = nmzci_conf_compress_level(), *to = nmzci_conf_reply_timeout();
@@ -563,8 +563,8 @@ int nmzc_profile_read_text(nmzc_ctx *ctx, const char *path, const char *text, co
 static int field(char *to, size_t n, const char *v, const char *what) {
     size_t k = strlen(NMZCI_S(v));
     if (k >= n) {
-        nmzci_eprintf("error: client.conf: %s is %lu bytes long, more than nmzc_profile holds (%lu)\n", what,
-                      (unsigned long)k, (unsigned long)(n - 1));
+        nmzci_eprintf("error: client.conf: %s is %zu bytes long, more than nmzc_profile holds (%zu)\n", what, (size_t)k,
+                      (size_t)(n - 1));
         to[0] = '\0';
         return -1;
     }
@@ -744,8 +744,8 @@ int nmzc_profile_password(nmzc_ctx *ctx, nmzc_profile *p, char *message, size_t 
             rc = 1;
         } else if (strlen(pw) >= sizeof p->password) { /* (not cut: nmzc_profile's room is fixed) */
             if (message && n)
-                snprintf(message, n, "the password for %s is %lu bytes long, more than nmzc_profile holds (%lu)", p->user,
-                         (unsigned long)strlen(pw), (unsigned long)(sizeof p->password - 1));
+                snprintf(message, n, "the password for %s is %zu bytes long, more than nmzc_profile holds (%zu)", p->user,
+                         strlen(pw), sizeof p->password - 1);
             rc = -1;
         } else {
             memcpy(p->password, pw, strlen(pw) + 1);

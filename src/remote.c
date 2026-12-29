@@ -436,7 +436,7 @@ static void prog_train(nmzci_prog *p, long epoch, const nmzp_val *m) {
         nmzp_get_int(m, "phase_total", &t);
         nmzci_prog_phase(p, epoch, phase, d, t);
     } else {
-        nmzci_prog_batch(p, epoch, (long)b, (long)bs);
+        nmzci_prog_batch(p, epoch, b, bs);
     }
 }
 
@@ -571,7 +571,7 @@ static int on_event(void *user, const char *event, long long seq, const nmzp_val
                 }
             }
             if (au && au->n && au->n <= s->ev_cap) {
-                info.n_val_auc = (int)au->n;
+                info.n_val_auc = (int64_t)au->n;
                 for (q = 0; q < (size_t)info.n_val_auc; q++) {
                     double av = NAN, cv = NAN;
                     s->ev_auc[q] = nmzp_num(au->items[q], &av) ? av : NAN;
@@ -610,7 +610,7 @@ static int on_event(void *user, const char *event, long long seq, const nmzp_val
                 nmzp_get_int(x, "relu_units", &b);
                 nmzp_get_int(x, "layer", &layer);
                 nmzp_get_int(x, "epoch", &ep);
-                nmzci_warn_collapse(bit, (int)a, (int)b, (int)layer, v, (int)ep);
+                nmzci_warn_collapse(bit, a, b, (int)layer, v, (int)ep); /* (a layer's index, an epoch: ints) */
             }
         }
     }
@@ -756,14 +756,18 @@ void nmzci_remote_show_heading(nmzci_state *st) {
 }
 
 /* the columns and windows of a request (PROTOCOL §12.3) */
-void nmzci_put_selection(nmzp_mw *w, const nmzci_data_opts *d) {
+void nmzci_put_selection(nmzci_state *st, req *r, const nmzci_data_opts *d) {
     static const char *const st_names[] = {"none", "same", "diff"};
+    nmzp_mw *w = &r->w;
     if (d->inputs) nmzp_mw_kstr(w, "inputs", d->inputs);
     if (d->targets) nmzp_mw_kstr(w, "targets", d->targets);
     if (d->resize) nmzp_mw_kbool(w, "resize", 1);
     if (d->noise > 0) nmzp_mw_kfloat(w, "noise", d->noise); /* an image-output model's noisy inputs */
     if (d->noise > 0 || d->diffusion) nmzp_mw_kint(w, "noise_seed", (long long)d->noise_seed); /* their draws, a diffusion model's */
     if (!d->windowed) return;
+    nmzci_req_size(st, r, "--window", d->win.window); /* (an older server cannot read one past 2^31-1) */
+    nmzci_req_size(st, r, "--stride", d->win.stride);
+    nmzci_req_size(st, r, "--horizon", d->win.horizon);
     nmzp_mw_key(w, "window");
     nmzp_mw_map(w);
     nmzp_mw_kint(w, "size", d->win.window);
@@ -916,7 +920,7 @@ static void draw_status(nmzci_prog *p, const nmzp_val *v) {
         /* "epoch" is the epochs done: the one running is the next (the line keeps it within the run, and never
          * moves back when the status catches an epoch's end before its phase) */
         if (nmzp_get_str(pr, "phase")) prog_train(p, (long)ep + 1, pr);
-        else if ((b > 0 && b < bs) || ep == 0) nmzci_prog_batch(p, (long)ep + 1, (long)b, (long)bs); /* within the next */
+        else if ((b > 0 && b < bs) || ep == 0) nmzci_prog_batch(p, (long)ep + 1, b, bs); /* within the next */
         else nmzci_prog_phase(p, (long)ep, "", 0, 0); /* at the end of one (an older server does not say more) */
         return;
     }
@@ -1082,7 +1086,7 @@ static int follow_job(nmzci_state *st, const char *jid, follow *s) {
 }
 
 /* jobs.predict: every row's predictions as a job, the rows downloaded into path ("-" = stdout) */
-int nmzci_predict_job(nmzci_state *st, const char *ds, const nmzci_data_opts *d, int with_targets, long limit,
+int nmzci_predict_job(nmzci_state *st, const char *ds, const nmzci_data_opts *d, int with_targets, int64_t limit,
                        const char *path, follow *s) {
     req r;
     reply rp;
@@ -1095,9 +1099,12 @@ int nmzci_predict_job(nmzci_state *st, const char *ds, const nmzci_data_opts *d,
     nmzp_mw_kstr(&r.w, "model", st->remote.model);
     nmzp_mw_kstr(&r.w, "dataset", ds);
     if (with_targets) nmzp_mw_kbool(&r.w, "with_targets", 1);
-    if (limit > 0) nmzp_mw_kint(&r.w, "limit", limit);
+    if (limit > 0) {
+        nmzci_req_size(st, &r, "--limit", limit);
+        nmzp_mw_kint(&r.w, "limit", limit);
+    }
     if (d->header >= 0) nmzp_mw_kbool(&r.w, "header", d->header);
-    nmzci_put_selection(&r.w, d);
+    nmzci_put_selection(st, &r, d);
     nmzci_device_arg(st, &r.w);
     nmzci_keep_alive_arg(st, &r.w);
     job_extras(st, &r.w);
@@ -1209,17 +1216,30 @@ static void plan_summary(nmzci_state *st, const nmzp_val *pv, const char *epochs
                nmzp_get_str(nmzp_at(items, items->n - 1), "job"), batch ? ", batch " : "", batch ? batch : "");
 }
 
+/* the sizes of the training option at argv[i] (--batch, --seq-len, --warmup N), sent as the program spells them:
+ * past 2^31-1 only to a server that reads them whole (PROTOCOL §4.5) */
+static void train_sizes(nmzci_state *st, req *r, int argc, char **argv, int i) {
+    nmz_train_opts o = nmz_train_defaults();
+    unsigned mask = 0;
+    int j = i;
+    if (nmz_train_option(argc, argv, &j, &o, &mask) <= 0) return; /* (not one; a wrong value: the server says so) */
+    nmzci_req_size(st, r, argv[i], o.batch_size); /* (the defaults are small: only the option's own value counts) */
+    nmzci_req_size(st, r, argv[i], o.seq_len);
+    nmzci_req_size(st, r, argv[i], o.warmup_steps);
+}
+
 static int r_train(nmzci_state *st, int argc, char **argv) {
     const char *val = NULL, *device = st->device_set ? st->device : NULL, *norm_from = NULL, *groups = NULL;
     const char **vals = NULL; /* every --val-file, joined by the server (at most 64: PROTOCOL §12.4 validations) */
     int n_vals = 0;
     char ds[96], (*vds)[96] = NULL, nfds[96], jid[32] = "", **specs = NULL, **files = NULL, (*names)[96] = NULL;
-    long limit = 0, every = 0;
+    int64_t limit = 0;
+    long every = 0;
     long long seed = -1;
     int i, k, header = -1, quiet = 0, rc = 1, kind, ce, n_specs = 0, n_files = 0, shuffle_files = 0, stages = 0;
     int no_split = 0, plans = 0, split = 0; /* a server's plans (train-plans): the data cut to fit, by default */
     const char *sample = NULL;              /* --sample TEXT: the model's continuation of it after each epoch */
-    long sample_length = 0;
+    int64_t sample_length = 0;
     const char *as = NULL;     /* --as NAME: a copy of the model, named NAME, is trained (and current from then on) */
     const char *label = NULL;  /* --label LABEL: the result also as the read-only version MODEL@LABEL */
     const char *ckpt = NULL;   /* --checkpoint-every N (epochs) or 30m, 2h */
@@ -1281,7 +1301,7 @@ static int r_train(nmzci_state *st, int argc, char **argv) {
         else if (!strcmp(a, "--seed") && i + 1 < argc) seed = atoll(argv[++i]);
         else if (!strcmp(a, "--normalize-from") && i + 1 < argc) norm_from = argv[++i];
         else if (!strcmp(a, "--normalize-groups") && i + 1 < argc) groups = argv[++i];
-        else if (!strcmp(a, "--limit") && i + 1 < argc) limit = atol(argv[++i]);
+        else if (!strcmp(a, "--limit") && i + 1 < argc) limit = atoll(argv[++i]); /* (64-bit: a long is 32 on Windows) */
         else if (!strcmp(a, "--val-file") && i + 1 < argc) {
             if (n_vals == 64) { /* (PROTOCOL §12.4: validations, 1 to 64 datasets) */
                 nmzp_buf_free(&r.b);
@@ -1297,6 +1317,7 @@ static int r_train(nmzci_state *st, int argc, char **argv) {
         else if ((!strcmp(a, "--device") && i + 1 < argc) || !strncmp(a, "--device=", 9)) device = a[8] == '=' ? a + 9 : argv[++i];
         else if (nmzci_is_option(a)) {
             if (!strcmp(a, "--epochs") && i + 1 < argc) epochs = argv[i + 1];
+            train_sizes(st, &r, argc, argv, i); /* --batch, --seq-len, --warmup past 2^31-1: a server that reads them */
             nmzp_mw_str(&r.w, a);
             if (takes_value(a) && i + 1 < argc) nmzp_mw_str(&r.w, argv[++i]); /* its value */
         } else {
@@ -1513,7 +1534,7 @@ static int r_train(nmzci_state *st, int argc, char **argv) {
     d.noise_seed = seed >= 0 ? (uint64_t)seed : 1; /* --noise's (a diffusion model's) draws: as a local run's */
     if (norm_from) nmzp_mw_kstr(&r.w, "normalize_from", nfds);
     if (groups) nmzp_mw_kstr(&r.w, "normalize_groups", groups);
-    nmzci_put_selection(&r.w, &d);
+    nmzci_put_selection(st, &r, &d);
     nmzci_keep_alive_arg(st, &r.w);
     if (n_vals == 1) nmzp_mw_kstr(&r.w, "validation", vds[0]);
     if (n_vals > 1) { /* the server joins them in order */
@@ -1524,7 +1545,10 @@ static int r_train(nmzci_state *st, int argc, char **argv) {
     }
     if (device) nmzp_mw_kstr(&r.w, "device", device);
     if (st->remote.save[0]) nmzp_mw_kstr(&r.w, "save", st->remote.save);
-    if (limit > 0) nmzp_mw_kint(&r.w, "limit", limit);
+    if (limit > 0) {
+        nmzci_req_size(st, &r, "--limit", limit);
+        nmzp_mw_kint(&r.w, "limit", limit);
+    }
     if (header >= 0) nmzp_mw_kbool(&r.w, "header", header);
     gpu_driver_arg(st, &r.w);
     job_extras(st, &r.w);
@@ -1654,8 +1678,8 @@ static int r_train(nmzci_state *st, int argc, char **argv) {
         te.vpsnr = s.vpsnr;
         te.ce = ce;
         te.secs = s.secs >= 0 ? s.secs : nmzci_now() - s.t0;
-        te.batch = (int)s.batch;
-        te.accumulate = (int)s.accumulate;
+        te.batch = s.batch;
+        te.accumulate = (int)s.accumulate; /* (the library's: an int) */
         te.where = nmzci_remote_on(st, NULL);
         nmzci_print_train_summary(&te);
         nmzci_print_output_metrics(s.kept.auc, s.kept.acc, s.kept.n);
@@ -1675,11 +1699,11 @@ static int r_train(nmzci_state *st, int argc, char **argv) {
         tr.best_epoch = (int)s.best;
         tr.converged = s.converged;
         tr.measured_in_training = s.in_training;
-        tr.n_train = (int)s.n_train;
-        tr.n_val = (int)s.n_val;
+        tr.n_train = s.n_train;
+        tr.n_val = s.n_val;
         tr.val_random = s.val_random;
-        tr.norm_fit_rows = (int)s.norm_fit_rows;
-        nmzci_json_train(&tr, n_files, (int)(s.n_train + s.n_val)); /* the server's counts (0 from an older one) */
+        tr.norm_fit_rows = s.norm_fit_rows;
+        nmzci_json_train(&tr, n_files, s.n_train + s.n_val); /* the server's counts (0 from an older one) */
     }
     rc = 0;
     goto out;
@@ -1713,9 +1737,9 @@ static int record_line(nmz_trace_recorder *rec, const char *line, size_t n) {
     phase = nmzp_json_get_str(j, "phase");
     for (p = 0; p <= NMZ_TRACE_UPDATE; p++)
         if (phase && !strcmp(phase, nmz_trace_phase_name((nmz_trace_phase)p))) ev.phase = (nmz_trace_phase)p;
-    ev.step = nmzp_json_get_num(j, "step", &d) ? (long)d : 0;
+    ev.step = nmzp_json_get_num(j, "step", &d) ? (int64_t)d : 0;
     ev.layer = nmzp_json_get_num(j, "layer", &d) ? (int)d : -1;
-    ev.time_step = nmzp_json_get_num(j, "time_step", &d) ? (int)d : -1;
+    ev.time_step = nmzp_json_get_num(j, "time_step", &d) ? (int64_t)d : -1;
     ev.layer_type = nmzp_json_get_str(j, "type") ? nmzp_json_get_str(j, "type") : "";
     ev.detail = nmzp_json_get_str(j, "detail") ? nmzp_json_get_str(j, "detail") : "";
     sc = nmzp_json_get(j, "scalars");
@@ -1727,11 +1751,12 @@ static int record_line(nmz_trace_recorder *rec, const char *line, size_t n) {
     it = nmzp_json_get(j, "items");
     for (i = 0; it && i < it->n && k < NMZ_TRACE_MAX_ITEMS && ok; i++) {
         const nmzp_json *shape = nmzp_json_get(it->items[i], "shape"), *data = nmzp_json_get(it->items[i], "data");
-        int sh[NMZ_MAX_RANK], r, rank = shape ? (int)shape->n : 0;
+        int64_t sh[NMZ_MAX_RANK];
+        int r, rank = shape && shape->n <= NMZ_MAX_RANK ? (int)shape->n : 0;
         size_t e;
         if (rank < 1 || rank > NMZ_MAX_RANK || !data) continue;
-        for (r = 0; r < rank; r++) sh[r] = nmzp_json_num(shape->items[r], &d) ? (int)d : 1;
-        if (nmz_tensor_init(&t[k], rank, sh) != NMZ_OK || t[k].size != data->n) {
+        for (r = 0; r < rank; r++) sh[r] = nmzp_json_num(shape->items[r], &d) ? (int64_t)d : 1;
+        if (nmz_tensor_init(&t[k], rank, sh) != NMZ_OK || (size_t)t[k].size != data->n) {
             ok = 0;
             break;
         }
@@ -1752,9 +1777,9 @@ static int record_line(nmz_trace_recorder *rec, const char *line, size_t n) {
 /* the sample a trace, a step or a gradcheck runs on, into the request; with xs and ts, what the trace file records as
  * its input and target: every number given (malloc'd into *xs and *ts, to free; they were cut at 4096 before) */
 static int sample_req(nmzci_state *st, int argc, char **argv, req *r, const char *what, const char **text, float **xs,
-                      int *nx, float **ts, int *nt) {
+                      int64_t *nx, float **ts, int64_t *nt) {
     const char *data = NULL;
-    long sample = 0;
+    int64_t sample = 0;
     int i, targets = 0, seq = nmz_net_is_sequence(st->net);
     *text = NULL;
     *nx = *nt = 0;
@@ -1767,7 +1792,7 @@ static int sample_req(nmzci_state *st, int argc, char **argv, req *r, const char
     for (i = 1; i < argc; i++) {
         const char *a = argv[i];
         if (!strcmp(a, "--text") && i + 1 < argc) *text = argv[++i];
-        else if (!strcmp(a, "--sample") && i + 1 < argc) sample = atol(argv[++i]);
+        else if (!strcmp(a, "--sample") && i + 1 < argc) sample = atoll(argv[++i]);
         else if (!strcmp(a, "--data") && i + 1 < argc) data = argv[++i];
         else if (!strcmp(a, "--target") || !strcmp(a, "-t")) targets = i;
         else if (nmzci_is_option(a) && i + 1 < argc && !nmzci_is_option(argv[i + 1])) i++; /* a view's or a step's option */
@@ -1779,6 +1804,7 @@ static int sample_req(nmzci_state *st, int argc, char **argv, req *r, const char
         char ds[96];
         if (nmzci_remote_data(st, data ? data : "mnist:test", 1, 0, ds, sizeof ds)) return 1;
         nmzp_mw_kstr(&r->w, "dataset", ds);
+        nmzci_req_size(st, r, "--sample", sample - 1);
         nmzp_mw_kint(&r->w, "sample", sample - 1);
     } else {
         int stop = targets ? targets : argc;
@@ -1800,9 +1826,10 @@ static int sample_req(nmzci_state *st, int argc, char **argv, req *r, const char
                 nmzp_mw_float(&r->w, d);
                 if (ts) (*ts)[(*nt)++] = (float)d;
             } else if (nmz_net_class_count(st->net) > 0) { /* a class name: one-hot */
-                int c, n = nmz_net_output_size(st->net);
+                int64_t c, n = nmz_net_output_size(st->net), n_cls = nmz_net_class_count(st->net);
                 for (c = 0; c < n; c++) {
-                    int hot = nmz_net_class_name(st->net, c) && !strcmp(nmz_net_class_name(st->net, c), argv[i]);
+                    const char *cn = c < n_cls ? nmz_net_class_name(st->net, (int)c) : NULL; /* (classes: an int) */
+                    int hot = cn && !strcmp(cn, argv[i]);
                     nmzp_mw_float(&r->w, hot);
                     if (ts) (*ts)[(*nt)++] = (float)hot;
                 }
@@ -1833,7 +1860,8 @@ static int r_trace(nmzci_state *st, int argc, char **argv) {
     reply rp;
     nmzp_buf lines;
     const char *text = NULL, *out_file = NULL;
-    int i, rc = 1, full = nmzci_full(), seq, nx = 0, nt = 0;
+    int i, rc = 1, full = nmzci_full(), seq;
+    int64_t nx = 0, nt = 0;
     float *xs = NULL, *ts = NULL; /* what the trace file records as its input and target */
     nmz_trace_recorder *rec = NULL;
     print_opts po;
@@ -1912,23 +1940,27 @@ out:
     return rc;
 }
 
-static void tensor_arg(nmzp_mw *w, const char *k, const nmz_tensor *t) {
+static void tensor_arg(nmzci_state *st, req *r, const char *k, const nmz_tensor *t) {
+    nmzp_mw *w = &r->w;
     int i;
     nmzp_mw_key(w, k);
     nmzp_mw_map(w);
     nmzp_mw_key(w, "shape");
     nmzp_mw_arr(w);
-    for (i = 0; i < t->rank; i++) nmzp_mw_int(w, t->shape[i]);
+    for (i = 0; i < t->rank; i++) {
+        nmzci_req_size(st, r, "a dimension of the sample", t->shape[i]);
+        nmzp_mw_int(w, t->shape[i]);
+    }
     nmzp_mw_end_arr(w);
     nmzp_mw_key(w, "data");
-    nmzp_mw_f32(w, t->data, t->size);
+    nmzp_mw_f32(w, t->data, (size_t)t->size);
     nmzp_mw_end_map(w);
 }
 
-static int train_args(int argc, char **argv, nmzp_mw *w, int *n_out);
+static int train_args(nmzci_state *st, req *r, int argc, char **argv, int *n_out);
 
 int nmzci_remote_view(nmzci_state *st, int apply, const nmz_tensor *x, const nmz_tensor *t, const int *classes, int argc,
-                    char **argv, const nmz_explain_opts *eo, const nmz_explain_seq *seq, double *loss, long *step,
+                    char **argv, const nmz_explain_opts *eo, const nmz_explain_seq *seq, double *loss, int64_t *step,
                     char **lines, size_t *n_lines) {
     req r;
     reply rp;
@@ -1944,6 +1976,9 @@ int nmzci_remote_view(nmzci_state *st, int apply, const nmz_tensor *x, const nmz
     nmzp_mw_kint(&r.w, "max_rows", eo->max_rows);
     nmzp_mw_kint(&r.w, "max_terms", eo->max_terms);
     if (eo->at_set) {
+        nmzci_req_size(st, &r, "--at", eo->at_c);
+        nmzci_req_size(st, &r, "--at", eo->at_y);
+        nmzci_req_size(st, &r, "--at", eo->at_x);
         nmzp_mw_key(&r.w, "at");
         nmzp_mw_arr(&r.w);
         nmzp_mw_int(&r.w, eo->at_c);
@@ -1954,27 +1989,31 @@ int nmzci_remote_view(nmzci_state *st, int apply, const nmz_tensor *x, const nmz
     if (seq) {
         nmzp_mw_kint(&r.w, "unit", seq->unit);
         nmzp_mw_kint(&r.w, "layer", seq->layer);
+        nmzci_req_size(st, &r, "--pos", seq->pos);
         nmzp_mw_kint(&r.w, "pos", seq->pos);
         nmzp_mw_kint(&r.w, "head", seq->head);
         nmzp_mw_kint(&r.w, "attn_n", seq->attn_n);
     }
     nmzp_mw_end_map(&r.w);
-    tensor_arg(&r.w, "x", x); /* the program's own sample, as its trace reads it */
+    tensor_arg(st, &r, "x", x); /* the program's own sample, as its trace reads it */
     if (classes) { /* the target as classes, x's shape: one-hot it would be T x V floats (PROTOCOL §12.6) */
         int i;
         nmzp_mw_key(&r.w, "t");
         nmzp_mw_map(&r.w);
         nmzp_mw_key(&r.w, "shape");
         nmzp_mw_arr(&r.w);
-        for (i = 0; i < x->rank; i++) nmzp_mw_int(&r.w, x->shape[i]);
+        for (i = 0; i < x->rank; i++) {
+            nmzci_req_size(st, &r, "a dimension of the sample", x->shape[i]);
+            nmzp_mw_int(&r.w, x->shape[i]);
+        }
         nmzp_mw_end_arr(&r.w);
         nmzp_mw_key(&r.w, "ids");
-        nmzp_mw_i32(&r.w, classes, x->size);
+        nmzp_mw_i32(&r.w, classes, (size_t)x->size);
         nmzp_mw_end_map(&r.w);
     } else {
-        tensor_arg(&r.w, "t", t);
+        tensor_arg(st, &r, "t", t);
     }
-    if (train_args(argc, argv, &r.w, NULL)) {
+    if (train_args(st, &r, argc, argv, NULL)) {
         nmzp_buf_free(&r.b);
         return 1;
     }
@@ -1988,7 +2027,7 @@ int nmzci_remote_view(nmzci_state *st, int apply, const nmz_tensor *x, const nmz
     }
     nmzp_get_num(rp.v, "loss", loss);
     nmzp_get_int(rp.v, "step", &v);
-    *step = (long)v;
+    *step = v;
     if (nmzci_verbose()) {
         const char *dev = nmzp_get_str(rp.v, "device");
         nmzci_printf("(computed on %s, device %s%s)\n", nmzci_remote_where(st), dev ? dev : "?",
@@ -2001,7 +2040,8 @@ int nmzci_remote_view(nmzci_state *st, int apply, const nmz_tensor *x, const nmz
 }
 
 /* the options of a step or a set that are training options (--lr X, --optimizer adam, ...): "args" */
-static int train_args(int argc, char **argv, nmzp_mw *w, int *n_out) {
+static int train_args(nmzci_state *st, req *rq, int argc, char **argv, int *n_out) {
+    nmzp_mw *w = &rq->w;
     int i, n = 0;
     nmzp_mw_key(w, "args");
     nmzp_mw_arr(w);
@@ -2014,6 +2054,7 @@ static int train_args(int argc, char **argv, nmzp_mw *w, int *n_out) {
             return nmzci_fail("%s", nmz_last_error());
         }
         if (r == 0) continue;
+        train_sizes(st, rq, argc, argv, i);
         for (k = i; k <= j; k++) nmzp_mw_str(w, argv[k]);
         n++;
         i = j;
@@ -2030,7 +2071,8 @@ static int r_step(nmzci_state *st, int argc, char **argv) {
     reply rp;
     nmzp_buf lines;
     const char *text = NULL, *out_file = NULL;
-    int i, rc = 1, full = nmzci_full(), seq, nx = 0, nt = 0, print = nmzci_verbose() || nmzci_full();
+    int i, rc = 1, full = nmzci_full(), seq, print = nmzci_verbose() || nmzci_full();
+    int64_t nx = 0, nt = 0;
     float *xs = NULL, *ts = NULL;
     nmz_trace_recorder *rec = NULL;
     double L = 0, L_after = 0, norm = 0, mx = 0, t0 = nmzci_now();
@@ -2041,7 +2083,7 @@ static int r_step(nmzci_state *st, int argc, char **argv) {
         if (!strcmp(argv[i], "--out") && i + 1 < argc) out_file = argv[++i];
     begin(&r, "models.step");
     nmzp_mw_kstr(&r.w, "name", st->remote.model);
-    if (sample_req(st, argc, argv, &r, "step", &text, &xs, &nx, &ts, &nt) || train_args(argc, argv, &r.w, NULL)) {
+    if (sample_req(st, argc, argv, &r, "step", &text, &xs, &nx, &ts, &nt) || train_args(st, &r, argc, argv, NULL)) {
         nmzp_buf_free(&r.b);
         free(xs);
         free(ts);
@@ -2112,7 +2154,8 @@ static int r_gradcheck(nmzci_state *st, int argc, char **argv) {
     reply rp;
     const char *text = NULL;
     const nmzp_val *worst;
-    int nx = 0, nt = 0, rc;
+    int64_t nx = 0, nt = 0;
+    int rc;
     long long checked = 0, failures = 0, kinks = 0, layer = 0, index = 0;
     double maxabs = 0, an = 0, nu = 0;
     if (!nmzci_need_model(st) || nmzci_need_cap(st, "model-ops", "gradcheck") || nmzci_fetch(st)) return 1;
@@ -2210,7 +2253,10 @@ static int r_set(nmzci_state *st, int argc, char **argv) {
     begin(&r, "models.set");
     nmzp_mw_kstr(&r.w, "name", st->remote.model);
     if (norm) nmzp_mw_kstr(&r.w, "normalize", norm);
-    if (gs.has_length) nmzp_mw_kint(&r.w, "length", gs.length); /* 0: none */
+    if (gs.has_length) {
+        nmzci_req_size(st, &r, "length", gs.length);
+        nmzp_mw_kint(&r.w, "length", gs.length); /* 0: none */
+    }
     if (gs.has_temperature) nmzp_mw_kfloat(&r.w, "temperature", gs.temperature);
     if (gs.has_end) nmzp_mw_kstr(&r.w, "end", gs.end);
     if (gs.has_chat_user) nmzp_mw_kstr(&r.w, "chat_user", gs.chat_user); /* "": none */
@@ -2241,8 +2287,8 @@ static int r_set(nmzci_state *st, int argc, char **argv) {
         nmzp_get_int(gv, "length", &gl);
         nmzp_get_num(gv, "temperature", &gt);
         nmzci_printf("Generation: ");
-        nmzci_print_gen_settings((int)gl, gt, nmzp_get_str(gv, "end"));
-        nmzci_json_gen((int)gl, gt, nmzp_get_str(gv, "end"));
+        nmzci_print_gen_settings(gl, gt, nmzp_get_str(gv, "end"));
+        nmzci_json_gen(gl, gt, nmzp_get_str(gv, "end"));
     }
     if (train) {
         const nmzp_val *tv = nmzp_get(rp.v, "training");
@@ -2485,7 +2531,7 @@ int nmzci_remote_chat_open(nmzci_state *st, char **sid) {
 
 static int chat_piece(void *user, const void *p, size_t n) { return nmzci_chat_piece(user, (const char *)p, n); }
 
-int nmzci_remote_chat_turn(nmzci_state *st, const char *sid, const nmz_gen_opts *g, nmzci_answer *a, int *reused) {
+int nmzci_remote_chat_turn(nmzci_state *st, const char *sid, const nmz_gen_opts *g, nmzci_answer *a, int64_t *reused) {
     req r;
     reply rp;
     nmzp_client *c = nmzci_remote_client(st);
@@ -2498,6 +2544,8 @@ int nmzci_remote_chat_turn(nmzci_state *st, const char *sid, const nmz_gen_opts 
     nmzp_mw_kstr(&r.w, "session", sid);
     if (nmzp_utf8_valid(g->prime, strlen(g->prime))) nmzp_mw_kstr(&r.w, "prime", g->prime);
     else nmzp_mw_kbin(&r.w, "prime", g->prime, strlen(g->prime)); /* a byte-level model's answer, as bytes */
+    nmzci_req_size(st, &r, "--length", g->length);
+    nmzci_req_size(st, &r, "the context", g->context);
     nmzp_mw_kint(&r.w, "length", g->length);
     nmzp_mw_kfloat(&r.w, "temperature", g->temperature);
     nmzp_mw_kint(&r.w, "top_k", g->top_k);
@@ -2510,6 +2558,12 @@ int nmzci_remote_chat_turn(nmzci_state *st, const char *sid, const nmz_gen_opts 
     nmzp_mw_end_map(&r.w);
     memset(&rp, 0, sizeof rp);
     memset(&e, 0, sizeof e);
+    if (nmzci_req_refused(st, &r, &rp)) { /* a size the server cannot read: not sent */
+        nmzci_printf("\n");
+        rc = nmzci_server_error(st, &rp);
+        nmzci_reply_free(&rp);
+        return rc;
+    }
     if (!c) nmzp_error_say(&e, "%s", st->remote.no_login ? "" : "out of memory");
     rc = c ? nmzp_call_download_end(c, &r.b, &head, chat_piece, a, &end, &e) : -1;
     nmzp_buf_free(&r.b);
@@ -2523,7 +2577,7 @@ int nmzci_remote_chat_turn(nmzci_state *st, const char *sid, const nmz_gen_opts 
         return rc;
     }
     nmzp_error_clear(&e);
-    if (nmzp_get_int(end, "reused", &v)) *reused = (int)v; /* positions of the prompt the server's cache gave */
+    if (nmzp_get_int(end, "reused", &v)) *reused = v; /* positions of the prompt the server's cache gave */
     nmzp_val_free(end);
     return 0;
 }
@@ -2539,7 +2593,7 @@ void nmzci_remote_chat_close(nmzci_state *st, const char *sid) {
 
 /* compare in remote mode: model `name`'s last-position-only pass over text, as trace events (models.trace
  * with last_only) */
-int nmzci_remote_survival(nmzci_state *st, const char *name, const int *ids, int n, int layer_n, nmzp_val **out) {
+int nmzci_remote_survival(nmzci_state *st, const char *name, const int *ids, int64_t n, int layer_n, nmzp_val **out) {
     req r;
     reply rp;
     *out = NULL;
@@ -2547,7 +2601,7 @@ int nmzci_remote_survival(nmzci_state *st, const char *name, const int *ids, int
     begin(&r, "models.survival");
     nmzp_mw_kstr(&r.w, "name", name);
     nmzp_mw_key(&r.w, "ids"); /* the text as the program encoded it */
-    nmzp_mw_i32(&r.w, ids, (size_t)n);
+    nmzp_mw_i32(&r.w, ids, (size_t)n); /* (its length is the bin's: a byte size) */
     nmzp_mw_kint(&r.w, "layer", layer_n);
     nmzci_device_arg(st, &r.w);
     if (nmzci_remote_call(st, &r, &rp) != 0) {
@@ -2732,8 +2786,8 @@ static int importance_decode(const nmzp_val *res, nmz_importance *imp) {
     memset(imp, 0, sizeof *imp);
     if (!n) return nmzci_fail("the server's importance result has no groups%s", NULL);
     imp->n_groups = (int)n;
-    imp->samples = nmzp_get_int(res, "samples", &v) ? (int)v : 0;
-    imp->repeats = nmzp_get_int(res, "repeats", &v) ? (int)v : 0;
+    imp->samples = nmzp_get_int(res, "samples", &v) ? v : 0;
+    imp->repeats = nmzp_get_int(res, "repeats", &v) ? (int)v : 0; /* (1..1000) */
     {
         int b = 0;
         imp->stopped = nmzp_get_bool(res, "stopped", &b) && b; /* a cancel's finished groups (an older server: repeats) */
@@ -2753,7 +2807,7 @@ static int importance_decode(const nmzp_val *res, nmz_importance *imp) {
         for (k = 0; k < seeds->n; k++) imp->seeds[k] = nmzp_int(seeds->items[k], &v) ? (uint64_t)v : 0;
     if (tb && tb->type == NMZP_ARRAY && tb->n > 0 && (imp->target_base = calloc(tb->n, sizeof *imp->target_base)) != NULL &&
         (imp->target_delta = calloc(n * tb->n, sizeof *imp->target_delta)) != NULL) {
-        imp->n_targets = (int)tb->n;
+        imp->n_targets = (int64_t)tb->n;
         if (nmzp_get(g->items[0], "targets_ci95") && (imp->target_ci = malloc(n * tb->n * sizeof *imp->target_ci)) != NULL)
             for (t = 0; t < n * tb->n; t++) imp->target_ci[t] = NAN; /* each target's 95% half-width, read below */
         for (t = 0; t < tb->n; t++)
@@ -2762,19 +2816,20 @@ static int importance_decode(const nmzp_val *res, nmz_importance *imp) {
     for (k = 0; k < n; k++) {
         const nmzp_val *x = g->items[k], *rp = nmzp_get(x, "repeats"), *tg = nmzp_get(x, "targets");
         imp->names[k] = nmzci_strdup(nmzp_get_str(x, "name") ? nmzp_get_str(x, "name") : "?");
-        imp->size[k] = nmzp_get_int(x, "inputs", &v) ? (int)v : 0;
+        imp->size[k] = nmzp_get_int(x, "inputs", &v) ? v : 0;
         imp->delta[k] = num_or_nan(x, "delta");
         imp->ci[k] = num_or_nan(x, "ci95");
         imp->weight[k] = num_or_nan(x, "weight_rms");
         for (t = 0; imp->repeat_delta && rp && t < rp->n && (int)t < imp->repeats; t++)
             if (!nmzp_num(rp->items[t], &imp->repeat_delta[k * imp->repeats + t])) imp->repeat_delta[k * imp->repeats + t] = NAN;
-        for (t = 0; imp->target_delta && tg && t < tg->n && (int)t < imp->n_targets; t++)
-            if (!nmzp_num(tg->items[t], &imp->target_delta[k * imp->n_targets + t]))
-                imp->target_delta[k * imp->n_targets + t] = NAN;
+        for (t = 0; imp->target_delta && tg && t < tg->n && (int64_t)t < imp->n_targets; t++)
+            if (!nmzp_num(tg->items[t], &imp->target_delta[k * (size_t)imp->n_targets + t]))
+                imp->target_delta[k * (size_t)imp->n_targets + t] = NAN;
         {
             const nmzp_val *tc = nmzp_get(x, "targets_ci95");
-            for (t = 0; imp->target_ci && tc && t < tc->n && (int)t < imp->n_targets; t++)
-                if (!nmzp_num(tc->items[t], &imp->target_ci[k * imp->n_targets + t])) imp->target_ci[k * imp->n_targets + t] = NAN;
+            for (t = 0; imp->target_ci && tc && t < tc->n && (int64_t)t < imp->n_targets; t++)
+                if (!nmzp_num(tc->items[t], &imp->target_ci[k * (size_t)imp->n_targets + t]))
+                    imp->target_ci[k * (size_t)imp->n_targets + t] = NAN;
         }
     }
     return 0;
@@ -2782,7 +2837,9 @@ static int importance_decode(const nmzp_val *res, nmz_importance *imp) {
 
 static int r_importance(nmzci_state *st, int argc, char **argv) {
     const char *data = NULL, *groups = NULL;
-    long repeats = 0, seed = -1, limit = 0, sample = 0;
+    long repeats = 0;
+    long long seed = -1;
+    int64_t limit = 0, sample = 0;
     char ds[96], jid[32] = "", *gbuf = NULL;
     int i, rc = 1;
     req r;
@@ -2802,9 +2859,9 @@ static int r_importance(nmzci_state *st, int argc, char **argv) {
         if (!strcmp(argv[i], "--data") && i + 1 < argc) data = argv[++i];
         else if (!strcmp(argv[i], "--groups") && i + 1 < argc) groups = argv[++i];
         else if (!strcmp(argv[i], "--repeats") && i + 1 < argc) repeats = atol(argv[++i]);
-        else if (!strcmp(argv[i], "--seed") && i + 1 < argc) seed = atol(argv[++i]);
-        else if (!strcmp(argv[i], "--limit") && i + 1 < argc) limit = atol(argv[++i]);
-        else if (!strcmp(argv[i], "--sample") && i + 1 < argc) sample = atol(argv[++i]); /* N rows at random */
+        else if (!strcmp(argv[i], "--seed") && i + 1 < argc) seed = atoll(argv[++i]);
+        else if (!strcmp(argv[i], "--limit") && i + 1 < argc) limit = atoll(argv[++i]);
+        else if (!strcmp(argv[i], "--sample") && i + 1 < argc) sample = atoll(argv[++i]); /* N rows at random */
         else if (!strcmp(argv[i], "--header") || !strcmp(argv[i], "--no-header")) d.header = !strcmp(argv[i], "--header");
         else return nmzci_fail("unknown argument '%s' for show importance", argv[i]);
     }
@@ -2836,10 +2893,12 @@ static int r_importance(nmzci_state *st, int argc, char **argv) {
     if (groups) nmzp_mw_kstr(&r.w, "groups", gbuf ? gbuf : groups);
     if (repeats > 0) nmzp_mw_kint(&r.w, "repeats", repeats);
     if (seed >= 0) nmzp_mw_kint(&r.w, "seed", seed);
+    nmzci_req_size(st, &r, "--limit", limit);
+    nmzci_req_size(st, &r, "--sample", sample);
     if (limit > 0) nmzp_mw_kint(&r.w, "limit", limit);
     if (sample > 0) nmzp_mw_kint(&r.w, "sample", sample);
     if (d.header >= 0) nmzp_mw_kbool(&r.w, "header", d.header);
-    nmzci_put_selection(&r.w, &d);
+    nmzci_put_selection(st, &r, &d);
     nmzci_device_arg(st, &r.w);
     nmzci_keep_alive_arg(st, &r.w);
     job_extras(st, &r.w);

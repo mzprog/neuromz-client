@@ -271,6 +271,12 @@ NMZC_API int nmzc_ask_download(nmzc_ctx *ctx, const void *request, size_t n, str
                                int (*write)(void *user, const void *p, size_t n), void *user);
 /* the server has this capability: 1, or 0; -1 when it cannot be reached (it is connected to for it) */
 NMZC_API int nmzc_has(nmzc_ctx *ctx, const char *capability);
+/* A size of data that a request would carry (a dimension, a count of rows or elements, an index: PROTOCOL §4.5; what
+ * names it in the message, e.g. "--limit"): 1 = it may be sent (it fits in 32 bits, or the server reads sizes whole:
+ * capability wide-sizes); 0 = it may not: nmzc_failure_get says why as nmzc_ask's failures do (payload_too_large, the
+ * server needs a newer NeuroMZ); -1 = the server cannot be reached (or the session is on this computer). A size
+ * within 32 bits is 1 without connecting. Since 2.3.0 */
+NMZC_API int nmzc_size_fits(nmzc_ctx *ctx, const char *what, long long v);
 /* the connection is closed; the next request makes a new one, and logs in again (with the password given since) */
 NMZC_API void nmzc_disconnect(nmzc_ctx *ctx);
 

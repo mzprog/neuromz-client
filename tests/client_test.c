@@ -1812,6 +1812,197 @@ static void test_no_limits(void) {
     free(text);
 }
 
+/* sizes past 2^31 and 2^32 in options (round 5b): taken whole (not cut, not refused as past an int), and said whole
+ * in messages; nothing of that size is allocated */
+/* the layer's readers of the two answers that have a 64-bit layout (PROTOCOL 1.3, "wide": true) */
+void nmzci_read_n_keep(const unsigned char *b, size_t n, int64_t T, int wide, int64_t **out);
+int nmzci_read_parameters(nmz_net *net, const unsigned char *p, size_t n, int wide);
+
+static size_t put_le(unsigned char *p, uint64_t v, size_t w) {
+    size_t i;
+    for (i = 0; i < w; i++, v >>= 8) p[i] = (unsigned char)(v & 0xff);
+    return w;
+}
+
+/* models.parameters' bytes of layer 0's parameter 0 of net (every column, value k + 0.5), w = 4 or 8 */
+static size_t param_bytes(nmz_net *net, unsigned char *p, size_t w, int64_t keep) {
+    nmz_tensor *t = nmz_layer_param_value(nmz_net_layer(net, 0), 0);
+    size_t n = 0, k, rows = (size_t)(t->size / t->shape[t->rank - 1]);
+    int d;
+    n += put_le(p + n, 0, 4);
+    n += put_le(p + n, 0, 4);
+    n += put_le(p + n, (uint64_t)t->rank, w);
+    for (d = 0; d < t->rank; d++) n += put_le(p + n, (uint64_t)t->shape[d], w);
+    n += put_le(p + n, (uint64_t)keep, w);
+    for (k = 0; k < rows * (size_t)keep; k++) {
+        float f = (float)k + 0.5f;
+        uint32_t u;
+        memcpy(&u, &f, 4);
+        n += put_le(p + n, u, 4);
+    }
+    return n;
+}
+
+static void test_wide_layouts(void) {
+    nmz_net *net = NULL;
+    int64_t sizes[3] = {2, 4, 1}, *nk = NULL;
+    unsigned char b[4096], kb[64];
+    size_t n, cols, k, rows;
+    nmz_tensor *t;
+    int w, ok;
+    CHECK(NULL, nmz_net_create_quick(&net, 3, sizes, 1, NULL) == NMZ_OK, "a net for the readers");
+    if (!net) return;
+    t = nmz_layer_param_value(nmz_net_layer(net, 0), 0);
+    cols = (size_t)t->shape[t->rank - 1];
+    rows = (size_t)t->size / cols;
+    for (w = 4; w <= 8; w += 4) {
+        n = param_bytes(net, b, (size_t)w, (int64_t)cols);
+        memset(t->data, 0, (size_t)t->size * sizeof(float));
+        CHECK(NULL, nmzci_read_parameters(net, b, n, w == 8) == 0, "models.parameters, %s layout: read",
+              w == 8 ? "the wide (u64)" : "today's (u32)");
+        for (ok = 1, k = 0; k < rows * cols; k++) ok &= t->data[k] == (float)k + 0.5f;
+        CHECK(NULL, ok, "models.parameters, %d-byte sizes: every value in its place", w);
+        CHECK(NULL, nmzci_read_parameters(net, b, n, w == 4) == 1, "models.parameters, %d-byte sizes read as the other "
+              "layout: refused, not misread", w);
+        CHECK(NULL, nmzci_read_parameters(net, b, n - 1, w == 8) == 1, "models.parameters, %d-byte sizes, one byte short: "
+              "refused", w);
+        n = param_bytes(net, b, (size_t)w, (int64_t)cols + 1);
+        CHECK(NULL, nmzci_read_parameters(net, b, n, w == 8) == 1, "models.parameters, %d-byte sizes, more columns "
+              "kept than a row has: refused", w);
+        n = param_bytes(net, b, (size_t)w, 1); /* the first column of each row; the rest 0 */
+        CHECK(NULL, nmzci_read_parameters(net, b, n, w == 8) == 0 && t->data[0] == 0.5f &&
+                        (cols < 2 || t->data[1] == 0.0f) && t->data[cols] == 1.5f,
+              "models.parameters, %d-byte sizes, max_columns 1", w);
+    }
+    n = param_bytes(net, b, 8, (int64_t)cols);
+    put_le(b + 8 + 8, (uint64_t)1 << 32 | (uint64_t)t->shape[0], 8); /* a dimension of 2^32 + its own */
+    CHECK(NULL, nmzci_read_parameters(net, b, n, 1) == 1, "models.parameters, wide: a shape past 2^32 that is not the "
+          "model's is refused, not cut");
+    nmz_net_free(net);
+    n = 0; /* models.survival's n_keep: int32 as today, int64 with "wide" */
+    n += put_le(kb + n, (uint32_t)-1, 4);
+    n += put_le(kb + n, 5, 4);
+    n += put_le(kb + n, 2147483647u, 4);
+    nmzci_read_n_keep(kb, n, 3, 0, &nk);
+    CHECK(NULL, nk && nk[0] == -1 && nk[1] == 5 && nk[2] == 2147483647, "n_keep, int32: read with its sign");
+    free(nk);
+    nmzci_read_n_keep(kb, n, 3, 1, &nk);
+    CHECK(NULL, !nk, "n_keep, 12 bytes read as int64: none, not misread");
+    n = 0;
+    n += put_le(kb + n, (uint64_t)1 << 33, 8);
+    n += put_le(kb + n, 3000000000u, 8);
+    n += put_le(kb + n, (uint64_t)-1, 8);
+    nmzci_read_n_keep(kb, n, 3, 1, &nk);
+    CHECK(NULL, nk && nk[0] == (int64_t)1 << 33 && nk[1] == 3000000000 && nk[2] == -1, "n_keep, int64 (wide): whole");
+    free(nk);
+    nmzci_read_n_keep(kb, n, 3, 0, &nk);
+    CHECK(NULL, !nk, "n_keep, 24 bytes read as 3 int32: none, not misread");
+    nmzci_read_n_keep(NULL, 0, 3, 0, &nk);
+    CHECK(NULL, !nk, "n_keep nil: none");
+}
+
+static void test_sizes_local(void) {
+    tc t;
+    char dir[1100];
+    snprintf(dir, sizeof dir, "%s/sizes", g_dir);
+    mkdir(dir, 0700);
+    tc_init(&t, "sizes", dir, 0);
+    write_file(t.conf, "default = here\n[here]\nmode = local\n");
+    chmod(t.conf, 0600);
+    CHECK(&t, run(&t, "new 2 4 1 --seed 1") == 0, "a model");
+    CHECK(&t, run(&t, "test %s --limit 3000000000", g_xor) == 0 && has(&t.out, "Tested on ") && has(&t.out, ": 4 samples"),
+          "--limit past 2^31: every row (%s%s)", buf_s(&t.out), buf_s(&t.err));
+    CHECK(&t, run(&t, "test %s --limit 4294967297", g_xor) == 0 && has(&t.out, ": 4 samples"),
+          "--limit past 2^32 (2^32 + 1, not 1): every row (%s%s)", buf_s(&t.out), buf_s(&t.err));
+    CHECK(&t, run(&t, "trace --sample 4294967297 --data %s", g_xor) != 0 &&
+                  has(&t.err, "sample 4294967297 is out of range (1..4)"),
+          "--sample past 2^32, said whole: %s", buf_s(&t.err));
+    CHECK(&t, run(&t, "trace --sample 3000000000 --data %s", g_xor) != 0 &&
+                  has(&t.err, "sample 3000000000 is out of range (1..4)"),
+          "--sample past 2^31, said whole: %s", buf_s(&t.err));
+    CHECK(&t, run(&t, "test %s --window 5000000000 --inputs x1,x2 --targets xor", g_xor) != 0 &&
+                  has(&t.err, "no window of 5000000000 row(s) fits (4 data rows)"),
+          "--window past 2^32: taken whole, the library's message names it: %s", buf_s(&t.err));
+    CHECK(&t, run(&t, "test %s --limit 9223372036854775808", g_xor) != 0 && has(&t.err, "--limit needs a positive integer"),
+          "--limit past 2^63-1: refused: %s", buf_s(&t.err));
+    tc_free(&t);
+}
+
+/* the same against a server (round 5b): a size past 2^31-1 goes to a server that reads sizes whole (wide-sizes); an
+ * older one never gets it: the request is refused here, with the protocol's message, and the session goes on; every
+ * size within 32 bits works with both */
+static void test_sizes_server(void) {
+    server s;
+    tc t;
+    char dir[1100], tok_path[1200], conf[2400], want[400];
+    const char *tok = "client-test-sizes-token-0123456789abcdef";
+    int wide, fits;
+    nmzc_failure f;
+    memset(&s, 0, sizeof s);
+    snprintf(dir, sizeof dir, "%s/sizes-srv", g_dir);
+    mkdir(dir, 0700);
+    path_in(tok_path, sizeof tok_path, dir, "tokens.conf");
+    snprintf(conf, sizeof conf, "admin admin %s\n", tok);
+    write_file(tok_path, conf);
+    if (server_start(&s, "sizes-srv", NULL, NULL)) {
+        CHECK(NULL, 0, "the test server did not start (see %s/server.out)", s.dir);
+        server_stop(&s);
+        return;
+    }
+    tc_init(&t, "sizes, server", dir, 0);
+    snprintf(conf, sizeof conf, "default = srv\n[srv]\nhost = 127.0.0.1:%d\ntoken = %s\nsave = server\ncompress = no\n",
+             s.port, tok);
+    write_file(t.conf, conf);
+    chmod(t.conf, 0600);
+    {
+        char *argv[] = {"client_test", NULL};
+        int shell = 0;
+        CHECK(&t, nmzc_start(t.ctx, 1, argv, &shell) == 0, "a session on the server");
+    }
+    CHECK(&t, nmzc_size_fits(t.ctx, "a size", 2147483647LL) == 1 && nmzc_size_fits(t.ctx, "a size", -2147483648LL) == 1,
+          "within 32 bits: every server");
+    wide = nmzc_has(t.ctx, "wide-sizes");
+    printf("(the server %s wide-sizes)\n", wide == 1 ? "has" : "lacks");
+    CHECK(&t, run(&t, "new 2 4 1 --name sz-xor --seed 1") == 0, "new on the server");
+    CHECK(&t, run(&t, "train %s --lr 0.5 --epochs 3", g_xor) == 0, "train on it (sizes within 32 bits)");
+    CHECK(&t, run(&t, "test %s --limit 1000000000", g_xor) == 0 && has(&t.out, ": 4 samples"),
+          "--limit 10^9 (round 4a's server takes 0..10^9) goes to any server (%s%s)", buf_s(&t.out), buf_s(&t.err));
+    fits = nmzc_size_fits(t.ctx, "a dimension", 4294967297LL);
+    if (wide == 1) {
+        CHECK(&t, fits == 1, "past 2^32: fits a server with wide-sizes (%d)", fits);
+        CHECK(&t, run(&t, "test %s --limit 3000000000", g_xor) == 0 && has(&t.out, ": 4 samples"),
+              "--limit past 2^31 to a server with wide-sizes: read whole (%s%s)", buf_s(&t.out), buf_s(&t.err));
+        CHECK(&t, run(&t, "test %s --limit 4294967297", g_xor) == 0 && has(&t.out, ": 4 samples"),
+              "--limit past 2^32 too (%s%s)", buf_s(&t.out), buf_s(&t.err));
+    } else {
+        nmzc_failure_get(t.ctx, &f);
+        CHECK(&t, fits == 0 && f.failed && strstr(f.message, "a dimension of 4294967297 is past 2^31-1 (2147483647)") &&
+                      strstr(f.message, "needs a newer NeuroMZ server (2.3 or later)"),
+              "nmzc_size_fits: past 2^32 does not fit an older server (%d): %s", fits, f.failed ? f.message : "");
+        snprintf(want, sizeof want,
+                 "error: server 127.0.0.1:%d: payload_too_large: --limit of 3000000000 is past 2^31-1 (2147483647), which the "
+                 "server at 127.0.0.1:%d (",
+                 s.port, s.port);
+        CHECK(&t, run(&t, "test %s --limit 3000000000", g_xor) != 0 && has(&t.err, want) &&
+                      has(&t.err, "cannot read: it needs a newer NeuroMZ server (2.3 or later)\n") && !has(&t.out, "Tested"),
+              "--limit past 2^31 to an older server: refused before it is sent: %s", buf_s(&t.err));
+        CHECK(&t, run(&t, "test %s --limit 4294967297", g_xor) != 0 && has(&t.err, "--limit of 4294967297 is past"),
+              "past 2^32: refused whole (not as 1): %s", buf_s(&t.err));
+        CHECK(&t, run(&t, "predict --data %s --limit 3000000000", g_xor) != 0 && has(&t.err, "payload_too_large: --limit of"),
+              "predict --data (a job): refused too: %s", buf_s(&t.err));
+        CHECK(&t, run(&t, "train %s --batch 3000000000 --epochs 1", g_xor) != 0 &&
+                      has(&t.err, "payload_too_large: --batch of 3000000000 is past"),
+              "train --batch past 2^31: refused: %s", buf_s(&t.err));
+        nmzc_failure_get(t.ctx, &f);
+        CHECK(&t, f.failed && !strcmp(f.name, "payload_too_large") && f.code == NMZP_E_PAYLOAD_TOO_LARGE,
+              "the failure: payload_too_large (%s)", f.name);
+        CHECK(&t, run(&t, "test %s --limit 4", g_xor) == 0 && has(&t.out, ": 4 samples"),
+              "the session goes on: a size within 32 bits works (%s%s)", buf_s(&t.out), buf_s(&t.err));
+    }
+    tc_free(&t);
+    server_stop(&s);
+}
+
 static void test_generate_step(void) {
     tc u;
     char vocab[1200];
@@ -1878,7 +2069,10 @@ int main(int argc, char **argv) {
     test_presets_devices();
     test_no_run_object();
     test_no_limits();
+    test_sizes_local();
+    test_wide_layouts();
     if (g_server) {
+        test_sizes_server(); /* (with --server PATH of round 4a's server: the refusals; of this one: read whole) */
         test_server_tokens();
         test_server_users();
     } else

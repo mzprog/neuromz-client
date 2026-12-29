@@ -70,10 +70,10 @@ int nmzci_fetch_values(nmzci_state *st, const int *layers, int n_layers, int max
 void nmzci_device_arg(nmzci_state *st, nmzp_mw *w);
 int nmzci_fetch_caps(nmzci_state *st);
 int nmzci_need_cap(nmzci_state *st, const char *cap, const char *what);
-void nmzci_put_selection(nmzp_mw *w, const nmzci_data_opts *d);
+void nmzci_put_selection(nmzci_state *st, req *r, const nmzci_data_opts *d); /* (its sizes checked: nmzci_req_size) */
 int nmzci_selection_caps(nmzci_state *st, const nmzci_data_opts *d);
 void nmzci_keep_alive_arg(nmzci_state *st, nmzp_mw *w);
-int nmzci_predict_job(nmzci_state *st, const char *ds, const nmzci_data_opts *d, int with_targets, long limit, const char *path, follow *s);
+int nmzci_predict_job(nmzci_state *st, const char *ds, const nmzci_data_opts *d, int with_targets, int64_t limit, const char *path, follow *s);
 int nmzci_r_test(nmzci_state *st, int argc, char **argv);
 int nmzci_r_predict(nmzci_state *st, int argc, char **argv);
 int nmzci_r_generate(nmzci_state *st, int argc, char **argv);

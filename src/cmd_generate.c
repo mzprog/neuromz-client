@@ -140,11 +140,11 @@ static int gen_stop(void *user) {
     return nmzci_stopped();
 }
 
-void nmzci_gen_window_note(int window) {
+void nmzci_gen_window_note(int64_t window) {
     nmzci_json_int("window", window);
     if (!nmzci_json_enabled())
-        nmzci_eprintf("note: the text goes past the model's context window (%d positions): from there on the model sees only "
-                "the newest %d, so it may lose the thread\n",
+        nmzci_eprintf("note: the text goes past the model's context window (%" PRId64 " positions): from there on the model "
+                "sees only the newest %" PRId64 ", so it may lose the thread\n",
                 window, window / 2 > 0 ? window / 2 : 1);
     nmzci_flush(NMZC_ERR);
 }
@@ -163,7 +163,7 @@ int nmzci_gen_dest_option(nmzci_gen_dest *d, const char *opt, const char *val) {
     return 1;
 }
 
-int nmzci_gen_dest_check(const nmzci_gen_dest *d, long count) {
+int nmzci_gen_dest_check(const nmzci_gen_dest *d, int64_t count) {
     if (d->out && !*d->out) return nmzci_fail("--out needs a file name%s", "");
     if (d->run && !*d->run) return nmzci_fail("--run needs a command%s", "");
     if (d->out && count > 1 && !strstr(d->out, "{n}"))
@@ -329,11 +329,11 @@ int nmzci_gen_image_args(int argc, char **argv, const char **in, const char **ou
     return 0;
 }
 
-int nmzci_gen_diffuse_args(int argc, char **argv, const char **text, const char **out, nmz_diffuse_opts *o, long *count) {
+int nmzci_gen_diffuse_args(int argc, char **argv, const char **text, const char **out, nmz_diffuse_opts *o, int64_t *count) {
     char *owned = NULL;
     const char *val;
     double g;
-    long n;
+    int64_t n;
     int i;
     *out = NULL;
     *count = 1;
@@ -351,7 +351,8 @@ int nmzci_gen_diffuse_args(int argc, char **argv, const char **text, const char 
         if (!(val = nmzci_opt_value(argc, argv, &i))) return 1;
         if (!strcmp(a, "--out")) *out = val;
         else if (!strcmp(a, "--steps")) {
-            if (!nmzci_parse_int(val, 1, INT_MAX, &n)) return nmzci_fail("--steps needs a positive integer, got '%s'", val);
+            if (!nmzci_parse_int(val, 1, INT_MAX, &n)) /* (DDIM's steps: an int, at most the model's timesteps) */
+                return nmzci_fail("--steps needs a positive integer, got '%s'", val);
             o->steps = (int)n;
         } else if (!strcmp(a, "--guidance")) {
             if (!nmzci_parse_double(val, &g) || g < 0 || g > 100) return nmzci_fail("--guidance is 0 to 100 (1: none), got '%s'", val);
@@ -367,17 +368,19 @@ int nmzci_gen_diffuse_args(int argc, char **argv, const char **text, const char 
     return 0;
 }
 
-int nmzci_gen_write_images(const float *px, const unsigned char *const *png, const size_t *len, long count, int c, int h,
-                         int w, const char *out, const nmz_diffuse_opts *o, const char *where) {
-    long k;
+int nmzci_gen_write_images(const float *px, const unsigned char *const *png, const size_t *len, int64_t count, int64_t c,
+                         int64_t h, int64_t w, const char *out, const nmz_diffuse_opts *o, const char *where) {
+    int64_t k;
     nmzci_json_int("seed", (long long)o->seed);
     nmzci_json_begin_arr("files");
     for (k = 0; k < count; k++) {
-        char *file = fill(out, (int)k + 1, NULL);
+        char *file = fill(out, (int)k + 1, NULL); /* (count: 1..1024, --count's) */
         FILE *f = NULL;
         int bad;
         if (!file) return nmzci_fail("out of memory%s", "");
-        if (px) bad = nmzci_make_parents(file) || nmz_image_save(file, px + (size_t)k * c * h * w, c, h, w) != NMZ_OK;
+        if (px)
+            bad = nmzci_make_parents(file) ||
+                  nmz_image_save(file, px + (size_t)k * (size_t)c * (size_t)h * (size_t)w, c, h, w) != NMZ_OK;
         else bad = nmzci_make_parents(file) || !(f = nmzci_fopen(file, "wb")) || fwrite(png[k], 1, len[k], f) != len[k];
         if (f && fclose(f)) bad = 1;
         if (bad) {
@@ -385,7 +388,8 @@ int nmzci_gen_write_images(const float *px, const unsigned char *const *png, con
             free(file);
             return 1;
         }
-        nmzci_printf("Wrote %s (%dx%dx%d, seed %llu, %d steps, guidance %g)%s\n", file, c, h, w, (unsigned long long)o->seed,
+        nmzci_printf("Wrote %s (%" PRId64 "x%" PRId64 "x%" PRId64 ", seed %llu, %d steps, guidance %g)%s\n", file, c, h, w,
+               (unsigned long long)o->seed,
                o->steps, o->guidance, where);
         nmzci_json_str(NULL, file);
         free(file);
@@ -398,13 +402,16 @@ int nmzci_gen_write_images(const float *px, const unsigned char *const *png, con
 static int generate_diffusion(nmzci_state *st, int argc, char **argv) {
     nmz_diffuse_opts o;
     const char *text, *out;
-    long count;
-    int c, h, w, rc = 1;
+    int64_t count, c, h, w;
+    int rc = 1;
     float *y = NULL;
+    size_t per;
     if (nmzci_gen_diffuse_args(argc, argv, &text, &out, &o, &count)) return 1;
     nmz_net_image_output(st->net, &c, &h, &w);
-    if (!(y = malloc((size_t)count * c * h * w * sizeof *y))) return fail("out of memory%s", "");
-    if (nmz_net_diffuse(st->net, text, (int)count, &o, y) != NMZ_OK) lib_fail("generate");
+    per = (size_t)c * (size_t)h * (size_t)w; /* (the model's image: its values are in memory already) */
+    if (!(y = per <= SIZE_MAX / sizeof *y / (size_t)count ? malloc((size_t)count * per * sizeof *y) : NULL))
+        return fail("out of memory%s", "");
+    if (nmz_net_diffuse(st->net, text, count, &o, y) != NMZ_OK) lib_fail("generate");
     else rc = nmzci_gen_write_images(y, NULL, NULL, count, c, h, w, out, &o, "");
     free(y);
     return rc;
@@ -413,12 +420,14 @@ static int generate_diffusion(nmzci_state *st, int argc, char **argv) {
 /* an image-output model's generate: --image FILE in, --out FILE.png the image it gives (--seed: nothing to draw) */
 static int generate_image(nmzci_state *st, int argc, char **argv) {
     const char *in, *out;
-    int c, h, w, oc, oh, ow, resize, rc = 1;
+    int64_t c, h, w, oc, oh, ow;
+    int resize, rc = 1;
     float *x = NULL, *y = NULL;
     if (nmzci_gen_image_args(argc, argv, &in, &out, &resize)) return 1;
     nmzci_image_output_input(st->net, &c, &h, &w);
     nmz_net_image_output(st->net, &oc, &oh, &ow);
-    if (!(x = malloc((size_t)c * h * w * sizeof *x)) || !(y = malloc((size_t)oc * oh * ow * sizeof *y))) {
+    if (!(x = malloc((size_t)c * (size_t)h * (size_t)w * sizeof *x)) ||
+        !(y = malloc((size_t)oc * (size_t)oh * (size_t)ow * sizeof *y))) {
         fail("out of memory%s", "");
         goto out;
     }
@@ -434,7 +443,7 @@ static int generate_image(nmzci_state *st, int argc, char **argv) {
         fail("--out: cannot write %s", out);
         goto out;
     }
-    nmzci_printf("Wrote %s (%dx%dx%d)\n", out, oc, oh, ow);
+    nmzci_printf("Wrote %s (%" PRId64 "x%" PRId64 "x%" PRId64 ")\n", out, oc, oh, ow);
     nmzci_json_file(out);
     rc = 0;
 out:
@@ -448,7 +457,7 @@ int cmd_generate(nmzci_state *st, int argc, char **argv) {
     const nmz_vocab *v;
     const nmz_bpe *tk;
     const char *data = NULL;
-    long count = 0, n;
+    int64_t count = 0, n;
     int i, new_only = 0, made = 0, continuation = 0, rc = 0;
     long long attempts = 0; /* (up to 50 a wanted item: --count is any int) */
     double d;
@@ -519,11 +528,11 @@ int cmd_generate(nmzci_state *st, int argc, char **argv) {
             g.repetition_penalty = (float)d;
         }
         else if (!strcmp(a, "--length")) {
-            if (!nmzci_parse_int(val, 1, INT_MAX, &n)) {
+            if (!nmzci_parse_int(val, 1, INT64_MAX, &n)) {
                 rc = fail("--length needs a positive integer, got '%s'", val);
                 goto out;
             }
-            g.length = (int)n;
+            g.length = n;
         } else if (!strcmp(a, "--temperature")) {
             if (!nmzci_parse_double(val, &d) || d <= 0) {
                 rc = fail("--temperature must be > 0, got '%s'", val);
@@ -542,7 +551,7 @@ int cmd_generate(nmzci_state *st, int argc, char **argv) {
                 goto out;
             }
         } else if (!strcmp(a, "--count")) {
-            if (!nmzci_parse_int(val, 1, INT_MAX, &count)) {
+            if (!nmzci_parse_int(val, 1, INT_MAX, &count)) { /* (the library's nmz_net_generate_batch takes an int) */
                 rc = fail("--count needs a positive integer, got '%s'", val);
                 goto out;
             }
@@ -563,18 +572,18 @@ int cmd_generate(nmzci_state *st, int argc, char **argv) {
             }
             n_stops++;
         } else if (!strcmp(a, "--context")) {
-            if (!nmzci_parse_int(val, 1, INT_MAX, &n)) {
+            if (!nmzci_parse_int(val, 1, INT64_MAX, &n)) {
                 rc = fail("--context needs a positive integer, got '%s'", val);
                 goto out;
             }
-            g.context = (int)n;
+            g.context = n;
         } else {
             rc = fail("unknown option '%s' for generate (see `help generate`)", a);
             goto out;
         }
     }
     if (image_file || resize) {
-        int c, h, w;
+        int64_t c, h, w;
         if (!image_file) {
             rc = fail("--resize is for the image of --image FILE%s", "");
             goto out;
@@ -583,7 +592,7 @@ int cmd_generate(nmzci_state *st, int argc, char **argv) {
             rc = fail("--image: this model reads no image (new join( image ... + text ... ) makes one)%s", "");
             goto out;
         }
-        if (!(image = malloc((size_t)c * h * w * sizeof *image))) {
+        if (!(image = malloc((size_t)c * (size_t)h * (size_t)w * sizeof *image))) {
             rc = fail("out of memory%s", "");
             goto out;
         }
@@ -658,7 +667,7 @@ int cmd_generate(nmzci_state *st, int argc, char **argv) {
         }
         rc = nmzci_gen_dest_put(&dest, 1, continuation ? NULL : g.prime, out);
         nmzci_json_int("cached_tokens", nmz_gen_session_reused(st->gen));
-        nmzci_timing("generate: %d positions of the prime from the session's cache", nmz_gen_session_reused(st->gen));
+        nmzci_timing("generate: %" PRId64 " positions of the prime from the session's cache", nmz_gen_session_reused(st->gen));
         free(out);
         goto out;
     }

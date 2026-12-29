@@ -132,7 +132,7 @@ int nmzci_lib_fail(const char *what);               /* adds nmz_last_error()    
 int nmzci_fail_hint(const char *fmt, const char *arg, const char *hint); /* + "hint: ..." (NULL: none) */
 int nmzci_fail_file(const char *what, const char *path); /* "WHAT: no file /abs/path" */
 int nmzci_need_net(nmzci_state *st);
-int nmzci_parse_int(const char *s, long lo, long hi, long *out);
+int nmzci_parse_int(const char *s, int64_t lo, int64_t hi, int64_t *out);
 int nmzci_parse_u64(const char *s, uint64_t *out);
 /* generate's seed without --seed: a new one each run, 1..999999999 (cmd_generate.c) */
 uint64_t nmzci_gen_seed(void);
@@ -144,7 +144,7 @@ void nmzci_wipe_free(char **p); /* a secret: its bytes zeroed, freed, *p = NULL 
 #define NMZCI_S(s) ((s) ? (s) : "") /* a text that may be NULL, as "" */
 void nmzci_set_path(nmzci_state *st, const char *path);
 void nmzci_replace_net(nmzci_state *st, nmz_net *net, const char *path);
-void nmzci_print_train_config(const nmz_train_opts *o, long per_epoch);
+void nmzci_print_train_config(const nmz_train_opts *o, int64_t per_epoch);
 /* the training settings by name (the library's list): the main ones on one line, or all one per line; and --json's
  * "training" object */
 void nmzci_print_train_settings(const nmz_net *net, int all);
@@ -153,11 +153,12 @@ void nmzci_json_train_settings(const nmz_net *net);
 int nmzci_set_pairs(int argc, char **argv);
 int nmzci_train_option(int argc, char **argv, int *i, nmz_train_opts *o, unsigned *mask);
 /* seq_len: for sequence nets, time steps per sample (0 = the model's setting) */
-int nmzci_load_data(nmzci_state *st, const char *spec, int want_test, int limit, int header, int seq_len,
+int nmzci_load_data(nmzci_state *st, const char *spec, int want_test, int64_t limit, int header, int64_t seq_len,
                   nmz_dataset **out);
 /* data from tables: columns by name, windows from a series, .nmzd */
 typedef struct nmzci_data_opts {
-    int header, limit, seq_len;
+    int header;
+    int64_t limit, seq_len;
     const char *inputs, *targets;
     int windowed;
     nmz_window_opts win;
@@ -172,17 +173,17 @@ typedef struct nmzci_data_opts {
     int diffusion;       /* a server's diffusion model: its data's draws come from noise_seed too */
 } nmzci_data_opts;
 /* an image-output model's input image C x H x W: 1, or 0 */
-int nmzci_image_output_input(nmz_net *net, int *c, int *h, int *w);
+int nmzci_image_output_input(nmz_net *net, int64_t *c, int64_t *h, int64_t *w);
 /* generate's options for an image-output model: --image FILE --out FILE.png [--resize] [--seed N, no effect]; 1 = bad
  * (said) */
 int nmzci_gen_image_args(int argc, char **argv, const char **in, const char **out, int *resize);
 /* generate's options for a diffusion model: "TEXT" --out FILE.png [--steps N] [--guidance G] [--seed N] [--count N, {n}
  * in --out]; o->seed drawn when not given; 1 = bad (said) */
-int nmzci_gen_diffuse_args(int argc, char **argv, const char **text, const char **out, nmz_diffuse_opts *o, long *count);
+int nmzci_gen_diffuse_args(int argc, char **argv, const char **text, const char **out, nmz_diffuse_opts *o, int64_t *count);
 /* a diffusion model's images into --out's files, {n} the image's number: count of C x H x W in px, else PNG files'
  * bytes (a server's); where: "" or a server's note */
-int nmzci_gen_write_images(const float *px, const unsigned char *const *png, const size_t *len, long count, int c, int h,
-                         int w, const char *out, const nmz_diffuse_opts *o, const char *where);
+int nmzci_gen_write_images(const float *px, const unsigned char *const *png, const size_t *len, int64_t count, int64_t c,
+                         int64_t h, int64_t w, const char *out, const nmz_diffuse_opts *o, const char *where);
 void nmzci_print_train_head(int cancelled, int converged, int early, long epochs, long best, double loss, double target);
 int nmzci_groups_arg(const char *spec, char **out);
 /* --checkpoint-every N (epochs) or a time: 30m, 2h (minutes; 0m: none); the other one -1. 1 = bad (said) */
@@ -233,8 +234,8 @@ const char *nmzci_conf_key(int key);  /* its name in client.conf */
 #define NMZCI_REPLY_TIMEOUT_MS 600000          /* reply_timeout_ms's default: inference on a big model may take a while */
 #define nmzci_conf_cudnn_path() nmzci_conf(NMZCI_CONF_CUDNN_PATH)
 #define nmzci_conf_cuda_module() nmzci_conf(NMZCI_CONF_CUDA_MODULE)
-void nmzci_print_outputs(const float *y, int n_out, int n_cls, const char *const *cls, int ce);
-int nmzci_read_rows(const char *path, int n_in, float **out, int *n_rows);
+void nmzci_print_outputs(const float *y, int64_t n_out, int n_cls, const char *const *cls, int ce);
+int nmzci_read_rows(const char *path, int64_t n_in, float **out, int64_t *n_rows);
 void nmzci_data_defaults(nmzci_data_opts *d);
 int nmzci_data_used(const nmzci_data_opts *d);
 int nmzci_data_option(int argc, char **argv, int *i, nmzci_data_opts *d); /* 1 consumed, 0 not, -1 bad */
@@ -265,20 +266,21 @@ typedef struct nmzci_gen_dest {
     int *codes;          /* each --run's exit code (-1: none ran) */
 } nmzci_gen_dest;
 int nmzci_gen_dest_option(nmzci_gen_dest *d, const char *opt, const char *val); /* 1: --out or --run taken */
-int nmzci_gen_dest_check(const nmzci_gen_dest *d, long count);                    /* 0, or 1 with the error printed */
+int nmzci_gen_dest_check(const nmzci_gen_dest *d, int64_t count);                   /* 0, or 1 with the error printed */
 int nmzci_gen_dest_put(nmzci_gen_dest *d, int n, const char *prime, const char *text); /* 0, or 1: the file failed */
 int nmzci_gen_dest_end(nmzci_gen_dest *d); /* --json's "outputs"; 1 when a file or a --run failed */
-void nmzci_gen_window_note(int window);  /* the text goes past the model's context window (nmz_gen_window): said */
+void nmzci_gen_window_note(int64_t window);  /* the text goes past the model's context window (nmz_gen_window): said */
 void nmzci_gen_stopped(void);            /* after Ctrl-C (nmzci_ctrl_c): said (--json: "interrupted") */
 /* generation settings stored with a text model: set length N | temperature X | end TEXT */
 typedef struct nmzci_gen_set {
-    int has_length, length, has_temperature, has_end, has_chat_user, has_chat_agent;
+    int has_length, has_temperature, has_end, has_chat_user, has_chat_agent;
+    int64_t length;
     double temperature;
     const char *end, *chat_user, *chat_agent;
 } nmzci_gen_set;
 int nmzci_gen_setting(int argc, char **argv, int *i, nmzci_gen_set *gs);
-void nmzci_print_gen_settings(int length, double temperature, const char *end); /* one line, with its newline */
-void nmzci_json_gen(int length, double temperature, const char *end);
+void nmzci_print_gen_settings(int64_t length, double temperature, const char *end); /* one line, with its newline */
+void nmzci_json_gen(int64_t length, double temperature, const char *end);
 void nmzci_print_chat_format(const nmz_net *net); /* `chat user "..." agent "..."`, or how to set them; --json "chat" */
 void nmzci_print_chat_text(const char *user, const char *agent); /* the same from the prefixes (NULL: none) */
 void nmzci_print_text_line(const char *line, long long params); /* after `new text` */           /* --json: "generate": {...} */
@@ -406,8 +408,8 @@ void nmzci_wrote_file(const char *what, const char *path);       /* "trace -> t.
 void nmzci_json_file(const char *path);                          /* --json: "file", "bytes" */
 /* commands.c: a trace as one JSON object {"model", "input", "target", "forward", "loss", "backward", "update"};
  * input: x[nx] or text (sequence models: the text, ids as targets) */
-int nmzci_write_trace(const char *path, const nmz_trace_recorder *rec, const char *model, const float *x, int nx,
-                    const char *text, const float *t, int nt);
+int nmzci_write_trace(const char *path, const nmz_trace_recorder *rec, const char *model, const float *x, int64_t nx,
+                    const char *text, const float *t, int64_t nt);
 
 /* json.c: --json, one object per command */
 int nmzci_json_enabled(void);
@@ -426,7 +428,7 @@ void nmzci_json_begin_obj(const char *k);
 void nmzci_json_end_obj(void);
 void nmzci_json_begin_arr(const char *k);
 void nmzci_json_end_arr(void);
-void nmzci_json_floats(const char *k, const float *v, int n);
+void nmzci_json_floats(const char *k, const float *v, int64_t n);
 #define CLI_JSON_OFF 0
 #define CLI_JSON_ONE 1   /* --json: one object for the run */
 #define CLI_JSON_LINES 2 /* --jsonl: one line per step, as it ends */
@@ -434,7 +436,7 @@ int nmzci_json_lines(void);
 void nmzci_json_step(const char *name, int rc, const char *err_text); /* after a command (nmzci_run) */
 void nmzci_json_run_error(const char *msg, const char *hint);          /* an error outside every step */
 void nmzci_json_finish(const nmzci_state *st, int rc);                   /* the run's object (main) */
-void nmzci_json_train(const nmz_train_result *r, int files, int samples);
+void nmzci_json_train(const nmz_train_result *r, int files, int64_t samples);
 void nmzci_json_epoch(const nmz_epoch_info *e);
 char *nmzci_abspath(const char *path);                 /* malloc'd; the path itself if unresolvable */
 
@@ -458,20 +460,27 @@ int nmzci_remote_run(nmzci_state *st, int argc, char **argv, int *handled);
 int nmzci_remote_structure(nmzci_state *st, const char *name, nmz_net **out);
 /* a comparison's numbers for one model of the server ("ids": the text, n ids; layer_n from 1): its answer */
 struct nmzp_val;
-int nmzci_remote_survival(nmzci_state *st, const char *name, const int *ids, int n, int layer_n, struct nmzp_val **out);
+int nmzci_remote_survival(nmzci_state *st, const char *name, const int *ids, int64_t n, int layer_n,
+                         struct nmzp_val **out);
+/* models.survival's n_keep, b (n bytes): T int32, or T int64 when the answer says "wide": true (PROTOCOL 1.3);
+ * *out = the T numbers (malloc'd), or NULL when there are none (no bin, not T of them, no memory) */
+void nmzci_read_n_keep(const unsigned char *b, size_t n, int64_t T, int wide, int64_t **out);
+/* models.parameters' bytes (n of them) into net's structure: u32 rank, shape and columns kept, or u64 when the
+ * head says "wide": true (PROTOCOL 1.3). 0 = read, 1 = they do not fit the structure, 2 = out of memory */
+int nmzci_read_parameters(nmz_net *net, const unsigned char *p, size_t n, int wide);
 /* trace and step of a server's model: the program's sample and view choices go there; the pass and its view are
  * made there and the view's lines are printed here (seq NULL: a model of one sample). The target is t, or classes
  * (a text model's next ids, one per element of x: sent as ids, not one-hot) */
 int nmzci_remote_view(nmzci_state *st, int apply, const nmz_tensor *x, const nmz_tensor *t, const int *classes, int argc,
-                    char **argv, const nmz_explain_opts *eo, const nmz_explain_seq *seq, double *loss, long *step,
+                    char **argv, const nmz_explain_opts *eo, const nmz_explain_seq *seq, double *loss, int64_t *step,
                     char **lines, size_t *n_lines);
 /* show gates, show attention of a server's model: the statistics computed by the server (text NULL: of the
  * model's training data there, chars from character `from`, 0 = its default); dataset gets the training
  * data's name */
-int nmzci_remote_gate_stats(nmzci_state *st, const char *text, long from, long chars, nmz_gate_stats *out, int *n,
+int nmzci_remote_gate_stats(nmzci_state *st, const char *text, int64_t from, int64_t chars, nmz_gate_stats *out, int64_t *n,
                       char *dataset, size_t dn);
-int nmzci_remote_attention_stats(nmzci_state *st, const char *text, long from, long chars, int layer_n, int head_n,
-                           nmz_attn_stats *out, int **ids, int *n, char *dataset, size_t dn);
+int nmzci_remote_attention_stats(nmzci_state *st, const char *text, int64_t from, int64_t chars, int layer_n, int head_n,
+                           nmz_attn_stats *out, int **ids, int64_t *n, char *dataset, size_t dn);
 void nmzci_remote_free(nmzci_state *st);
 void nmzci_remote_texts_free(nmzci_remote *r); /* its malloc'd texts (the password wiped) */
 /* client.conf's path (NEUROMZ_CLIENT_CONFIG, else the platform's place): malloc'd, NULL = out of memory */
@@ -491,7 +500,7 @@ typedef struct nmzci_prog {
     char phase[48]; /* what the epoch is at: "training 45%", "validating 45%", "saving"; "" between epochs */
 } nmzci_prog;
 void nmzci_prog_init(nmzci_prog *p, int max_epochs, int every, int has_val, int ce, int quiet);
-void nmzci_prog_batch(nmzci_prog *p, long epoch, long batch, long n_batches);
+void nmzci_prog_batch(nmzci_prog *p, long epoch, int64_t batch, int64_t n_batches);
 /* the passes after an epoch's mini-batches: WHAT (evaluating, validating) done of total samples, or saving (total 0) */
 void nmzci_prog_phase(nmzci_prog *p, long epoch, const char *what, long long done, long long total);
 /* work that is not by epochs (a ranking's passes): what it is at, and the part F of it done (never back) */
@@ -510,7 +519,8 @@ typedef struct nmzci_train_end {
     long epochs, best;
     double loss, target, acc, vloss, vacc, secs;
     double psnr, vpsnr; /* an image output's (NaN otherwise) */
-    int batch, accumulate; /* the mini-batch and the mini-batches an update (> 1: the line says the update's samples) */
+    int64_t batch;
+    int accumulate; /* the mini-batch and the mini-batches an update (> 1: the line says the update's samples) */
     const char *val_what; /* " (FILES)", " (last 10% of the data)": --verbose's validation line (the caller's, whole;
                            * NULL = "") */
     const char *where;    /* --verbose: " (on server ...)" after a remote run (the caller's; NULL = "") */
@@ -519,17 +529,17 @@ void nmzci_print_train_summary(const nmzci_train_end *e);
 #define CLI_SAMPLE_LENGTH 200 /* train --sample: the characters of each sample, unless --sample-length says */
 #define CLI_SAMPLE_MAX 4000 /* a server's sample_length: 1 to 4000 (PROTOCOL.md, train-sample; the message says 4000) */
 /* "  AUC per output (validation): 1 0.93 2 0.71" when any is known; --json "output_auc" */
-void nmzci_warn_collapse(int bit, int a, int b, int layer, double v, int epoch); /* the collapse warnings */
+void nmzci_warn_collapse(int bit, int64_t a, int64_t b, int layer, double v, int epoch); /* the collapse warnings */
 /* the kept epoch's AUC and accuracy per output, as many outputs as it has (malloc'd, grown: they were 64 before
  * 2.0.0's round 5a, the rest dropped) */
 typedef struct nmzci_out_metrics {
     double *auc, *acc;
-    int n, cap;
+    int64_t n, cap;
 } nmzci_out_metrics;
 void nmzci_keep_output_metrics(const nmz_epoch_info *info, nmzci_out_metrics *m);
 void nmzci_out_metrics_free(nmzci_out_metrics *m);
-void nmzci_print_output_accuracy(const char *what, const char *key, const double *acc, int n);
-void nmzci_print_output_metrics(const double *auc, const double *acc, int n);
+void nmzci_print_output_accuracy(const char *what, const char *key, const double *acc, int64_t n);
+void nmzci_print_output_metrics(const double *auc, const double *acc, int64_t n);
 /* cmd_train.c: the epoch line of train (shared with remote training) */
 void nmzci_print_epoch(const nmz_epoch_info *info, int ce, int has_val, double t0);
 void nmzci_print_acc(double acc);
@@ -590,7 +600,7 @@ int nmzci_chat_piece(void *user, const char *p, size_t n); /* user: a nmzci_answ
 /* a chat session on the server (chat.open, chat.turn, chat.close): 0, or non-zero with the error printed.
  * The turn sends g's prime, length, temperature, top-k, seed, context and stops and streams the answer to a */
 int nmzci_remote_chat_open(nmzci_state *st, char **sid); /* *sid malloc'd (the server's session, whole) */
-int nmzci_remote_chat_turn(nmzci_state *st, const char *sid, const nmz_gen_opts *g, nmzci_answer *a, int *reused);
+int nmzci_remote_chat_turn(nmzci_state *st, const char *sid, const nmz_gen_opts *g, nmzci_answer *a, int64_t *reused);
 void nmzci_remote_chat_close(nmzci_state *st, const char *sid);
 int nmzci_show_gates(nmzci_state *st, int argc, char **argv);
 int nmzci_show_attention(nmzci_state *st, int argc, char **argv);

@@ -12,9 +12,9 @@
 #define need_net nmzci_need_net
 
 /* functions of commands.c shared between its files */
-int nmzci_argmax(const float *v, int n);
+int64_t nmzci_argmax(const float *v, int64_t n);
 int nmzci_parse_header_opt(const char *a, int *header);
-int nmzci_parse_limit(int argc, char **argv, int *i, int *limit);
+int nmzci_parse_limit(int argc, char **argv, int *i, int64_t *limit);
 int cmd_pack(nmzci_state *st, int argc, char **argv);
 int cmd_show(nmzci_state *st, int argc, char **argv);
 void nmzci_remember_data_source(nmzci_state *st, const char *spec);
@@ -23,6 +23,6 @@ int nmzci_device_option(int argc, char **argv, int *i, const char **out);
 int cmd_train(nmzci_state *st, int argc, char **argv);
 int cmd_test(nmzci_state *st, int argc, char **argv);
 int nmzci_predict_file(nmzci_state *st, int argc, char **argv);
-int nmzci_read_numbers(int argc, char **argv, int *i, float *out, int n, const char *what);
+int nmzci_read_numbers(int argc, char **argv, int *i, float *out, int64_t n, const char *what);
 
 #endif

@@ -16,7 +16,7 @@
 
 int nmzci_r_test(nmzci_state *st, int argc, char **argv) {
     const char *spec = NULL, *out_path = NULL;
-    long limit = 0, batch = 0;
+    int64_t limit = 0, batch = 0;
     int i, header = -1, kind, img_out;
     char ds[96];
     req r;
@@ -32,7 +32,7 @@ int nmzci_r_test(nmzci_state *st, int argc, char **argv) {
         int dr = nmzci_is_option(argv[i]) ? nmzci_data_option(argc, argv, &i, &d) : 0;
         if (dr < 0) return 1;
         if (dr) continue;
-        if (!strcmp(argv[i], "--limit") && i + 1 < argc) limit = atol(argv[++i]);
+        if (!strcmp(argv[i], "--limit") && i + 1 < argc) limit = atoll(argv[++i]); /* (64-bit: a long is 32 on Windows) */
         else if (!strcmp(argv[i], "--seed")) { /* --noise's draws */
             const char *v = nmzci_opt_value(argc, argv, &i);
             if (!v || !nmzci_parse_u64(v, &d.noise_seed)) return v ? nmzci_fail("--seed needs a whole number >= 0, got '%s'", v) : 1;
@@ -84,10 +84,11 @@ int nmzci_r_test(nmzci_state *st, int argc, char **argv) {
         return 0;
     }
     begin(&r, "models.test");
-    nmzci_put_selection(&r.w, &d);
+    nmzci_put_selection(st, &r, &d);
     nmzci_keep_alive_arg(st, &r.w);
     nmzp_mw_kstr(&r.w, "name", st->remote.model);
     nmzp_mw_kstr(&r.w, "dataset", ds);
+    nmzci_req_size(st, &r, "--limit", limit);
     if (limit > 0) nmzp_mw_kint(&r.w, "limit", limit);
     if (batch > 0) nmzp_mw_kint(&r.w, "batch", batch);
     if (header >= 0) nmzp_mw_kbool(&r.w, "header", header);
@@ -142,11 +143,11 @@ int nmzci_r_test(nmzci_state *st, int argc, char **argv) {
         nmzci_printf("\n");
         { /* several bce outputs: each one's accuracy */
             const nmzp_val *oa = nmzp_get(rp.v, "output_accuracy");
-            double *a = oa && oa->type == NMZP_ARRAY && oa->n && oa->n <= (size_t)INT_MAX ? malloc(oa->n * sizeof *a) : NULL;
+            double *a = oa && oa->type == NMZP_ARRAY && oa->n && oa->n <= SIZE_MAX / sizeof *a ? malloc(oa->n * sizeof *a) : NULL;
             size_t q;
             for (q = 0; a && q < oa->n; q++) /* (every output: 64 before) */
                 if (!nmzp_num(oa->items[q], &a[q])) a[q] = NAN;
-            if (a) nmzci_print_output_accuracy(spec, "output_accuracy", a, (int)q);
+            if (a) nmzci_print_output_accuracy(spec, "output_accuracy", a, (int64_t)q);
             free(a);
         }
         if (cm && cm->type == NMZP_ARRAY && cm->n > 1 && isfinite(acc)) { /* an older server sends one for regression too */
@@ -157,7 +158,7 @@ int nmzci_r_test(nmzci_state *st, int argc, char **argv) {
             nmzci_printf("\n");
             for (ri = 0; ri < k; ri++) {
                 char lbl[32];
-                snprintf(lbl, sizeof lbl, "%lu", (unsigned long)ri + 1);
+                snprintf(lbl, sizeof lbl, "%zu", ri + 1);
                 nmzci_printf("  %14.14s", named ? nmzp_str(cls->items[ri]) : lbl);
                 for (c = 0; c < k; c++) {
                     long long v = 0;
@@ -196,7 +197,8 @@ static int r_predict_rows(nmzci_state *st, const char *path, int ce) {
     reply info;
     float *x = NULL, *y = NULL;
     long long n_in = 0, n_out = 0;
-    int n = 0, at, rc = 1, per, requests = 0, k;
+    int64_t n = 0, at, per;
+    int rc = 1, requests = 0, k;
     const char **cls = NULL;
     int n_cls = 0;
     if (nmzci_model_info(st, &info)) return 1;
@@ -210,7 +212,7 @@ static int r_predict_rows(nmzci_state *st, const char *path, int ce) {
     nmzp_get_int(info.v, "outputs", &n_out);
     nmzci_reply_free(&info);
     if (n_in < 1 || n_out < 1) return nmzci_fail("the server did not say the model's input and output sizes%s", NULL);
-    if (nmzci_read_rows(path, (int)n_in, &x, &n)) return 1;
+    if (nmzci_read_rows(path, n_in, &x, &n)) return 1;
     if (!c || (!c->connected && nmzci_fetch_caps(st))) goto out;
     { /* a request: 4 bytes a value and some room for the map; an answer likewise */
         long long room_in = (long long)c->max_frame - 4096, room_out = (long long)c->max_frame_out - 4096 - 16LL * n_out;
@@ -223,20 +225,20 @@ static int r_predict_rows(nmzci_state *st, const char *path, int ce) {
                      "request (large-messages): use predict --data FILE (a job)%s", NULL);
             goto out;
         }
-        per = (int)p;
+        per = p;
     }
     nmzci_json_begin_arr("rows");
     for (at = 0; at < n; at += per) {
         req r;
         reply rp;
-        int b = n - at < per ? n - at : per, i;
+        int64_t b = n - at < per ? n - at : per, i;
         size_t on = 0;
         const unsigned char *ob;
         begin(&r, "models.predict");
         nmzci_keep_alive_arg(st, &r.w);
         nmzp_mw_kstr(&r.w, "name", st->remote.model);
         nmzp_mw_key(&r.w, "inputs");
-        nmzp_mw_f32(&r.w, x + (size_t)at * n_in, (size_t)b * (size_t)n_in);
+        nmzp_mw_f32(&r.w, x + (size_t)at * (size_t)n_in, (size_t)b * (size_t)n_in);
         nmzci_device_arg(st, &r.w);
         if (nmzci_remote_call(st, &r, &rp) != 0) {
             rc = nmzci_server_error(st, &rp);
@@ -248,7 +250,8 @@ static int r_predict_rows(nmzci_state *st, const char *path, int ce) {
         ob = nmzp_bin(nmzp_get(rp.v, "outputs"), &on);
         if (!cls) {
             const nmzp_val *cv = nmzp_get(rp.v, "classes");
-            if (cv && cv->type == NMZP_ARRAY && (long long)cv->n == n_out && (cls = calloc(cv->n, sizeof *cls)) != NULL) {
+            if (cv && cv->type == NMZP_ARRAY && (long long)cv->n == n_out && cv->n <= (size_t)INT_MAX && /* (classes: ints) */
+                (cls = calloc(cv->n, sizeof *cls)) != NULL) {
                 n_cls = (int)cv->n;
                 for (k = 0; k < n_cls; k++) cls[k] = nmzci_strdup(nmzp_str(cv->items[k]) ? nmzp_str(cv->items[k]) : "?");
             }
@@ -261,16 +264,16 @@ static int r_predict_rows(nmzci_state *st, const char *path, int ce) {
         }
         nmzp_f32_read(ob, (size_t)b * (size_t)n_out, y);
         for (i = 0; i < b; i++) {
-            nmzci_print_outputs(y + (size_t)i * n_out, (int)n_out, n_cls, cls, ce);
+            nmzci_print_outputs(y + (size_t)i * (size_t)n_out, n_out, n_cls, cls, ce);
             if (n_out > 1 && ce) nmzci_printf("\n");
-            nmzci_json_floats(NULL, y + (size_t)i * n_out, (int)n_out);
+            nmzci_json_floats(NULL, y + (size_t)i * (size_t)n_out, n_out);
         }
         nmzci_reply_free(&rp);
     }
     nmzci_json_end_arr();
-    nmzci_timing("predict --rows: %d rows in %d request(s) of at most %d", n, requests, per);
+    nmzci_timing("predict --rows: %" PRId64 " rows in %d request(s) of at most %" PRId64, n, requests, per);
     if (nmzci_verbose() && !st->remote.shown_where)
-        nmzci_printf("(computed on %s: %d rows in %d request(s))\n", nmzci_remote_where(st), n, requests);
+        nmzci_printf("(computed on %s: %" PRId64 " rows in %d request(s))\n", nmzci_remote_where(st), n, requests);
     st->remote.shown_where = 1;
     rc = 0;
 out:
@@ -286,7 +289,7 @@ int nmzci_r_predict(nmzci_state *st, int argc, char **argv) {
     req r;
     reply info, rp;
     const char *data = NULL;
-    long sample = 0;
+    int64_t sample = 0;
     int i, seq, ce;
     if (!nmzci_need_model(st) || nmzci_model_info(st, &info)) return 1;
     seq = nmzci_is_sequence(&info);
@@ -295,7 +298,7 @@ int nmzci_r_predict(nmzci_state *st, int argc, char **argv) {
     if (seq) return nmzci_fail("predict takes numbers; for a text model use `generate` (or `trace --text`)%s", NULL);
     if (argc == 3 && !strcmp(argv[1], "--rows")) return r_predict_rows(st, argv[2], ce);
     for (i = 1; i < argc; i++) {
-        if (!strcmp(argv[i], "--sample") && i + 1 < argc) sample = atol(argv[++i]);
+        if (!strcmp(argv[i], "--sample") && i + 1 < argc) sample = atoll(argv[++i]);
         else if (!strcmp(argv[i], "--data") && i + 1 < argc) data = argv[++i];
     }
     if (sample <= 0) {
@@ -303,7 +306,7 @@ int nmzci_r_predict(nmzci_state *st, int argc, char **argv) {
         for (i = 1; i < argc; i++) batch |= !strcmp(argv[i], "--data") || !strcmp(argv[i], "--out");
         if (batch) { /* every row of a file: a predict job, the rows downloaded */
             const char *out_path = NULL;
-            long limit = 0;
+            int64_t limit = 0;
             char ds[96];
             follow s;
             double t0 = nmzci_now();
@@ -316,7 +319,7 @@ int nmzci_r_predict(nmzci_state *st, int argc, char **argv) {
                 if (dr) continue;
                 if (!strcmp(argv[i], "--data") && i + 1 < argc) i++;
                 else if (!strcmp(argv[i], "--out") && i + 1 < argc) out_path = argv[++i];
-                else if (!strcmp(argv[i], "--limit") && i + 1 < argc) limit = atol(argv[++i]);
+                else if (!strcmp(argv[i], "--limit") && i + 1 < argc) limit = atoll(argv[++i]);
                 else if (!strcmp(argv[i], "--header") || !strcmp(argv[i], "--no-header")) d.header = !strcmp(argv[i], "--header");
                 else return nmzci_fail("unknown argument '%s' for predict --data", argv[i]);
             }
@@ -352,6 +355,7 @@ int nmzci_r_predict(nmzci_state *st, int argc, char **argv) {
             return 1;
         }
         nmzp_mw_kstr(&r.w, "dataset", ds);
+        nmzci_req_size(st, &r, "--sample", sample - 1);
         nmzp_mw_kint(&r.w, "sample", sample - 1); /* the program counts from 1, the protocol from 0 */
     } else {
         nmzp_mw_key(&r.w, "inputs");
@@ -392,10 +396,10 @@ int nmzci_r_predict(nmzci_state *st, int argc, char **argv) {
             else nmzci_printf("  %s", nmzci_fmt_output(y[k])); /* as locally */
         }
         nmzci_printf("\n");
-        if (y) nmzci_json_floats("outputs", y, (int)n);
+        if (y) nmzci_json_floats("outputs", y, (int64_t)n);
         if (n > 1 && ce) {
             if (named) nmzci_printf("predicted class: %s (%.1f%%)", nmzp_str(cls->items[best]), 100.0 * y[best]);
-            else nmzci_printf("predicted class: %lu (%.1f%%)", (unsigned long)best + 1, 100.0 * y[best]);
+            else nmzci_printf("predicted class: %zu (%.1f%%)", best + 1, 100.0 * y[best]);
             if (t && named) {
                 size_t tc = 0;
                 for (k = 1; k < n; k++)
@@ -424,7 +428,7 @@ typedef struct {
 
 static void r_stream_begin(r_stream *s) {
     long long window = 0;
-    if (nmzp_get_int(*s->head, "window", &window) && window > 0) nmzci_gen_window_note((int)window);
+    if (nmzp_get_int(*s->head, "window", &window) && window > 0) nmzci_gen_window_note(window);
     if (s->prime) {
         nmzci_put_text(s->prime, strlen(s->prime));
         nmzci_sbuf_put(&s->text, s->prime, strlen(s->prime));
@@ -506,7 +510,7 @@ static int r_generate_diffusion(nmzci_state *st, int argc, char **argv, const re
     const nmzp_val *sh = nmzp_get(info->v, "image_output"), *imgs;
     const char *text, *out;
     nmz_diffuse_opts o;
-    long count;
+    int64_t count;
     long long c = 0, h = 0, w = 0;
     int rc;
     req r;
@@ -530,7 +534,7 @@ static int r_generate_diffusion(nmzci_state *st, int argc, char **argv, const re
     nmzp_int(nmzp_at(sh, 1), &h);
     nmzp_int(nmzp_at(sh, 2), &w);
     imgs = nmzp_get(rp.v, "images");
-    if (!imgs || imgs->type != NMZP_ARRAY || (long)imgs->n != count) {
+    if (!imgs || imgs->type != NMZP_ARRAY || (int64_t)imgs->n != count) {
         rc = nmzci_fail("the server sent no images%s", "");
     } else {
         const unsigned char **png = calloc(imgs->n + 1, sizeof *png); /* (every image: they were 1024 at most) */
@@ -538,7 +542,9 @@ static int r_generate_diffusion(nmzci_state *st, int argc, char **argv, const re
         rc = !png || !len ? nmzci_fail("out of memory%s", "") : 0;
         for (k = 0; k < imgs->n && !rc; k++)
             if (!(png[k] = nmzp_bin(imgs->items[k], &len[k]))) rc = nmzci_fail("the server sent no images%s", "");
-        if (!rc) rc = nmzci_gen_write_images(NULL, png, len, count, (int)c, (int)h, (int)w, out, &o, nmzci_remote_on(st, nmzp_get_str(rp.v, "device")));
+        if (!rc)
+            rc = nmzci_gen_write_images(NULL, png, len, count, c, h, w, out, &o,
+                                        nmzci_remote_on(st, nmzp_get_str(rp.v, "device")));
         free((void *)png);
         free(len);
     }
@@ -677,6 +683,8 @@ again:
                 nmzci_fail("'%s' is not a number", argv[i]);
                 goto fail;
             }
+            if (map[k].kind == 1 && (!strcmp(map[k].key, "length") || !strcmp(map[k].key, "context")))
+                nmzci_req_size(st, &r, map[k].flag, d >= 9.2e18 ? INT64_MAX : d <= -9.2e18 ? INT64_MIN : (long long)d);
             if (map[k].kind == 1 && d == (double)(long long)d) nmzp_mw_kint(&r.w, map[k].key, (long long)d);
             else nmzp_mw_kfloat(&r.w, map[k].key, d);
         }
@@ -704,6 +712,11 @@ again:
         rs.prime = continuation ? NULL : prime;
         memset(&rp, 0, sizeof rp);
         memset(&e, 0, sizeof e); /* no client: e is what rp.e reports below (as remote_call) */
+        if (nmzci_req_refused(st, &r, &rp)) { /* a size the server cannot read: not sent */
+            k = nmzci_server_error(st, &rp);
+            nmzci_reply_free(&rp);
+            goto done_rc;
+        }
         if (!c) nmzp_error_say(&e, "%s", st->remote.no_login ? "" : "out of memory");
         rc2 = c ? nmzp_call_download(c, &r.b, &head, r_piece, &rs, &e) : -1;
         nmzp_buf_free(&r.b);
@@ -748,14 +761,14 @@ again:
         const char *kind = nmzp_get_str(rp.v, "kind");
         long long window = 0;
         size_t n;
-        if (nmzp_get_int(rp.v, "window", &window) && window > 0) nmzci_gen_window_note((int)window);
+        if (nmzp_get_int(rp.v, "window", &window) && window > 0) nmzci_gen_window_note(window);
         if (kind && !strcmp(kind, "items")) {
             const nmzp_val *it = nmzp_get(rp.v, "items");
             for (n = 0; it && n < it->n; n++) {
                 int known = 0;
                 const char *t = nmzp_get_str(it->items[n], "text") ? nmzp_get_str(it->items[n], "text") : "";
                 nmzp_get_bool(it->items[n], "known", &known);
-                if (!dest.out) nmzci_printf("  %2lu. %s%s\n", (unsigned long)n + 1, t, known ? "   (in the training data)" : "");
+                if (!dest.out) nmzci_printf("  %2zu. %s%s\n", n + 1, t, known ? "   (in the training data)" : "");
                 size_t pl = continuation && prime && !strncmp(t, prime, strlen(prime)) ? strlen(prime) : 0;
                 /* the item as the server gives it, the prime first (--continuation: what follows it) */
                 if (nmzci_gen_dest_put(&dest, (int)n + 1, NULL, t + pl)) break;
@@ -811,7 +824,7 @@ fail:
 
 /* one sample's outputs, computed on the server: `show sample N` of a server's model, whose structure alone is
  * here. 0 = ok (y holds n_out values) */
-int nmzci_remote_predict_one(nmzci_state *st, const float *x, int n_in, float *y, int n_out) {
+int nmzci_remote_predict_one(nmzci_state *st, const float *x, int64_t n_in, float *y, int64_t n_out) {
     req r;
     reply rp;
     size_t on = 0;
@@ -841,8 +854,8 @@ int nmzci_remote_predict_one(nmzci_state *st, const float *x, int n_in, float *y
  * (text NULL: chars from character `from` of the model's training data, the dataset its job trained on, 0 = the
  * server's default) and answers the numbers; they fill the library's structs, so the views print as they do
  * for a model here. *n: the characters; dataset: the training data's name ("" for a text) */
-static int inspect_call(nmzci_state *st, const char *op, const char *text, long from, long chars, int layer_n,
-                        int head_n, reply *rp, int *n, char *dataset, size_t dn) {
+static int inspect_call(nmzci_state *st, const char *op, const char *text, int64_t from, int64_t chars, int layer_n,
+                        int head_n, reply *rp, int64_t *n, char *dataset, size_t dn) {
     req r;
     long long c = 0;
     if (nmzci_need_cap(st, "model-inspect", op[7] == 'g' ? "show gates" : "show attention")) return 1;
@@ -852,6 +865,8 @@ static int inspect_call(nmzci_state *st, const char *op, const char *text, long 
     if (text) {
         nmzp_mw_kstr(&r.w, "text", text);
     } else {
+        nmzci_req_size(st, &r, "--from", from);
+        nmzci_req_size(st, &r, "--chars", chars);
         if (from) nmzp_mw_kint(&r.w, "from", from);
         if (chars) nmzp_mw_kint(&r.w, "chars", chars);
     }
@@ -864,7 +879,7 @@ static int inspect_call(nmzci_state *st, const char *op, const char *text, long 
         return rc ? rc : 1;
     }
     if (!nmzp_get_int(rp->v, "characters", &c)) nmzp_get_int(rp->v, "tokens", &c); /* the text's length in its units */
-    *n = (int)c;
+    *n = c;
     snprintf(dataset, dn, "%s", nmzp_get_str(rp->v, "dataset") ? nmzp_get_str(rp->v, "dataset") : "");
     return 0;
 }
@@ -878,7 +893,7 @@ static int doubles(const nmzp_val *a, size_t n, double **out) {
     return 0;
 }
 
-int nmzci_remote_gate_stats(nmzci_state *st, const char *text, long from, long chars, nmz_gate_stats *out, int *n,
+int nmzci_remote_gate_stats(nmzci_state *st, const char *text, int64_t from, int64_t chars, nmz_gate_stats *out, int64_t *n,
                       char *dataset, size_t dn) {
     reply rp;
     const nmzp_val *ls;
@@ -898,16 +913,16 @@ int nmzci_remote_gate_stats(nmzci_state *st, const char *text, long from, long c
         nmzp_get_bool(l, "lstm", &lstm);
         a->lstm = lstm;
         nmzp_get_int(l, "units", &v);
-        a->units = (int)v;
+        a->units = v;
         nmzp_get_int(l, "steps", &v);
-        a->steps = (long)v;
+        a->steps = v;
         bad = a->units < 1 || doubles(nmzp_get(l, "sums"), (size_t)4 * (size_t)a->units, &a->unit_sum) || !h ||
               h->type != NMZP_ARRAY || h->n != 4;
         for (k = 0; !bad && k < 4; k++)
             for (b = 0; b < 4; b++) {
                 long long x = 0;
                 nmzp_int(nmzp_at(h->items[k], (size_t)b), &x);
-                a->hist[k][b] = (long)x;
+                a->hist[k][b] = x;
             }
     }
     nmzci_reply_free(&rp);
@@ -918,8 +933,8 @@ int nmzci_remote_gate_stats(nmzci_state *st, const char *text, long from, long c
     return 0;
 }
 
-int nmzci_remote_attention_stats(nmzci_state *st, const char *text, long from, long chars, int layer_n, int head_n,
-                           nmz_attn_stats *out, int **ids, int *n, char *dataset, size_t dn) {
+int nmzci_remote_attention_stats(nmzci_state *st, const char *text, int64_t from, int64_t chars, int layer_n, int head_n,
+                           nmz_attn_stats *out, int **ids, int64_t *n, char *dataset, size_t dn) {
     reply rp;
     const nmzp_val *ls, *iv;
     const unsigned char *wb;
@@ -930,12 +945,12 @@ int nmzci_remote_attention_stats(nmzci_state *st, const char *text, long from, l
     *ids = NULL;
     if (inspect_call(st, "models.attention", text, from, chars, layer_n, head_n, &rp, n, dataset, dn)) return 1;
     nmzp_get_int(rp.v, "window", &v);
-    out->window = (int)v;
+    out->window = v;
     nmzp_get_int(rp.v, "heads", &v);
     out->heads = (int)v;
     iv = nmzp_get(rp.v, "ids");
     ls = nmzp_get(rp.v, "layers");
-    out->T = iv && iv->type == NMZP_ARRAY ? (int)iv->n : 0;
+    out->T = iv && iv->type == NMZP_ARRAY ? (int64_t)iv->n : 0;
     if (!out->T || !ls || ls->type != NMZP_ARRAY || !(*ids = calloc((size_t)out->T, sizeof **ids)) ||
         !(out->layers = calloc(ls->n ? ls->n : 1, sizeof *out->layers)))
         bad = 1;
@@ -958,7 +973,7 @@ int nmzci_remote_attention_stats(nmzci_state *st, const char *text, long from, l
         nmzp_get_int(l, "heads", &v);
         a->heads = (int)v;
         nmzp_get_int(l, "queries", &v);
-        a->queries = (long)v;
+        a->queries = v;
         hp = (size_t)(a->heads > 0 ? a->heads : 0) * NMZ_ATTN_PATTERNS;
         bad = a->heads < 1 || doubles(nmzp_get(l, "mass"), hp, &a->mass) || doubles(nmzp_get(l, "base"), hp, &a->base) ||
               doubles(nmzp_get(l, "entropy"), (size_t)a->heads, &a->entropy) ||

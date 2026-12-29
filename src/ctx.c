@@ -589,7 +589,7 @@ static int start(nmzc_ctx *c, int argc, char **argv, int *shell) {
     }
     { /* compressed uploads: --no-compress, else client.conf's compress (yes/no) and compress_level (1..19) */
         const char *cz = nmzci_conf_compress(), *lv = nmzci_conf_compress_level();
-        long level = NMZP_ZSTD_LEVEL;
+        int64_t level = NMZP_ZSTD_LEVEL;
         st->remote.compress = 1;
         if (cz[0] && !strcmp(cz, "no")) st->remote.compress = 0;
         else if (cz[0] && strcmp(cz, "yes")) return early_fail("client.conf: compress is yes or no, not '%s'", cz);
@@ -600,7 +600,7 @@ static int start(nmzc_ctx *c, int argc, char **argv, int *shell) {
     }
     { /* how long a server's answer is waited for: client.conf's reply_timeout_ms */
         const char *to = nmzci_conf_reply_timeout();
-        long ms = CX->reply_timeout_default_ms ? CX->reply_timeout_default_ms : NMZCI_REPLY_TIMEOUT_MS;
+        int64_t ms = CX->reply_timeout_default_ms ? CX->reply_timeout_default_ms : NMZCI_REPLY_TIMEOUT_MS;
         if (to[0] && !nmzci_parse_int(to, 1, INT_MAX, &ms))
             return early_fail("client.conf: reply_timeout_ms is a whole number of milliseconds, 1 or more, not '%s'", to);
         st->remote.reply_timeout_ms = (int)ms;

@@ -237,8 +237,8 @@ void nmzci_json_end_arr(void) {
     if (CX->jdepth > 0) CX->jdepth--;
 }
 
-void nmzci_json_floats(const char *k, const float *v, int n) {
-    int i;
+void nmzci_json_floats(const char *k, const float *v, int64_t n) {
+    int64_t i;
     nmzci_json_begin_arr(k);
     for (i = 0; i < n; i++) nmzci_json_float(NULL, v[i]);
     nmzci_json_end_arr();
@@ -541,7 +541,7 @@ char *nmzci_json_stopped_object(const nmzci_state *st, int lines, const char *me
 }
 
 /* the training result (local and remote) */
-void nmzci_json_train(const nmz_train_result *r, int files, int samples) {
+void nmzci_json_train(const nmz_train_result *r, int files, int64_t samples) {
     nmzci_json_int("files", files);
     nmzci_json_int("samples", samples);
     nmzci_json_int("epochs", r->epochs);
@@ -580,7 +580,7 @@ void nmzci_json_epoch(const nmz_epoch_info *e) {
     nmzci_json_bool("improved", e->improved);
     if (e->measured_in_training) nmzci_json_bool("measured_in_training", 1); /* (2.3.0) */
     if (e->val_auc && e->n_val_auc > 0) { /* the epoch's AUC per bce output */
-        int k;
+        int64_t k;
         nmzci_json_begin_arr("val_auc");
         for (k = 0; k < e->n_val_auc; k++) nmzci_json_num(NULL, e->val_auc[k]);
         nmzci_json_end_arr();
