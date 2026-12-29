@@ -3,6 +3,7 @@
 #include "ctx.h"
 #include "remote.h"
 
+#include <limits.h>
 #include <math.h>
 #include <signal.h>
 #include <stdlib.h>
@@ -474,7 +475,7 @@ static int show_importance(nmzci_state *st, int argc, char **argv) {
             if (!nmzci_parse_limit(argc, argv, &i, &io.limit)) return 1;
         } else if (!strcmp(argv[i], "--sample")) { /* rows at random */
             if (!(v = nmzci_opt_value(argc, argv, &i))) return 1;
-            if (!nmzci_parse_int(v, 2, 2000000000L, &n)) return fail("--sample needs 2 or more rows, got '%s'", v);
+            if (!nmzci_parse_int(v, 2, INT_MAX, &n)) return fail("--sample needs 2 or more rows, got '%s'", v);
             io.sample = (int)n;
         } else if (nmzci_parse_header_opt(argv[i], &d.header)) {
             continue;
@@ -531,7 +532,7 @@ out:
 /* pack FILE [--out OUT.nmzd] [--header|--no-header] [--f64-columns SPEC|auto|digits]: a CSV as .nmzd */
 int cmd_pack(nmzci_state *st, int argc, char **argv) {
     const char *in = NULL, *out = NULL, *f64 = NULL;
-    char def[1100];
+    char *def = NULL; /* (the default name, whole: it was def[1100]) */
     int i, header = -1, c, n64 = 0;
     nmz_table *t = NULL;
     nmz_table_opts to = nmz_table_defaults();
@@ -560,12 +561,16 @@ int cmd_pack(nmzci_state *st, int argc, char **argv) {
     if (!out) {
         const char *dot = strrchr(in, '.'), *slash = strrchr(in, '/');
         size_t n = dot && (!slash || dot > slash) ? (size_t)(dot - in) : strlen(in);
-        snprintf(def, sizeof def, "%.*s.nmzd", (int)(n < 1000 ? n : 1000), in);
+        if (!(def = nmzci_aprintf("%.*s.nmzd", (int)(n < INT_MAX ? n : INT_MAX), in))) return fail("out of memory%s", "");
         out = def;
     }
-    if (nmz_table_load(&t, in, &to) != NMZ_OK) return lib_fail("cannot read data");
+    if (nmz_table_load(&t, in, &to) != NMZ_OK) {
+        free(def);
+        return lib_fail("cannot read data");
+    }
     if (nmz_table_save_nmzd_f64(t, header, f64, out) != NMZ_OK) {
         nmz_table_free(t);
+        free(def);
         return lib_fail("pack");
     }
     if (f64 && (!strcmp(f64, "auto") || !strcmp(f64, "digits")) && nmzci_verbose()) { /* why, column by column */
@@ -592,7 +597,10 @@ int cmd_pack(nmzci_state *st, int argc, char **argv) {
         b = ftell(f);
         fclose(f);
     }
-    if (nmz_table_load(&t, out, NULL) != NMZ_OK) return lib_fail("reading the packed file back");
+    if (nmz_table_load(&t, out, NULL) != NMZ_OK) {
+        free(def);
+        return lib_fail("reading the packed file back");
+    }
     for (c = 0; c < nmz_table_cols(t); c++) n64 += nmz_table_col_f64(t, c);
     if (!nmzci_verbose()) { /* one line; the columns and sizes with --verbose */
         nmzci_wrote_file("pack", out);
@@ -631,6 +639,7 @@ json:
     nmzci_json_end_arr();
     nmzci_json_int("version", n64 ? 2 : 1);
     nmz_table_free(t);
+    free(def);
     return 0;
 }
 
@@ -724,7 +733,7 @@ int cmd_show(nmzci_state *st, int argc, char **argv) {
     long sample = 0;
     const char *data = "mnist:test", *csv = NULL;
     nmzci_data_opts dop;
-    char desc[160];
+    char *desc;
     nmz_norm norm;
     if (argc > 1 && !strcmp(argv[1], "storage")) /* show storage */
         return fail("`show storage` is a server's: what you keep there against your quota (--profile SERVER)%s", "");
@@ -753,7 +762,7 @@ int cmd_show(nmzci_state *st, int argc, char **argv) {
         else if (!strcmp(argv[i], "vocab"))
             filters = 2;
         else if (!strcmp(argv[i], "sample")) {
-            if (i + 1 >= argc || !nmzci_parse_int(argv[i + 1], 1, 1000000000L, &sample))
+            if (i + 1 >= argc || !nmzci_parse_int(argv[i + 1], 1, INT_MAX, &sample))
                 return fail("usage: show sample N [--data mnist:test|FILE]%s", NULL);
             i++;
         } else if (!strcmp(argv[i], "--data")) {
@@ -851,8 +860,9 @@ int cmd_show(nmzci_state *st, int argc, char **argv) {
                 nmzci_printf("  tokenizer    byte-level BPE, %d tokens (%d merges)%s\n", nmz_bpe_size(bp), nmz_bpe_merge_count(bp), rule);
             }
             { /* the line `new text` writes, and the generation settings stored with the model */
-                char line[512];
-                if (nmz_net_text_line(st->net, line, sizeof line) > 0) nmzci_printf("  layers       %s\n", line);
+                char *line = nmzci_net_text_line(st->net); /* (whole: 1,002 blocks too; it was line[512]) */
+                if (line && line[0]) nmzci_printf("  layers       %s\n", line);
+                free(line);
                 if (diffusion) {
                     nmz_diffuse_opts g = nmz_diffuse_defaults();
                     nmzci_printf("  diffusion    %d timesteps, cosine schedule, predicts the noise; text dropped in %g%% of training rows\n",
@@ -886,16 +896,17 @@ int cmd_show(nmzci_state *st, int argc, char **argv) {
         nmz_layer *l = nmz_net_layer(st->net, i);
         size_t count = 0;
         for (j = 0; j < nmz_layer_param_count(l); j++) count += nmz_layer_param_value(l, j)->size;
-        nmz_layer_describe(l, desc, sizeof desc);
+        desc = nmzci_layer_text(l); /* (whole: it was desc[160]) */
         if (count)
-            nmzci_printf("  [layer %d]  %-58s %zu params\n", i, desc, count);
+            nmzci_printf("  [layer %d]  %-58s %zu params\n", i, desc ? desc : "?", count);
         else
-            nmzci_printf("  [layer %d]  %s\n", i, desc);
+            nmzci_printf("  [layer %d]  %s\n", i, desc ? desc : "?");
         nmzci_json_begin_obj(NULL);
         nmzci_json_str("type", nmz_layer_type(l));
-        nmzci_json_str("description", desc);
+        nmzci_json_str("description", desc ? desc : "?");
         nmzci_json_int("params", (long long)count);
         nmzci_json_end_obj();
+        free(desc);
     }
     nmzci_json_end_arr();
     nmzci_json_str("loss", nmz_loss_name(nmz_net_loss_kind(st->net)));

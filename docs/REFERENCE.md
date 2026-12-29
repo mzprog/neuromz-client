@@ -21,7 +21,8 @@ outside it. Strings are UTF-8.
 | `event(user, ev)` | progress, stoppable work, a command's result (below) |
 | `stop(user)` | polled by long work between its pieces (epochs, tokens, a file's parts): non-zero asks it to stop, as `nmzc_request_stop`; a wait for the server (a job followed or waited for) is broken off only by `nmzc_request_stop`, from another thread |
 | `read_line(user)` | the next line of input (`chat`, `predict --rows -`): malloc'd, no newline; NULL at its end |
-| `read_secret(user, prompt, out, n)` | a password (signing in on a terminal, `--password-stdin`, `user passwd`): 0 when `out` has it |
+| `read_password(user, prompt)` | a password (signing in on a terminal, `--password-stdin`, `user passwd`), whole: malloc'd, the layer wipes and frees it; NULL = none. Used before `read_secret` when set |
+| `read_secret(user, prompt, out, n)` | the same into a buffer of 512 bytes (programs of before `read_password`): 0 when `out` has it |
 | `getenv(user, name)` | the environment the commands see (`NEUROMZ_CLIENT_CONFIG`, `HOME`, a profile's `password_env`, ...); NULL = not set. Without it: the process's environment |
 | `connect(user, host, port)` | asked before every connection to a server (the profile's, or `--host`'s): 0 lets it be made; else the command fails with "the connection is refused by PROGRAM". A program's tests refuse every server they did not start |
 
@@ -69,7 +70,7 @@ wrong, 130 stopped while following a server's job (the job goes on).
 |---|---|
 | `const char *nmzc_result(ctx)` | the last command's result, the JSON object of the program's `--json` step (`{"step": "train", "ok": true, ...}`, `error`, `notes`); in text mode too. Valid until the next command |
 | `const char *nmzc_result_text(ctx, stream)` | under `--json`/`--jsonl`, the last command's text, which is kept and not written |
-| `void nmzc_failure_get(ctx, &f)` | why the last command failed, in parts: `failed`, `message` (its first error, without `error: `), and when a server answered (`reached`) its `code`, `name`, `server_message`, the `job` it is about and `retry_after_s` (a locked login) |
+| `void nmzc_failure_get(ctx, &f)` | why the last command failed, in parts: `failed`, `message` (its first error, without `error: `), and when a server answered (`reached`) its `code`, `name`, `server_message`, the `job` it is about and `retry_after_s` (a locked login). `message` and `server_message` are whole texts of the context's (never NULL), valid until its next command |
 | `char *nmzc_run_json(ctx, rc)` | the run's whole object so far, as `--json` writes it at the end (malloc'd) |
 | `void nmzc_session_get(ctx, &s)` | the session: `remote`, `host`, `port`, `model` (on the server), `file`, `has_model`, `unsaved` (local), `json`, `interactive`, `echo`, `marker`, `quit`, `server_line` |
 
@@ -127,7 +128,7 @@ what went wrong in `nmzc_failure_get`, as a command says it, and writes nothing.
 |---|---|
 | `nmzc_profile_read(ctx, name, &p, message, n, &line)` | a profile as `--profile NAME` reads it (NULL: the default), with its mistake and its line |
 | `nmzc_profile_read_text(ctx, path, text, name, ...)`, `nmzc_profile_password(ctx, &p, ...)` | the same of a text not yet saved; a profile's password, from where the commands take it |
-| `nmzc_conf_line_next(&l)` | `client.conf`'s next line, as the commands read it: a key, a section, other, or a broken one with its problem |
+| `nmzc_conf_line_next(&l)` | `client.conf`'s next line, whole, as the commands read it: a key, a section, other, or a broken one with its problem; `nmzc_conf_line_free(&l)` for a reader that stops before the end |
 | `nmzc_ask(ctx, request, n, &answer)` | a request on the session's connection (connected, greeted and signed in as a command is); 1 = the server refused it (`nmzc_failure`'s `code` and `server_message`, its own words) |
 | `nmzc_ask_download(ctx, request, n, &head, write, user)` | the same of a download: `*head` (the first map) is there before the first `write`; free it, also after a failure |
 | `nmzc_has(ctx, capability)`, `nmzc_disconnect(ctx)`, `nmzc_link_get(ctx, &l)` | a capability of the server; the connection closed (the next request makes it anew); the connection's state |

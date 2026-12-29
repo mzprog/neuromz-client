@@ -2,6 +2,7 @@
 #include "client.h"
 #include "ctx.h"
 
+#include <limits.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -64,7 +65,7 @@ int nmzci_r_test(nmzci_state *st, int argc, char **argv) {
         long long rows = 0;
         int rc = nmzci_predict_job(st, ds, &d, 1, limit, out_path ? out_path : "-", &s);
         if (rc || s.detached) {
-            nmzp_buf_free(&s.result);
+            nmzci_follow_free(&s);
             return rc;
         }
         if (s.result.len) res = nmzp_decode(s.result.data, s.result.len, NULL, 0);
@@ -79,7 +80,7 @@ int nmzci_r_test(nmzci_state *st, int argc, char **argv) {
         nmzci_json_num("loss", loss);
         nmzci_json_num("accuracy", acc);
         nmzp_val_free(res);
-        nmzp_buf_free(&s.result);
+        nmzci_follow_free(&s);
         return 0;
     }
     begin(&r, "models.test");
@@ -141,11 +142,12 @@ int nmzci_r_test(nmzci_state *st, int argc, char **argv) {
         nmzci_printf("\n");
         { /* several bce outputs: each one's accuracy */
             const nmzp_val *oa = nmzp_get(rp.v, "output_accuracy");
-            double a[64];
+            double *a = oa && oa->type == NMZP_ARRAY && oa->n && oa->n <= (size_t)INT_MAX ? malloc(oa->n * sizeof *a) : NULL;
             size_t q;
-            for (q = 0; oa && oa->type == NMZP_ARRAY && q < oa->n && q < 64; q++)
+            for (q = 0; a && q < oa->n; q++) /* (every output: 64 before) */
                 if (!nmzp_num(oa->items[q], &a[q])) a[q] = NAN;
-            if (oa && oa->type == NMZP_ARRAY) nmzci_print_output_accuracy(spec, "output_accuracy", a, (int)q);
+            if (a) nmzci_print_output_accuracy(spec, "output_accuracy", a, (int)q);
+            free(a);
         }
         if (cm && cm->type == NMZP_ARRAY && cm->n > 1 && isfinite(acc)) { /* an older server sends one for regression too */
             size_t ri, c, k = cm->n;
@@ -336,7 +338,7 @@ int nmzci_r_predict(nmzci_state *st, int argc, char **argv) {
                 nmzci_json_int("rows", rows);
                 nmzp_val_free(res);
             }
-            nmzp_buf_free(&s.result);
+            nmzci_follow_free(&s);
             return rc;
         }
     }
@@ -531,11 +533,14 @@ static int r_generate_diffusion(nmzci_state *st, int argc, char **argv, const re
     if (!imgs || imgs->type != NMZP_ARRAY || (long)imgs->n != count) {
         rc = nmzci_fail("the server sent no images%s", "");
     } else {
-        const unsigned char *png[1024];
-        size_t len[1024], k;
-        for (k = 0, rc = 0; k < imgs->n && !rc; k++)
+        const unsigned char **png = calloc(imgs->n + 1, sizeof *png); /* (every image: they were 1024 at most) */
+        size_t *len = calloc(imgs->n + 1, sizeof *len), k;
+        rc = !png || !len ? nmzci_fail("out of memory%s", "") : 0;
+        for (k = 0; k < imgs->n && !rc; k++)
             if (!(png[k] = nmzp_bin(imgs->items[k], &len[k]))) rc = nmzci_fail("the server sent no images%s", "");
         if (!rc) rc = nmzci_gen_write_images(NULL, png, len, count, (int)c, (int)h, (int)w, out, &o, nmzci_remote_on(st, nmzp_get_str(rp.v, "device")));
+        free((void *)png);
+        free(len);
     }
     nmzci_reply_free(&rp);
     return rc;
@@ -690,7 +695,7 @@ again:
     if (stream) { /* the text as the server produces it, as a download's DATA frames */
         nmzp_client *c = nmzci_remote_client(st);
         nmzp_val *head = NULL;
-        nmzp_error e;
+        nmzp_error e = {0};
         r_stream rs;
         int rc2;
         nmzp_mw_end_map(&r.w);
@@ -699,13 +704,14 @@ again:
         rs.prime = continuation ? NULL : prime;
         memset(&rp, 0, sizeof rp);
         memset(&e, 0, sizeof e); /* no client: e is what rp.e reports below (as remote_call) */
-        if (!c) snprintf(e.message, sizeof e.message, "%s", st->remote.no_login ? "" : "out of memory");
+        if (!c) nmzp_error_say(&e, "%s", st->remote.no_login ? "" : "out of memory");
         rc2 = c ? nmzp_call_download(c, &r.b, &head, r_piece, &rs, &e) : -1;
         nmzp_buf_free(&r.b);
         if (rc2 == 0 && rs.head) r_stream_begin(&rs); /* nothing generated: the note and the prime still */
         model_source(head, how, sizeof how);
         nmzp_val_free(head);
-        if (rc2 == 1 && strstr(e.message, "not a model of items")) { /* an items model: the answer whole */
+        if (rc2 == 1 && strstr(nmzp_error_message(&e), "not a model of items")) { /* an items model: the answer whole */
+            nmzp_error_clear(&e);
             stream = 0;
             free(rs.text.p);
             for (k = 0; k < n_stops; k++) free(stops[k]);
@@ -716,6 +722,7 @@ again:
             nmzci_json_str("text", rs.text.p ? rs.text.p : "");
         free(rs.text.p);
         if (rc2 != 0 && nmzci_stopped()) { /* stopped: said below */
+            nmzp_error_clear(&e);
             k = 0;
             goto done_rc;
         }
@@ -723,8 +730,10 @@ again:
             rp.status = rc2;
             rp.e = e;
             k = nmzci_server_error(st, &rp);
+            nmzci_reply_free(&rp); /* (rp.e: e's text) */
             goto done_rc;
         }
+        nmzp_error_clear(&e);
         if (nmzci_verbose()) nmzci_printf("(generated on %s%s, seed %llu)\n", nmzci_remote_where(st), how, (unsigned long long)seed);
         k = nmzci_gen_dest_put(&dest, 1, NULL, NULL); /* --run (no --out: the text was the screen's) */
         goto done_rc;

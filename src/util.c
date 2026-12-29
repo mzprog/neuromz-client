@@ -3,8 +3,10 @@
 #include "client.h"
 #include "ctx.h"
 #include "neuromz_layer.h" /* an image model's input shape */
+#include "nmzp.h" /* nmzp_random: a temporary file's name */
 
 #include <errno.h>
+#include <limits.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdlib.h>
@@ -83,6 +85,88 @@ char *nmzci_strdup(const char *s) {
     char *d = malloc(n);
     if (d) memcpy(d, s, n);
     return d;
+}
+
+char *nmzci_vaprintf(const char *fmt, va_list ap) {
+    va_list again;
+    char *p;
+    int n;
+    va_copy(again, ap);
+    n = vsnprintf(NULL, 0, fmt, ap);
+    if (n < 0 || !(p = malloc((size_t)n + 1))) {
+        va_end(again);
+        return NULL;
+    }
+    vsnprintf(p, (size_t)n + 1, fmt, again);
+    va_end(again);
+    return p;
+}
+
+char *nmzci_aprintf(const char *fmt, ...) {
+    va_list ap;
+    char *p;
+    va_start(ap, fmt);
+    p = nmzci_vaprintf(fmt, ap);
+    va_end(ap);
+    return p;
+}
+
+void nmzci_wipe_free(char **p) {
+    if (*p) {
+        volatile char *c = *p;
+        while (*c) *c++ = 0;
+        free(*p);
+    }
+    *p = NULL;
+}
+
+int nmzci_set_str(char **to, const char *s) {
+    char *d = nmzci_strdup(s ? s : "");
+    if (!d) return -1;
+    free(*to);
+    *to = d;
+    return 0;
+}
+
+char *nmzci_layer_text(const nmz_layer *l) {
+    char small[256], *out;
+    int n = nmz_layer_describe(l, small, sizeof small); /* (the length it needs, like snprintf) */
+    if (n < (int)sizeof small) return nmzci_strdup(n >= 0 ? small : "?");
+    if (!(out = malloc((size_t)n + 1))) return NULL;
+    nmz_layer_describe(l, out, (size_t)n + 1);
+    return out;
+}
+
+char *nmzci_net_text_line(const nmz_net *net) {
+    char small[256], *out;
+    int n = nmz_net_text_line(net, small, sizeof small); /* (the length, like snprintf; 0: not a text model) */
+    if (n < (int)sizeof small) return nmzci_strdup(n > 0 ? small : "");
+    if (!(out = malloc((size_t)n + 1))) return NULL;
+    nmz_net_text_line(net, out, (size_t)n + 1);
+    return out;
+}
+
+char *nmzci_temp_path(const char *prefix, const char *ext) {
+    char *t = nmzci_env_text("TEMP"), *out; /* UTF-8, whole (on Windows getenv gives the ANSI code page's bytes) */
+    unsigned char rb[4];
+    char hex[9];
+    if (!t) t = nmzci_env_text("TMPDIR");
+    nmzp_random(rb, sizeof rb);
+    nmzp_hex(rb, sizeof rb, hex);
+    out = nmzci_aprintf("%s/%s%s%s", t ? t : ".", prefix, hex, ext);
+    free(t);
+    return out;
+}
+
+int nmzci_set_cursor(char **cursor, const char *next) {
+    free(*cursor);
+    *cursor = NULL;
+    if (!next || !next[0]) return 0;
+    if (!(*cursor = nmzci_strdup(next))) {
+        nmzci_eprintf("error: out of memory (the list stops here)\n");
+        return -1;
+    }
+    return 0;
 }
 
 void nmzci_set_path(nmzci_state *st, const char *path) {
@@ -215,40 +299,46 @@ static int load_data(nmzci_state *st, const char *spec, int want_test, int limit
         return 0;
     }
     if (!strcmp(spec, "mnist") || !strcmp(spec, "mnist:train") || !strcmp(spec, "mnist:test")) {
-        char dirb[960]; /* room for the file names after it in the 1024 of a path */
-        const char *dir = nmzci_env_utf8("NEUROMZ_DATA", dirb, sizeof dirb) ? NULL : dirb; /* UTF-8 */
+        char *dirb = nmzci_env_text("NEUROMZ_DATA"); /* UTF-8, whole */
+        const char *dir = dirb ? dirb : "data";
         int test = !strcmp(spec, "mnist:test") || (!strcmp(spec, "mnist") && want_test);
-        char img[1024], lab[1024];
-        if (!dir || !*dir) dir = "data";
-        snprintf(img, sizeof img, "%s/%s-images-idx3-ubyte", dir, test ? "t10k" : "train");
-        snprintf(lab, sizeof lab, "%s/%s-labels-idx1-ubyte", dir, test ? "t10k" : "train");
-        if (!file_exists(img) || !file_exists(lab)) {
+        char *img = nmzci_aprintf("%s/%s-images-idx3-ubyte", dir, test ? "t10k" : "train");
+        char *lab = nmzci_aprintf("%s/%s-labels-idx1-ubyte", dir, test ? "t10k" : "train");
+        if (!img || !lab || !file_exists(img) || !file_exists(lab)) {
             char *abs = nmzci_abspath(dir);
             nmzci_eprintf("error: MNIST not found in %s/\nhint: " CLI_DATA_HINT("get_mnist", "data") " (~11 MB)\n",
                     abs ? abs : dir);
             free(abs);
+            free(img);
+            free(lab);
+            free(dirb);
             return 1;
         }
         s = nmz_dataset_load_idx(out, img, lab, limit);
+        free(img);
+        free(lab);
+        free(dirb);
     } else if (!strcmp(spec, "cifar10") || !strcmp(spec, "cifar10:train") || !strcmp(spec, "cifar10:test")) {
-        char dirb[960]; /* room for the file names after it in the 1024 of a path */
-        const char *dir = nmzci_env_utf8("NEUROMZ_DATA", dirb, sizeof dirb) ? NULL : dirb; /* UTF-8 */
-        int test = !strcmp(spec, "cifar10:test") || (!strcmp(spec, "cifar10") && want_test), i, n = test ? 1 : 5;
-        char paths[5][1024];
+        char *dirb = nmzci_env_text("NEUROMZ_DATA"); /* UTF-8, whole */
+        const char *dir = dirb ? dirb : "data";
+        int test = !strcmp(spec, "cifar10:test") || (!strcmp(spec, "cifar10") && want_test), i, n = test ? 1 : 5, bad = 0;
+        char *paths[5] = {NULL, NULL, NULL, NULL, NULL};
         const char *pp[5];
-        if (!dir || !*dir) dir = "data";
-        for (i = 0; i < n; i++) {
-            if (test) snprintf(paths[i], sizeof paths[i], "%s/cifar-10-batches-bin/test_batch.bin", dir);
-            else snprintf(paths[i], sizeof paths[i], "%s/cifar-10-batches-bin/data_batch_%d.bin", dir, i + 1);
+        for (i = 0; i < n && !bad; i++) {
+            if (test) paths[i] = nmzci_aprintf("%s/cifar-10-batches-bin/test_batch.bin", dir);
+            else paths[i] = nmzci_aprintf("%s/cifar-10-batches-bin/data_batch_%d.bin", dir, i + 1);
             pp[i] = paths[i];
-            if (!file_exists(paths[i])) {
+            if (!paths[i] || !file_exists(paths[i])) {
                 char *abs = nmzci_abspath(dir);
                 nmzci_eprintf("error: CIFAR-10 not found in %s/cifar-10-batches-bin/\nhint: " CLI_DATA_HINT("get_cifar10", "data-cifar10") " (~163 MB)\n", abs ? abs : dir);
                 free(abs);
-                return 1;
+                bad = 1;
             }
         }
-        s = nmz_dataset_load_cifar10(out, pp, n, limit);
+        if (!bad) s = nmz_dataset_load_cifar10(out, pp, n, limit);
+        for (i = 0; i < 5; i++) free(paths[i]);
+        free(dirb);
+        if (bad) return 1;
     } else if (ends_with(spec, "idx3-ubyte")) {
         char *lab = nmzci_strdup(spec), *p;
         if (!lab) return nmzci_fail("out of memory%s", NULL);
@@ -334,21 +424,25 @@ void nmzci_print_train_head(int cancelled, int converged, int early, long epochs
 }
 
 /* a local run's checkpoint file: beside the model's (dir/m.nmz: dir/m.checkpoint.nmz), else here */
-void nmzci_checkpoint_path(const char *model, char *out, size_t n) {
+char *nmzci_checkpoint_path(const char *model) {
     size_t len = model ? strlen(model) : 0;
-    if (!len) snprintf(out, n, "neuromz-checkpoint.nmz");
-    else if (len > 4 && !strcmp(model + len - 4, ".nmz")) snprintf(out, n, "%.*s.checkpoint.nmz", (int)(len - 4), model);
-    else snprintf(out, n, "%s.checkpoint.nmz", model);
+    if (!len) return nmzci_strdup("neuromz-checkpoint.nmz");
+    if (len > 4 && !strcmp(model + len - 4, ".nmz")) {
+        char *out = nmzci_aprintf("%s.checkpoint.nmz", model);
+        if (out) memmove(out + len - 4, out + len, strlen(out + len) + 1); /* (NAME.nmz: NAME.checkpoint.nmz) */
+        return out;
+    }
+    return nmzci_aprintf("%s.checkpoint.nmz", model);
 }
 
 int nmzci_checkpoint_arg(const char *v, long *epochs, long *minutes) {
     char *end;
     long n = strtol(v, &end, 10);
     *epochs = *minutes = -1;
-    if (end != v && n >= 0 && n <= 100000) {
+    if (end != v && n >= 0 && n < LONG_MAX) { /* (any number: a server takes 0..100000, PROTOCOL §12.4) */
         if (!*end) *epochs = n;
         else if (!strcmp(end, "m") || !strcmp(end, "min")) *minutes = n;
-        else if (!strcmp(end, "h") && n <= 100000 / 60) *minutes = n * 60;
+        else if (!strcmp(end, "h") && n <= LONG_MAX / 60) *minutes = n * 60;
     }
     if (*epochs >= 0 || *minutes >= 0) return 0;
     return nmzci_fail("--checkpoint-every takes epochs (N, 0 = none) or a time (30m, 2h; 0m = none), not '%s'", v);
@@ -511,7 +605,7 @@ int nmzci_data_option(int argc, char **argv, int *i, nmzci_data_opts *d) {
     }
     if (!strcmp(a, "--window") || !strcmp(a, "--stride") || !strcmp(a, "--horizon")) {
         if (!(v = nmzci_opt_value(argc, argv, i))) return -1;
-        if (!nmzci_parse_int(v, !strcmp(a, "--horizon") ? 0 : 1, 1000000, &n)) {
+        if (!nmzci_parse_int(v, !strcmp(a, "--horizon") ? 0 : 1, INT_MAX, &n)) {
             nmzci_fail("%s needs a whole number", a);
             return -1;
         }
@@ -526,12 +620,18 @@ int nmzci_data_option(int argc, char **argv, int *i, nmzci_data_opts *d) {
         return 1;
     }
     if (!strcmp(a, "--window-scale")) {
-        char kind[16];
+        char *kind; /* (whole: a cut one could have read as another) */
         const char *colon;
+        nmz_status ks;
         if (!(v = nmzci_opt_value(argc, argv, i))) return -1;
         colon = strchr(v, ':');
-        snprintf(kind, sizeof kind, "%.*s", colon ? (int)(colon - v) : (int)strlen(v), v);
-        if (nmz_wscale_parse(kind, &d->win.scale) != NMZ_OK) {
+        if (!(kind = nmzci_aprintf("%.*s", colon ? (int)(colon - v) : (int)strlen(v), v))) {
+            nmzci_fail("out of memory%s", "");
+            return -1;
+        }
+        ks = nmz_wscale_parse(kind, &d->win.scale);
+        free(kind);
+        if (ks != NMZ_OK) {
             nmzci_eprintf("error: %s\n", nmz_last_error());
             return -1;
         }
@@ -832,39 +932,42 @@ const char *nmzci_fmt_output(float v) {
 
 
 void nmzci_timing_init(void) {
-    char v[8];
-    CX->timing = !nmzci_env_utf8("NEUROMZ_TIMING", v, sizeof v) && strcmp(v, "0");
+    char *v = nmzci_env_text("NEUROMZ_TIMING"); /* (whole) */
+    CX->timing = v && strcmp(v, "0");
+    free(v);
     if (CX->timing) CX->t_start = CX->t_last = nmzci_now();
 }
 
 int nmzci_timing_on(void) { return CX->timing > 0; }
 
 void nmzci_timing(const char *fmt, ...) {
-    char what[300];
+    char *what, *line; /* (whole: they were what[300] and line[400]) */
     va_list ap;
     double now;
     if (CX->timing <= 0) return;
     now = nmzci_now();
     va_start(ap, fmt);
-    vsnprintf(what, sizeof what, fmt, ap);
+    what = nmzci_vaprintf(fmt, ap);
     va_end(ap);
-    {
-        char line[400];
-        snprintf(line, sizeof line, "timing: %.4f s (+%.4f) %s\n", now - CX->t_start, now - CX->t_last, what);
-        if (nmzci_json_enabled() && !nmzci_json_lines()) nmzci_json_timing(now - CX->t_start, now - CX->t_last, what); /* into the object */
-        nmzci_trace_line(line); /* past --json's capture, as before */
-    }
+    line = nmzci_aprintf("timing: %.4f s (+%.4f) %s\n", now - CX->t_start, now - CX->t_last, what ? what : "?");
+    if (nmzci_json_enabled() && !nmzci_json_lines())
+        nmzci_json_timing(now - CX->t_start, now - CX->t_last, what ? what : "?"); /* into the object */
+    if (line) nmzci_trace_line(line); /* past --json's capture, as before */
+    free(what);
+    free(line);
     CX->t_last = now;
 }
 
 /* a job's state as a phrase: "is queued", "is held", "is preparing", "is running", "has succeeded", "has failed",
  * "was cancelled", "was interrupted" (not "is succeeded") */
 const char *nmzci_job_state_phrase(const char *state) {
-    char *out = CX->phrase;
-    const size_t on = sizeof CX->phrase;
-    if (!strcmp(state, "succeeded") || !strcmp(state, "failed")) snprintf(out, on, "has %s", state);
-    else if (!strcmp(state, "cancelled") || !strcmp(state, "interrupted")) snprintf(out, on, "was %s", state);
-    else snprintf(out, on, "is %s", state);
+    char *out;
+    if (!strcmp(state, "succeeded") || !strcmp(state, "failed")) out = nmzci_aprintf("has %s", state);
+    else if (!strcmp(state, "cancelled") || !strcmp(state, "interrupted")) out = nmzci_aprintf("was %s", state);
+    else out = nmzci_aprintf("is %s", state); /* (the server's state, whole) */
+    if (!out) return state;
+    free(CX->phrase);
+    CX->phrase = out;
     return out;
 }
 
@@ -916,20 +1019,28 @@ int nmzci_strcasecmp(const char *a, const char *b) {
 /* `test 1 1`: numbers where test takes a data file: the message says what test takes and that one sample is
  * `predict 1 1`; 1 = refused */
 int nmzci_test_numbers(int argc, char **argv) {
-    char hint[400] = "one sample is `predict";
-    int i, n = 0;
+    nmzp_buf hint; /* (every number: it was hint[400]) */
+    int i, n = 0, rc;
     double d;
+    nmzp_buf_init(&hint);
+    nmzp_buf_printf(&hint, "one sample is `predict");
     for (i = 1; i < argc && !nmzci_is_option(argv[i]); i++) {
-        if (!nmzci_parse_double(argv[i], &d) || (n == 0 && nmzci_file_exists(argv[i]))) return 0;
-        if (strlen(hint) + strlen(argv[i]) + 4 < sizeof hint) {
-            strcat(hint, " ");
-            strcat(hint, argv[i]);
+        if (!nmzci_parse_double(argv[i], &d) || (n == 0 && nmzci_file_exists(argv[i]))) {
+            nmzp_buf_free(&hint);
+            return 0;
         }
+        nmzp_buf_printf(&hint, " %s", argv[i]);
         n++;
     }
-    if (n == 0) return 0;
-    strcat(hint, "`");
-    return nmzci_fail_hint("test takes a data file (CSV, .nmzd, mnist), not numbers%s", NULL, hint);
+    if (n == 0) {
+        nmzp_buf_free(&hint);
+        return 0;
+    }
+    nmzp_buf_printf(&hint, "`");
+    rc = nmzci_fail_hint("test takes a data file (CSV, .nmzd, mnist), not numbers%s", NULL,
+                         hint.oom || !hint.data ? "one sample is `predict ...`" : hint.data);
+    nmzp_buf_free(&hint);
+    return rc;
 }
 
 /* a count for people: 812, 27.6K, 124.4M, 1.5B */

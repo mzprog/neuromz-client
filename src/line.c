@@ -114,16 +114,20 @@ oom:
  * `~/data/x.csv` shows as C:\Users\me\data\x.csv in messages, not half one way. A new string, or NULL: nothing
  * to expand (or no home folder known) */
 char *nmzci_home_path(const char *t) {
-    char home[1024], *x;
+    char *home, *x;
     size_t pre = t[0] == '@' ? 1 : 0, hl, tl;
-    if (t[pre] != '~' || (t[pre + 1] != '/' && t[pre + 1] != '\\') || nmzci_home_dir(home, sizeof home)) return NULL;
+    if (t[pre] != '~' || (t[pre + 1] != '/' && t[pre + 1] != '\\') || !(home = nmzci_home_text())) return NULL;
     hl = strlen(home);
     while (hl > 1 && (home[hl - 1] == '/' || home[hl - 1] == '\\')) hl--; /* "C:\\Users\\me\\" */
     tl = strlen(t + pre + 1);
-    if (!(x = malloc(pre + hl + tl + 1))) return NULL;
+    if (!(x = malloc(pre + hl + tl + 1))) {
+        free(home);
+        return NULL;
+    }
     memcpy(x, t, pre);
     memcpy(x + pre, home, hl);
     memcpy(x + pre + hl, t + pre + 1, tl + 1);
+    free(home);
 #if defined(_WIN32)
     {
         char *c;

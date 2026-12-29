@@ -36,7 +36,7 @@ nmzc_ctx *nmzci_cur(void) { return t_cur; }
 static void apply_settings(const nmzc_ctx *ctx) {
     nmz_cpu_kernels_set_thread(ctx ? ctx->cpu_kernels : -1);
     nmz_gpu_driver_set_thread(ctx ? ctx->gpu_driver : -1);
-    nmz_cuda_module_set(ctx ? ctx->cuda_module : "");
+    nmz_cuda_module_set(ctx && ctx->cuda_module ? ctx->cuda_module : "");
 }
 
 nmzc_ctx *nmzci_enter(nmzc_ctx *ctx) {
@@ -209,9 +209,11 @@ void nmzci_capture_begin(int json) {
     nmzci_sbuf_free(&c->rec_err);
     c->capturing = json != 0;
     c->recording = 1;
-    memset(&c->failure, 0, sizeof c->failure); /* (of this command) */
+    nmzci_failure_clear(c); /* (of this command) */
     c->transfer_stopped = 0;
-    c->job_told[0] = c->job_state_told[0] = '\0';
+    free(c->job_told);
+    free(c->job_state_told);
+    c->job_told = c->job_state_told = NULL;
 }
 
 void nmzci_capture_end(char **out_text, char **err_text) {
@@ -227,8 +229,7 @@ void nmzci_capture_end(char **out_text, char **err_text) {
         const char *err = *err_text ? *err_text : "", *at = !strncmp(err, "error: ", 7) ? err : strstr(err, "\nerror: ");
         if (at) {
             at += *at == '\n' ? 8 : 7;
-            snprintf(c->failure.message, sizeof c->failure.message, "%.*s", (int)strcspn(at, "\n"), at);
-            c->failure.failed = 1;
+            nmzci_failure_message(c, at, strcspn(at, "\n"));
         }
     }
     c->capturing = c->recording = 0;
@@ -248,11 +249,18 @@ void nmzci_capture_keep(const char *out, const char *err) {
 int nmzci_stdout_is_tty(void) { return CX->stdout_terminal; }
 int nmzci_stdin_is_tty(void) { return CX->stdin_terminal; }
 
-int nmzci_read_password(const char *prompt, char *out, size_t n) {
+char *nmzci_read_password(const char *prompt) {
     nmzc_ctx *c = CX;
-    if (n) out[0] = '\0';
-    if (!c->cb.read_secret) return -1;
-    return c->cb.read_secret(c->cb.user, prompt, out, n);
+    char *pw;
+    if (c->cb.read_password) return c->cb.read_password(c->cb.user, prompt); /* whole */
+    if (!c->cb.read_secret) return NULL;
+    /* a program of before 2.0.0's round 5a: its callback fills a buffer, of the size the layer gave it then */
+    if (!(pw = calloc(1, NMZCI_SECRET_ROOM))) return NULL;
+    if (c->cb.read_secret(c->cb.user, prompt, pw, NMZCI_SECRET_ROOM)) {
+        nmzci_wipe_free(&pw);
+        return NULL;
+    }
+    return pw;
 }
 
 char *nmzci_input_line(void) {
@@ -264,6 +272,15 @@ const char *nmzci_getenv(const char *name) {
     nmzc_ctx *c = CX;
     if (c && c->cb.getenv) return c->cb.getenv(c->cb.user, name);
     return getenv(name);
+}
+
+char *nmzci_env_text(const char *name) {
+    nmzc_ctx *c = CX;
+    if (c && c->cb.getenv) {
+        const char *v = c->cb.getenv(c->cb.user, name);
+        return v && *v ? nmzci_strdup(v) : NULL;
+    }
+    return nmzci_env_process_text(name);
 }
 
 int nmzci_env_utf8(const char *name, char *out, size_t n) {
@@ -354,8 +371,14 @@ nmzc_ctx *nmzc_create(const nmzc_callbacks *cb, const nmzc_options *o) {
     c->jall_ok = 1;
     c->timing = -1;
     c->cpu_kernels = c->gpu_driver = -1;
-    c->jdepth_first[0] = 1;
+    c->checkpoint_minutes = CLI_CHECKPOINT_MINUTES; /* (client.conf's, once a command starts: nmzci_conf_numbers) */
+    c->transfer_retries = NMZCI_TRANSFER_RETRIES;
+    c->hashes_kept = NMZCI_HASHES_KEPT;
+    c->poll_ms = NMZCI_POLL_MS;
+    c->detach_wait_s = NMZCI_DETACH_WAIT_S;
+    c->history = NMZCI_HISTORY;
     before = nmzci_enter(c);
+    nmzci_json_reset();
     nmzci_timing_init(); /* NEUROMZ_TIMING=1 */
     nmzci_leave(before);
     return c;
@@ -374,7 +397,14 @@ void nmzc_destroy(nmzc_ctx *ctx) {
         return;
     }
     session_free(ctx);
-    for (k = 0; k < ctx->n_names; k++) free(ctx->names[k].path);
+    nmzci_failure_clear(ctx);
+    nmzci_json_depth_free();
+    for (k = 0; k < ctx->n_names; k++) {
+        free(ctx->names[k].name);
+        free(ctx->names[k].path);
+    }
+    free(ctx->names);
+    free(ctx->with_files);
     nmzci_sbuf_free(&ctx->cap_out);
     nmzci_sbuf_free(&ctx->cap_err);
     nmzci_sbuf_free(&ctx->rec_err);
@@ -391,6 +421,18 @@ void nmzc_destroy(nmzc_ctx *ctx) {
     free(ctx->program_version);
     free(ctx->program_build);
     free(ctx->stop_name);
+    free(ctx->stopped_by);
+    free(ctx->detach_msg);
+    free(ctx->job_told);
+    free(ctx->job_state_told);
+    free(ctx->transfer_file);
+    free(ctx->cuda_module);
+    {
+        int ck;
+        for (ck = 0; ck < NMZCI_CONF_N; ck++) free(ctx->conf[ck]);
+    }
+    free(ctx->phrase);
+    free(ctx->on_text);
     nmzc_set_password(ctx, NULL);
     NMZC_LEAVE();
     free(ctx);
@@ -405,13 +447,14 @@ const char *nmzci_build_id(void) { return CX->program_build ? CX->program_build 
 /* an error before any command ran: on stderr, and with --json the run's error */
 static int early_fail(const char *fmt, ...) CLI_PRINTF(1, 2);
 static int early_fail(const char *fmt, ...) {
-    char msg[600];
+    char *msg;
     va_list ap;
     va_start(ap, fmt);
-    vsnprintf(msg, sizeof msg, fmt, ap);
+    msg = nmzci_vaprintf(fmt, ap); /* (whole: it was msg[600]) */
     va_end(ap);
-    if (nmzci_json_enabled()) nmzci_json_run_error(msg, NULL);
-    else nmzci_eprintf("error: %s\n", msg);
+    if (nmzci_json_enabled()) nmzci_json_run_error(msg ? msg : "out of memory", NULL);
+    else nmzci_eprintf("error: %s\n", msg ? msg : "out of memory");
+    free(msg);
     return 2;
 }
 
@@ -519,7 +562,7 @@ static int start(nmzc_ctx *c, int argc, char **argv, int *shell) {
         return 2;
     }
     nmzci_timing("configuration read (%s)", st->remote.active ? nmzci_remote_where(st) : "local");
-    if (keep_alive) snprintf(st->remote.keep_alive, sizeof st->remote.keep_alive, "%s", keep_alive);
+    if (keep_alive && nmzci_set_str(&st->remote.keep_alive, keep_alive)) return early_fail("out of memory%s", "");
     st->remote.quiet = quiet;
     { /* the CPU kernels (fast or reference): --cpu-kernels, else client.conf's cpu_kernels, else fast */
         const char *want = kernels ? kernels : nmzci_conf_cpu_kernels()[0] ? nmzci_conf_cpu_kernels() : "fast";
@@ -541,8 +584,8 @@ static int start(nmzc_ctx *c, int argc, char **argv, int *shell) {
             snprintf(st->remote.gpu_driver, sizeof st->remote.gpu_driver, "%s", want);
         }
         if (nmzci_conf_cudnn_path()[0]) nmz_cudnn_path_set(nmzci_conf_cudnn_path());
-        snprintf(CX->cuda_module, sizeof CX->cuda_module, "%s", nmzci_conf_cuda_module()); /* (this context's) */
-        nmz_cuda_module_set(CX->cuda_module); /* before "cuda" is used */
+        if (nmzci_set_str(&CX->cuda_module, nmzci_conf_cuda_module())) return early_fail("out of memory%s", "");
+        nmz_cuda_module_set(CX->cuda_module); /* before "cuda" is used (this context's) */
     }
     { /* compressed uploads: --no-compress, else client.conf's compress (yes/no) and compress_level (1..19) */
         const char *cz = nmzci_conf_compress(), *lv = nmzci_conf_compress_level();
@@ -561,6 +604,14 @@ static int start(nmzc_ctx *c, int argc, char **argv, int *shell) {
         if (to[0] && !nmzci_parse_int(to, 1, INT_MAX, &ms))
             return early_fail("client.conf: reply_timeout_ms is a whole number of milliseconds, 1 or more, not '%s'", to);
         st->remote.reply_timeout_ms = (int)ms;
+    }
+    { /* checkpoint_minutes, transfer_retries, hashes_kept, poll_ms, detach_wait_s, history */
+        char *why = NULL;
+        if (nmzci_conf_numbers(&why)) {
+            rc = early_fail("%s", why ? why : "out of memory");
+            free(why);
+            return rc;
+        }
     }
     if (model) {
         static char k_load[] = "load";
@@ -720,6 +771,7 @@ void nmzc_session_get(const nmzc_ctx *ctx, nmzc_session *s) {
     s->echo = st->echo;
     s->marker = st->marker;
     s->quit = st->quit;
+    s->history = ctx->started ? ctx->history : NMZCI_HISTORY;
     if (st->remote.active) {
         NMZC_ENTER((nmzc_ctx *)ctx);
         s->server_line = nmzci_remote_server(st);
@@ -738,7 +790,9 @@ long long nmzc_parse_duration(const char *s) { return nmzci_parse_duration(s); }
 
 void nmzc_client_config_path(nmzc_ctx *ctx, char *out, size_t n) {
     NMZC_ENTER(ctx);
-    if (nmzci_env_utf8("NEUROMZ_CLIENT_CONFIG", out, n)) nmzci_client_config_path(out, n);
+    char *p = nmzci_config_path();
+    if (n) snprintf(out, n, "%s", p ? p : ""); /* (the caller's room) */
+    free(p);
     NMZC_LEAVE();
 }
 
@@ -760,24 +814,52 @@ const char *nmzci_stopped_by(void) {
     nmzc_ctx *c = CX;
     if (!c->stop_name) return "Stopped (Ctrl-C)";
     if (!*c->stop_name) return "Stopped";
-    snprintf(c->stopped_by, sizeof c->stopped_by, "Stopped (%.40s)", c->stop_name);
-    return c->stopped_by;
+    if (!c->stopped_by) c->stopped_by = nmzci_aprintf("Stopped (%s)", c->stop_name); /* (whole: it was cut at 40) */
+    return c->stopped_by ? c->stopped_by : "Stopped";
 }
 
 void nmzci_note_failure(int code, const char *name, const char *message, const char *job, long retry_after_s) {
-    nmzc_failure *f = &CX->failure;
+    nmzci_failure *f = &CX->failure;
+    char *m = dup_str(message ? message : "");
     f->failed = 1;
     f->reached = 1;
     f->code = code;
     snprintf(f->name, sizeof f->name, "%s", name ? name : "");
-    snprintf(f->server_message, sizeof f->server_message, "%s", message ? message : "");
+    free(f->server_message);
+    f->server_message = m; /* (without memory: none) */
     snprintf(f->job, sizeof f->job, "%s", job ? job : "");
     f->retry_after_s = retry_after_s;
 }
 
+void nmzci_failure_clear(nmzc_ctx *c) {
+    free(c->failure.message);
+    free(c->failure.server_message);
+    memset(&c->failure, 0, sizeof c->failure);
+}
+
+void nmzci_failure_message(nmzc_ctx *c, const char *message, size_t n) {
+    char *m = malloc(n + 1);
+    c->failure.failed = 1;
+    free(c->failure.message);
+    if (m) {
+        memcpy(m, message, n);
+        m[n] = '\0';
+    }
+    c->failure.message = m ? m : dup_str("out of memory");
+}
+
 void nmzc_failure_get(const nmzc_ctx *ctx, nmzc_failure *f) {
     memset(f, 0, sizeof *f);
-    if (ctx) *f = ctx->failure;
+    f->message = f->server_message = "";
+    if (!ctx) return;
+    f->failed = ctx->failure.failed;
+    f->reached = ctx->failure.reached;
+    f->code = ctx->failure.code;
+    f->retry_after_s = ctx->failure.retry_after_s;
+    if (ctx->failure.message) f->message = ctx->failure.message;
+    if (ctx->failure.server_message) f->server_message = ctx->failure.server_message;
+    snprintf(f->name, sizeof f->name, "%s", ctx->failure.name);
+    snprintf(f->job, sizeof f->job, "%s", ctx->failure.job);
 }
 
 /* ------------------------------------------------------------ files on their way, a chat's turns */
@@ -796,7 +878,7 @@ static void tell_transfer(nmzc_ctx *c, int now) {
     p.transfer = c->transfer;
     p.done = c->transfer_done;
     p.size = c->transfer_size;
-    p.file = c->transfer_file;
+    p.file = c->transfer_file ? c->transfer_file : "";
     p.elapsed = t - c->transfer_start;
     nmzci_progress(&p);
 }
@@ -804,7 +886,10 @@ static void tell_transfer(nmzc_ctx *c, int now) {
 void nmzci_transfer_begin(int transfer, const char *file, long long size, long long done) {
     nmzc_ctx *c = CX;
     c->transfer = transfer;
-    snprintf(c->transfer_file, sizeof c->transfer_file, "%s", file ? file : "");
+    if (nmzci_set_str(&c->transfer_file, file)) { /* (without memory: no name) */
+        free(c->transfer_file);
+        c->transfer_file = NULL;
+    }
     c->transfer_size = size;
     c->transfer_done = done;
     c->transfer_start = nmzci_now();
@@ -837,7 +922,7 @@ int nmzci_transfer_stopped(const char **what, const char **file) {
     nmzc_ctx *c = CX;
     if (!c->transfer_stopped) return 0;
     *what = c->transfer_stopped == NMZC_TRANSFER_RECEIVING ? "download" : "upload";
-    *file = c->transfer_file;
+    *file = c->transfer_file ? c->transfer_file : "";
     return 1;
 }
 
@@ -846,9 +931,14 @@ void nmzci_transfer_end(void) { CX->transfer = 0; }
 void nmzci_job_state(const char *job, const char *state, const char *waiting) {
     nmzc_ctx *c = CX;
     nmzc_event ev;
-    if (!job || !state || !c->cb.event || (!strcmp(c->job_told, job) && !strcmp(c->job_state_told, state))) return;
-    snprintf(c->job_told, sizeof c->job_told, "%s", job);
-    snprintf(c->job_state_told, sizeof c->job_state_told, "%s", state);
+    if (!job || !state || !c->cb.event ||
+        (c->job_told && c->job_state_told && !strcmp(c->job_told, job) && !strcmp(c->job_state_told, state)))
+        return;
+    if (nmzci_set_str(&c->job_told, job) || nmzci_set_str(&c->job_state_told, state)) { /* (no memory: told again) */
+        free(c->job_told);
+        free(c->job_state_told);
+        c->job_told = c->job_state_told = NULL;
+    }
     memset(&ev, 0, sizeof ev);
     ev.kind = NMZC_EVENT_JOB;
     ev.job = job;
@@ -857,7 +947,7 @@ void nmzci_job_state(const char *job, const char *state, const char *waiting) {
     c->cb.event(c->cb.user, &ev);
 }
 
-int nmzci_job_state_wanted(const char *job) { return CX->cb.event && job && strcmp(CX->job_told, job) != 0; }
+int nmzci_job_state_wanted(const char *job) { return CX->cb.event && job && (!CX->job_told || strcmp(CX->job_told, job) != 0); }
 
 void nmzci_turn(int on, int failed) {
     nmzc_ctx *c = CX;

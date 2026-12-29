@@ -126,6 +126,10 @@ typedef struct nmzc_callbacks {
      * connection is not made and the command fails ("error: ... the connection is refused by PROGRAM"). A program's
      * tests refuse every server they did not start. Without this callback: every connection is made */
     int (*connect)(void *user, const char *host, int port);
+    /* a password of any length (since 2.0.0's round 5a): the prompt shown, the answer without echo and without its
+     * end of line, malloc'd (the layer wipes and frees it); NULL = none. Without this callback, read_secret is asked
+     * into 512 bytes, as before */
+    char *(*read_password)(void *user, const char *prompt);
 } nmzc_callbacks;
 
 typedef struct nmzc_options {
@@ -188,11 +192,13 @@ NMZC_API void nmzc_set_password(nmzc_ctx *ctx, const char *password);
 /* why the last command failed, in parts (a caller shows a server's own words, a hint of its own, a time to wait) */
 typedef struct nmzc_failure {
     int failed;          /* it did */
-    char message[1200];  /* its first error message, without "error: " ("" = none) */
+    const char *message; /* its first error message, without "error: " ("" = none) */
     int reached;         /* a server answered: it refused or failed the request */
     int code;            /* then its error code (NMZP_E_*), */
     char name[64];       /* its name ("conflict"), */
-    char server_message[1024]; /* and what it wrote */
+    const char *server_message; /* and what it wrote. Both texts are whole, never NULL, and the context's: they stay
+                                 * until its next command or call that can fail (they were message[1200] and
+                                 * server_message[1024], cut to fit, before 2.0.0's round 5a) */
     char job[32];        /* the job the error is about ("" = none) */
     long retry_after_s;  /* a login locked after too many failures: the seconds to wait (0 = none) */
 } nmzc_failure;
@@ -231,6 +237,7 @@ typedef struct nmzc_session {
     const char *marker;  /* --marker TEXT (NULL = none) */
     int quit;            /* `exit` or `quit` ran */
     const char *server_line; /* remote: "server HOST:PORT (PROFILE)", as a run names its server */
+    int history;         /* client.conf's history: the lines a shell's line editor keeps (default 200; 2.0.0's round 5a) */
 } nmzc_session;
 NMZC_API void nmzc_session_get(const nmzc_ctx *ctx, nmzc_session *s);
 
@@ -334,9 +341,11 @@ NMZC_API void nmzc_queue_order(const struct nmzp_val **jobs, size_t n);
 
 /* ------------------------------------------------------------ the client configuration */
 
-/* client.conf's lines, read as the commands read them (one after the other; a line of more than 1023 bytes comes in
- * pieces, as it does for them). Set text, the file's whole text (NUL-terminated), in a zeroed nmzc_conf_line; each
- * nmzc_conf_line_next reads the next line and says what it is. */
+/* client.conf's lines, read as the commands read them (one after the other, each whole: before 2.0.0's round 5a a
+ * line of more than 1023 bytes came in pieces). Set text, the file's whole text (NUL-terminated), in a zeroed
+ * nmzc_conf_line; each nmzc_conf_line_next reads the next line and says what it is. A line that does not fit in
+ * `line` is held in memory of its own, freed by the next call, at the end (NMZC_CONF_END), or by nmzc_conf_line_free
+ * for a reader that stops before the end. */
 enum {
     NMZC_CONF_BROKEN = -1, /* not well-formed: problem says what a command says of it */
     NMZC_CONF_END = 0,
@@ -352,10 +361,12 @@ typedef struct nmzc_conf_line {
     char *trimmed;      /* the line without the spaces around it (and a byte-order mark before the first) */
     char *key, *value;  /* a KEY line's, trimmed, the value without its " # comment"; a SECTION line's value: its name */
     size_t value_at;    /* a KEY line's value: where it begins in the text */
-    const char *problem; /* a BROKEN line's: "a bad [profile] line", "expected KEY = VALUE" */
-    char line[1024];
+    const char *problem; /* a BROKEN line's: "a bad [profile] line", "expected KEY = VALUE" ("out of memory") */
+    char line[1024];    /* the line, when it fits (else in `whole`) */
+    char *whole;        /* (a longer line's memory: the reader's own) */
 } nmzc_conf_line;
 NMZC_API int nmzc_conf_line_next(nmzc_conf_line *l);
+NMZC_API void nmzc_conf_line_free(nmzc_conf_line *l);
 
 /* a profile of client.conf, as a command uses it */
 typedef struct nmzc_profile {
@@ -370,10 +381,18 @@ typedef struct nmzc_profile {
     /* the preferences in force with it: its own, else those above the profiles ("" = not set) */
     char cpu_kernels[16], gpu_driver[16], cudnn_path[1024], cuda_module[1024], compress[8], compress_level[8];
     char reply_timeout_ms[24];
+    /* (2.0.0's round 5a) the settings that were fixed numbers: as in force with it, their defaults when not set */
+    int checkpoint_minutes; /* a local training run's checkpoints, every N minutes (0: none; default 30) */
+    int transfer_retries;   /* an upload, download or import whose connection broke is tried again N times (3) */
+    int hashes_kept;        /* client.hashes: the files whose SHA-256 is remembered (500) */
+    int poll_ms;            /* a followed job's status asked every N ms for its progress line (1000) */
+    int detach_wait_s;      /* --detach: how long a queued job with nothing ahead of it is waited for (5) */
+    int history;            /* the lines the shell's line editor keeps (200) */
 } nmzc_profile;
 /* Read a profile as a command reads it for --profile NAME (NULL or "": the default one), with its project, and its
  * preferences checked as a command checks them; the session does not change. 0 = it can be used; -1 = it cannot:
- * message is why, as a command says it (without "error: "), and *line the line of client.conf it is about (0: none). */
+ * message is why, as a command says it (without "error: "), and *line the line of client.conf it is about (0: none).
+ * A text longer than its field holds is not cut: the profile cannot be used, and message says which. */
 NMZC_API int nmzc_profile_read(nmzc_ctx *ctx, const char *name, nmzc_profile *p, char *message, size_t n, int *line);
 /* the same with the text of client.conf at path as it would be (NULL: there is no file) */
 NMZC_API int nmzc_profile_read_text(nmzc_ctx *ctx, const char *path, const char *text, const char *name, nmzc_profile *p,

@@ -98,32 +98,41 @@ static long long pw_iterations(nmzci_state *st) {
     return it;
 }
 
-/* a new password: twice on a terminal, or one line of stdin (--password-stdin) */
-static int new_password(const char *who, int from_stdin, char *out, size_t n) {
-    char again[512];
-    char prompt[160];
-    snprintf(prompt, sizeof prompt, "new password for %s: ", who);
+/* a new password, whole: twice on a terminal, or one line of stdin (--password-stdin); malloc'd (to wipe and free:
+ * nmzci_wipe_free), NULL = none (said) */
+static char *new_password(const char *who, int from_stdin) {
+    char *again, *out, *prompt;
     if (!from_stdin && !nmzci_stdin_is_tty()) {
         nmzci_eprintf("error: a new password is asked on a terminal, or given with --password-stdin (one line)\n");
-        return -1;
+        return NULL;
     }
-    if (nmzci_read_password(prompt, out, n) || !out[0]) {
+    if (!(prompt = nmzci_aprintf("new password for %s: ", who))) {
+        nmzci_eprintf("error: out of memory\n");
+        return NULL;
+    }
+    out = nmzci_read_password(prompt);
+    free(prompt);
+    if (!out || !out[0]) {
+        nmzci_wipe_free(&out);
         nmzci_eprintf("error: no password\n");
-        return -1;
+        return NULL;
     }
     if (!from_stdin) {
-        if (nmzci_read_password("again: ", again, sizeof again) || strcmp(out, again)) {
-            memset(again, 0, sizeof again);
+        again = nmzci_read_password("again: ");
+        if (!again || strcmp(out, again)) {
+            nmzci_wipe_free(&again);
+            nmzci_wipe_free(&out);
             nmzci_eprintf("error: the two passwords differ\n");
-            return -1;
+            return NULL;
         }
-        memset(again, 0, sizeof again);
+        nmzci_wipe_free(&again);
     }
     if (strlen(out) < 8) {
+        nmzci_wipe_free(&out);
         nmzci_eprintf("error: a password of at least 8 characters\n");
-        return -1;
+        return NULL;
     }
-    return 0;
+    return out;
 }
 
 /* the verifier of a password into the request: salt, iterations, stored_key, server_key */
@@ -145,16 +154,16 @@ static int put_verifier(nmzci_state *st, nmzp_mw *w, const char *password) {
 
 static void user_line(const nmzp_val *u) {
     const nmzp_val *p = nmzp_get(u, "projects");
-    char when[32], projects[400] = "";
-    size_t i, w = 0;
+    char when[32];
+    size_t i;
     int b = 0;
     fmt_time(int_or(u, "created", 0), when, sizeof when);
-    for (i = 0; p && i < p->n && w < sizeof projects - 80; i++)
-        w += (size_t)snprintf(projects + w, sizeof projects - w, "%s%s (%s)", i ? ", " : "", str_or(p->items[i], "name", "?"),
-                              str_or(p->items[i], "role", "?"));
     nmzp_get_bool(u, "admin", &b);
-    nmzci_printf("  %-20s %-6s %-9s default %-16s %s\n", str_or(u, "name", "?"), b ? "admin" : "", nmzp_get(u, "password") &&
-           nmzp_get(u, "password")->b ? "password" : "token-only", str_or(u, "default_project", "-"), projects);
+    nmzci_printf("  %-20s %-6s %-9s default %-16s ", str_or(u, "name", "?"), b ? "admin" : "", nmzp_get(u, "password") &&
+           nmzp_get(u, "password")->b ? "password" : "token-only", str_or(u, "default_project", "-"));
+    for (i = 0; p && i < p->n; i++) /* every project (the line was cut at 400 bytes before) */
+        nmzci_printf("%s%s (%s)", i ? ", " : "", str_or(p->items[i], "name", "?"), str_or(p->items[i], "role", "?"));
+    nmzci_printf("\n");
     (void)when;
 }
 
@@ -261,14 +270,15 @@ static int c_user(nmzci_state *st, int argc, char **argv) {
     reply rp;
     const char *sub = argc > 1 ? argv[1] : "show";
     if (!strcmp(sub, "list")) { /* every user: page after page, each from the one before's "next" */
-        char next[200] = "";
+        char *next = NULL;
         int page = 0;
         do {
             begin(&r, "users.list");
             nmzp_mw_kint(&r.w, "limit", 1000); /* (the most that a server sends at once) */
-            if (next[0]) nmzp_mw_kstr(&r.w, "cursor", next);
+            if (next) nmzp_mw_kstr(&r.w, "cursor", next);
             if (nmzci_remote_call(st, &r, &rp)) {
                 if (page) nmzci_json_end_arr();
+                free(next);
                 return fail_reply(st, &rp);
             }
             if (!page++) {
@@ -283,10 +293,10 @@ static int c_user(nmzci_state *st, int argc, char **argv) {
                     user_line(it->items[i]);
                     nmzci_remote_json_val(NULL, it->items[i]);
                 }
-                snprintf(next, sizeof next, "%s", more && it && it->n ? more : "");
+                nmzci_set_cursor(&next, more && it && it->n ? more : "");
             }
             nmzci_reply_free(&rp);
-        } while (next[0]);
+        } while (next);
         nmzci_json_end_arr();
         return 0;
     }
@@ -304,17 +314,18 @@ static int c_user(nmzci_state *st, int argc, char **argv) {
     if (!strcmp(sub, "create")) {
         int admin = take(&argc, argv, "--admin", 0) != NULL, from_stdin = take(&argc, argv, "--password-stdin", 0) != NULL;
         int no_pw = take(&argc, argv, "--no-password", 0) != NULL;
-        char pw[512] = "";
+        char *pw = NULL;
         if (argc < 3) return nmzci_fail("usage: user create NAME [--admin] [--password-stdin | --no-password]%s", "");
-        if (!no_pw && new_password(argv[2], from_stdin, pw, sizeof pw)) return 1;
+        if (!no_pw && !(pw = new_password(argv[2], from_stdin))) return 1;
         begin(&r, "users.create");
         nmzp_mw_kstr(&r.w, "name", argv[2]);
         if (admin) nmzp_mw_kbool(&r.w, "admin", 1);
         if (!no_pw && put_verifier(st, &r.w, pw)) {
+            nmzci_wipe_free(&pw);
             nmzp_buf_free(&r.b);
             return nmzci_fail("the random generator failed%s", "");
         }
-        memset(pw, 0, sizeof pw);
+        nmzci_wipe_free(&pw);
         if (nmzci_remote_call(st, &r, &rp)) return fail_reply(st, &rp);
         nmzci_printf("Created user %s on %s (own project %s%s); the password did not travel, its verifier did.\n", argv[2],
                nmzci_remote_where(st), str_or(rp.v, "default_project", "?"), admin ? ", admin" : "");
@@ -324,13 +335,13 @@ static int c_user(nmzci_state *st, int argc, char **argv) {
     if (!strcmp(sub, "passwd")) {
         int from_stdin = take(&argc, argv, "--password-stdin", 0) != NULL;
         const char *who = argc > 2 ? argv[2] : st->remote.user[0] ? st->remote.user : NULL;
-        char pw[512];
+        char *pw;
         if (!who) return nmzci_fail("usage: user passwd [NAME] [--password-stdin] (a token session names the user)%s", "");
-        if (new_password(who, from_stdin, pw, sizeof pw)) return 1;
+        if (!(pw = new_password(who, from_stdin))) return 1;
         begin(&r, "users.passwd");
         if (argc > 2) nmzp_mw_kstr(&r.w, "name", argv[2]);
         put_verifier(st, &r.w, pw);
-        memset(pw, 0, sizeof pw);
+        nmzci_wipe_free(&pw);
         if (nmzci_remote_call(st, &r, &rp)) return fail_reply(st, &rp);
         nmzci_printf("Changed the password of %s on %s.\n", who, nmzci_remote_where(st));
         nmzci_reply_free(&rp);
@@ -361,15 +372,15 @@ static int c_user(nmzci_state *st, int argc, char **argv) {
 
 static void project_line(const nmzp_val *p) {
     const nmzp_val *m = nmzp_get(p, "members");
-    char members[400] = "", size[32] = "-";
-    size_t i, w = 0;
+    char size[32] = "-";
+    size_t i;
     int def = 0;
-    for (i = 0; m && i < m->n && w < sizeof members - 80; i++)
-        w += (size_t)snprintf(members + w, sizeof members - w, "%s%s (%s)", i ? ", " : "", str_or(m->items[i], "user", "?"),
-                              str_or(m->items[i], "role", "?"));
     if (nmzp_get(p, "usage") && !nmzp_is_nil(nmzp_get(p, "usage"))) fmt_bytes(int_or(p, "usage", 0), size, sizeof size);
     nmzp_get_bool(p, "default", &def);
-    nmzci_printf("  %s%-20s owner %-14s %-10s %s\n", def ? "*" : " ", str_or(p, "name", "?"), str_or(p, "owner", "-"), size, members);
+    nmzci_printf("  %s%-20s owner %-14s %-10s ", def ? "*" : " ", str_or(p, "name", "?"), str_or(p, "owner", "-"), size);
+    for (i = 0; m && i < m->n; i++) /* every member (the line was cut at 400 bytes before) */
+        nmzci_printf("%s%s (%s)", i ? ", " : "", str_or(m->items[i], "user", "?"), str_or(m->items[i], "role", "?"));
+    nmzci_printf("\n");
 }
 
 static int c_project(nmzci_state *st, int argc, char **argv) {
@@ -484,13 +495,14 @@ static void target(req *r, const char *user, const char *proj, int sys) {
 }
 
 static void setting_line(const char *k, const nmzp_val *v) {
-    char val[64];
+    char *val; /* (the server's value, whole: it was val[64]) */
     const nmzp_val *x = nmzp_get(v, "value"), *here = nmzp_get(v, "set");
     long long n;
-    if (nmzp_str(x)) snprintf(val, sizeof val, "%s", nmzp_str(x));
-    else if (nmzp_int(x, &n)) snprintf(val, sizeof val, "%lld%s", n, n == 0 && (strstr(k, "quota") || strstr(k, "gpu")) ? " (unlimited)" : "");
-    else snprintf(val, sizeof val, "?");
-    nmzci_printf("  %-24s %-26s from %-22s%s\n", k, val, str_or(v, "source", "?"), nmzp_is_nil(here) ? "" : "  (set here)");
+    if (nmzp_str(x)) val = nmzci_strdup(nmzp_str(x));
+    else if (nmzp_int(x, &n)) val = nmzci_aprintf("%lld%s", n, n == 0 && (strstr(k, "quota") || strstr(k, "gpu")) ? " (unlimited)" : "");
+    else val = nmzci_strdup("?");
+    nmzci_printf("  %-24s %-26s from %-22s%s\n", k, val ? val : "?", str_or(v, "source", "?"), nmzp_is_nil(here) ? "" : "  (set here)");
+    free(val);
 }
 
 static int show_settings(nmzci_state *st, const char *user, const char *proj, int sys, const char *only) {
@@ -678,7 +690,7 @@ static int list_jobs(nmzci_state *st, const char *state, const char *batch, cons
                      const char *heading) {
     req r;
     reply rp;
-    char cursor[32] = "";
+    char *cursor = NULL;
     long shown = 0;
     int first = 1;
     nmzci_json_begin_arr("jobs");
@@ -692,15 +704,15 @@ static int list_jobs(nmzci_state *st, const char *state, const char *batch, cons
         if (tag) nmzp_mw_kstr(&r.w, "tag", tag);
         if (all) nmzp_mw_kbool(&r.w, "all_projects", 1);
         nmzp_mw_kint(&r.w, "limit", want);
-        if (cursor[0]) nmzp_mw_kstr(&r.w, "cursor", cursor);
-        if (nmzci_remote_call(st, &r, &rp)) return fail_reply(st, &rp);
-        if (first) { /* the count is of the jobs the filters let through */
-            char what[160] = "";
-            if (state) snprintf(what, sizeof what, " with state %s", state);
-            if (batch) snprintf(what + strlen(what), sizeof what - strlen(what), " in batch %s", batch);
-            if (tag) snprintf(what + strlen(what), sizeof what - strlen(what), " tagged %s", tag);
-            nmzci_printf("%s on %s (%lld%s, newest first):\n", heading, nmzci_remote_where(st), int_or(rp.v, "total", 0),
-                   what[0] ? what : " in all");
+        if (cursor) nmzp_mw_kstr(&r.w, "cursor", cursor);
+        if (nmzci_remote_call(st, &r, &rp)) {
+            free(cursor);
+            return fail_reply(st, &rp);
+        }
+        if (first) { /* the count is of the jobs the filters let through (each filter whole) */
+            nmzci_printf("%s on %s (%lld%s%s%s%s%s%s%s, newest first):\n", heading, nmzci_remote_where(st),
+                   int_or(rp.v, "total", 0), state ? " with state " : "", state ? state : "", batch ? " in batch " : "",
+                   batch ? batch : "", tag ? " tagged " : "", tag ? tag : "", state || batch || tag ? "" : " in all");
             nmzci_printf(JOB_HEAD);
             first = 0;
         }
@@ -710,10 +722,11 @@ static int list_jobs(nmzci_state *st, const char *state, const char *batch, cons
             nmzci_remote_json_val(NULL, it->items[i]);
         }
         shown += it ? (long)it->n : 0;
-        snprintf(cursor, sizeof cursor, "%s", str_or(rp.v, "next", ""));
-        if (cursor[0] && shown >= limit) nmzci_printf("  ... more: --limit N shows more\n");
+        nmzci_set_cursor(&cursor, str_or(rp.v, "next", ""));
+        if (cursor && shown >= limit) nmzci_printf("  ... more: --limit N shows more\n");
         nmzci_reply_free(&rp);
-    } while (cursor[0] && shown < limit);
+    } while (cursor && shown < limit);
+    free(cursor);
     nmzci_json_end_arr();
     return 0;
 }
@@ -755,9 +768,10 @@ static int job_op(nmzci_state *st, const char *op, const char *id, const char *v
     nmzp_mw_kstr(&r.w, "id", id);
     if (!strcmp(op, "jobs.status") && nmzci_json_enabled()) { /* --json has every epoch, as "history" */
         nmzp_client *c = nmzci_remote_client(st);
-        nmzp_error ce;
+        nmzp_error ce = {0};
         if (c && (c->connected || nmzp_client_connect(c, &ce) == 0) && nmzp_client_has(c, "job-metrics"))
             nmzp_mw_kbool(&r.w, "history", 1);
+        nmzp_error_clear(&ce);
     }
     if (nmzci_remote_call(st, &r, &rp)) return fail_reply(st, &rp);
     nmzci_printf("%s %s:\n", verb, id);
@@ -862,15 +876,19 @@ static int job_op(nmzci_state *st, const char *op, const char *id, const char *v
 /* the server can do it, or a clear error (an older server) */
 static int has_cap(nmzci_state *st, const char *cap, const char *what) {
     nmzp_client *c = nmzci_remote_client(st);
-    nmzp_error e;
-    if (c && !c->connected && nmzp_client_connect(c, &e) != 0)
-        return nmzci_eprintf("error: %s: %s\n", nmzci_remote_where(st), e.message), 0;
+    nmzp_error e = {0};
+    if (c && !c->connected && nmzp_client_connect(c, &e) != 0) {
+        nmzci_eprintf("error: %s: %s\n", nmzci_remote_where(st), nmzp_error_message(&e));
+        nmzp_error_clear(&e);
+        return 0;
+    }
+    nmzp_error_clear(&e);
     if (c && !nmzp_client_has(c, cap)) {
-        char lacks[600];
-        nmzci_server_lacks(st, lacks, sizeof lacks);
+        char *lacks = nmzci_server_lacks(st, NULL);
         nmzci_eprintf("error: %s cannot do %s (no capability %s: it runs %s)\nhint: update the server%s%s\n",
                 nmzci_remote_where(st), what, cap, nmzci_server_build(st), nmzci_verbose() ? "; it lacks: " : "",
-                nmzci_verbose() ? lacks : "");
+                nmzci_verbose() ? NMZCI_S(lacks) : "");
+        free(lacks);
         return 0;
     }
     return 1;
@@ -1130,7 +1148,7 @@ static const char *held_words(const nmzp_val *b, char *buf, size_t n) {
 /* the newest `limit` batches, page after page (the server sends at most 1000 at a time): *out to free; *more: there
  * are others; *total: the server's count (-1: it gave none). 0 = ok; else *fail is the answer that failed */
 static int read_batches(nmzci_state *st, long limit, nmzci_pages *out, int *more, long long *total, reply *fail) {
-    char cursor[200] = "";
+    char *cursor = NULL;
     memset(out, 0, sizeof *out);
     memset(fail, 0, sizeof *fail);
     *more = 0;
@@ -1142,9 +1160,10 @@ static int read_batches(nmzci_state *st, long limit, nmzci_pages *out, int *more
         size_t i, want = (size_t)(limit - (long)out->count > 1000 ? 1000 : limit - (long)out->count);
         begin(&r, "batches.list");
         nmzp_mw_kint(&r.w, "limit", (long long)want);
-        if (cursor[0]) nmzp_mw_kstr(&r.w, "cursor", cursor);
+        if (cursor) nmzp_mw_kstr(&r.w, "cursor", cursor);
         if (nmzci_remote_call(st, &r, &rp)) {
             nmzci_pages_free(out);
+            free(cursor);
             *fail = rp;
             return 1;
         }
@@ -1156,16 +1175,18 @@ static int read_batches(nmzci_state *st, long limit, nmzci_pages *out, int *more
         if (!grown || (it && it->n && !items)) {
             nmzci_reply_free(&rp);
             nmzci_pages_free(out);
+            free(cursor);
             fail->status = -1;
-            snprintf(fail->e.message, sizeof fail->e.message, "out of memory");
+            nmzp_error_say(&fail->e, "out of memory");
             return 1;
         }
         out->pages[out->page_count++] = rp;
         if (items) out->items = items;
         for (i = 0; it && i < it->n && (long)out->count < limit; i++) out->items[out->count++] = it->items[i];
-        snprintf(cursor, sizeof cursor, "%s", nmzp_get_str(rp.v, "next") && it && it->n ? nmzp_get_str(rp.v, "next") : "");
-    } while (cursor[0] && (long)out->count < limit);
-    *more = cursor[0] != '\0';
+        nmzci_set_cursor(&cursor, nmzp_get_str(rp.v, "next") && it && it->n ? nmzp_get_str(rp.v, "next") : "");
+    } while (cursor && (long)out->count < limit);
+    *more = cursor != NULL;
+    free(cursor);
     return 0;
 }
 
@@ -1189,7 +1210,7 @@ static int batch_show_one(nmzci_state *st, const char *id) {
     nmzci_printf("Batch %s on %s:\n", id, nmzci_remote_where(st));
     batch_line(rp.v);
     nmzci_reply_free(&rp);
-    return list_jobs(st, NULL, id, NULL, 0, 1000, "Its jobs");
+    return list_jobs(st, NULL, id, NULL, 0, LONG_MAX, "Its jobs"); /* (every one: 1000 at most before) */
 }
 
 static int batch_cancel_one(nmzci_state *st, const char *id) {
@@ -1201,7 +1222,7 @@ static int batch_cancel_one(nmzci_state *st, const char *id) {
     nmzci_printf("Cancelled the queued and running jobs of batch %s on %s:\n", id, nmzci_remote_where(st));
     batch_line(rp.v);
     nmzci_reply_free(&rp);
-    return list_jobs(st, NULL, id, NULL, 0, 1000, "Its jobs");
+    return list_jobs(st, NULL, id, NULL, 0, LONG_MAX, "Its jobs"); /* (every one: 1000 at most before) */
 }
 
 #define BATCH_USAGE "usage: batch create [LABEL] | batch list [--limit N] | batch show|cancel|delete B..."
@@ -1292,7 +1313,7 @@ static int c_store(nmzci_state *st, int argc, char **argv, int models) {
     reply rp;
     const char *sub = argc > 1 ? argv[1] : "list";
     if (!strcmp(sub, "list")) {
-        char cursor[80] = "";
+        char *cursor = NULL;
         int first = 1;
         nmzci_json_begin_arr(models ? "models" : "datasets");
         do {
@@ -1300,8 +1321,11 @@ static int c_store(nmzci_state *st, int argc, char **argv, int models) {
             size_t i;
             begin(&r, models ? "models.list" : "datasets.list");
             nmzp_mw_kint(&r.w, "limit", 1000);
-            if (cursor[0]) nmzp_mw_kstr(&r.w, "cursor", cursor);
-            if (nmzci_remote_call(st, &r, &rp)) return fail_reply(st, &rp);
+            if (cursor) nmzp_mw_kstr(&r.w, "cursor", cursor);
+            if (nmzci_remote_call(st, &r, &rp)) {
+                free(cursor);
+                return fail_reply(st, &rp);
+            }
             if (first) nmzci_printf("%s in %s on %s (%lld):\n", models ? "Models" : "Datasets", nmzci_remote_project(st), nmzci_remote_where(st),
                               int_or(rp.v, "total", 0));
             first = 0;
@@ -1327,9 +1351,9 @@ static int c_store(nmzci_state *st, int argc, char **argv, int models) {
                     nmzci_printf("  %-28s %-10s %-10s %-14s %s%s\n", str_or(x, "name", "?"), str_or(x, "format", "?"), size,
                            str_or(x, "owner", "?"), when, exp);
             }
-            snprintf(cursor, sizeof cursor, "%s", str_or(rp.v, "next", ""));
+            nmzci_set_cursor(&cursor, str_or(rp.v, "next", ""));
             nmzci_reply_free(&rp);
-        } while (cursor[0]);
+        } while (cursor);
         nmzci_json_end_arr();
         return 0;
     }
@@ -1408,10 +1432,14 @@ static int c_store(nmzci_state *st, int argc, char **argv, int models) {
         /* NAME deletes the model and its saved versions, NAME@LABEL one version, --latest only the current
          * model, which continues from its newest version */
         int i, rc = 0, latest = models && take(&argc, argv, "--latest", 0) != NULL;
-        char restored[8][2][80];
+        struct {
+            const char *model;
+            char *from;
+        } *restored; /* (every one, whole: it was restored[8][2][80]) */
         int nrestored = 0;
         if (argc < 3) return nmzci_fail("usage: models delete [--latest] NAME...%s", "");
         if (latest && !has_cap(st, "model-delete", "models delete --latest")) return 1;
+        if (!(restored = calloc((size_t)argc, sizeof *restored))) return nmzci_fail("out of memory%s", "");
         nmzci_json_begin_arr("deleted");
         for (i = 2; i < argc; i++) {
             const nmzp_val *d;
@@ -1427,11 +1455,8 @@ static int c_store(nmzci_state *st, int argc, char **argv, int models) {
             from = models ? nmzp_get_str(rp.v, "restored_from") : NULL;
             if (from) {
                 nmzci_printf("Model %s now continues from %s (the version stays).\n", argv[i], from);
-                if (nrestored < 8) {
-                    snprintf(restored[nrestored][0], 80, "%s", argv[i]);
-                    snprintf(restored[nrestored][1], 80, "%s", from);
-                    nrestored++;
-                }
+                restored[nrestored].model = argv[i];
+                if ((restored[nrestored].from = nmzci_strdup(from)) != NULL) nrestored++;
             } else if (d && d->n > 1) {
                 size_t k;
                 nmzci_printf("Deleted model %s and its %u saved version%s in %s.\n", argv[i], (unsigned)(d->n - 1),
@@ -1458,12 +1483,14 @@ static int c_store(nmzci_state *st, int argc, char **argv, int models) {
             nmzci_json_begin_arr("restored");
             for (k = 0; k < nrestored; k++) {
                 nmzci_json_begin_obj(NULL);
-                nmzci_json_str("model", restored[k][0]);
-                nmzci_json_str("from", restored[k][1]);
+                nmzci_json_str("model", restored[k].model);
+                nmzci_json_str("from", restored[k].from);
                 nmzci_json_end_obj();
+                free(restored[k].from);
             }
             nmzci_json_end_arr();
         }
+        free(restored);
         return rc;
     }
     if (!models && !strcmp(sub, "derive")) { /* a new dataset from an old one and a column file */
@@ -1626,15 +1653,14 @@ static int show_server_full(nmzci_state *st) {
     if (st->remote.project[0]) nmzp_mw_kstr(&r.w, "project", st->remote.project);
     if (nmzci_remote_call(st, &r, &rp)) return fail_reply(st, &rp);
     { /* the builds: an older server names none */
-        char b[96], lb[96];
-        snprintf(b, sizeof b, "%s%s", nmzp_get_str(rp.v, "build") ? "build " : "build not reported: older than build ids",
-                 str_or(rp.v, "build", ""));
-        snprintf(lb, sizeof lb, "%s%s", nmzp_get_str(rp.v, "library_build") ? ", build " : "",
-                 str_or(rp.v, "library_build", ""));
-        nmzci_printf("%c%s: %s %s (%s), protocol %s, library %s%s, up %lld s; authentication %s\n", /* "Server 127.0.0.1:...", once */
+        /* (the builds whole: they were b[96] and lb[96]) */
+        nmzci_printf("%c%s: %s %s (%s%s), protocol %s, library %s%s%s, up %lld s; authentication %s\n", /* "Server 127.0.0.1:...", once */
                nmzci_remote_where(st)[0] == 's' ? 'S' : nmzci_remote_where(st)[0], nmzci_remote_where(st) + 1,
-               str_or(rp.v, "name", "?"), str_or(rp.v, "version", "?"), b, str_or(rp.v, "protocol", "?"),
-               str_or(rp.v, "library", "?"), lb, int_or(rp.v, "uptime_s", 0), str_or(rp.v, "mode", "?"));
+               str_or(rp.v, "name", "?"), str_or(rp.v, "version", "?"),
+               nmzp_get_str(rp.v, "build") ? "build " : "build not reported: older than build ids", str_or(rp.v, "build", ""),
+               str_or(rp.v, "protocol", "?"), str_or(rp.v, "library", "?"),
+               nmzp_get_str(rp.v, "library_build") ? ", build " : "", str_or(rp.v, "library_build", ""),
+               int_or(rp.v, "uptime_s", 0), str_or(rp.v, "mode", "?"));
         nmzci_json_str("server_build", nmzp_get_str(rp.v, "build"));
         nmzci_json_str("server", str_or(rp.v, "name", "?"));
         nmzci_json_str("version", str_or(rp.v, "version", "?"));
@@ -1728,8 +1754,9 @@ static int show_server_full(nmzci_state *st) {
     nmzci_printf("\n");
     nmzci_reply_free(&rp);
     {
-        char lacks[600];
-        int n = nmzci_server_lacks(st, lacks, sizeof lacks);
+        int n = 0;
+        char *lacks = nmzci_server_lacks(st, &n);
+        if (!lacks) n = 0;
         if (n)
             nmzci_printf("Older than this program (%s %s, build %s): it lacks %d capabilit%s it uses: %s\n",
                    nmzci_program_name(), nmzci_program_version(), nmzci_build_id(), n, n == 1 ? "y" : "ies", lacks);
@@ -1742,6 +1769,7 @@ static int show_server_full(nmzci_state *st) {
             }
             nmzci_json_end_arr();
         }
+        free(lacks);
     }
     return 0;
 }

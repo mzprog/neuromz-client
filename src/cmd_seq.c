@@ -17,6 +17,7 @@
 #include "ctx.h"
 #include "nmzp.h"
 
+#include <limits.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -103,8 +104,8 @@ static int text_src_option(int argc, char **argv, int *i, text_src *ts) {
     if (!strcmp(a, "--text")) ts->text = v;
     else if (!strcmp(a, "--data")) ts->data = v;
     else if (!strcmp(a, "--from")) {
-        if (!nmzci_parse_int(v, 0, 2000000000L, &ts->from)) return nmzci_fail("--from needs a character offset >= 0, got '%s'", v), -1;
-    } else if (!nmzci_parse_int(v, 2, 10000000L, &ts->chars)) {
+        if (!nmzci_parse_int(v, 0, INT_MAX, &ts->from)) return nmzci_fail("--from needs a character offset >= 0, got '%s'", v), -1;
+    } else if (!nmzci_parse_int(v, 2, INT_MAX, &ts->chars)) {
         return nmzci_fail("--chars needs a number >= 2, got '%s'", v), -1;
     }
     return 1;
@@ -380,7 +381,7 @@ int cmd_compare(nmzci_state *st, int argc, char **argv) {
         if (r) continue;
         if (!strcmp(argv[i], "--layer")) {
             const char *v = nmzci_opt_value(argc, argv, &i);
-            if (!v || !nmzci_parse_int(v, 1, 1000, &layer_n)) {
+            if (!v || !nmzci_parse_int(v, 1, INT_MAX, &layer_n)) {
                 if (v) nmzci_fail("--layer needs a positive integer, got '%s'", v);
                 goto out;
             }
@@ -619,7 +620,7 @@ int nmzci_show_attention(nmzci_state *st, int argc, char **argv) {
         if (!strcmp(argv[i], "--layer") || !strcmp(argv[i], "--head")) {
             const char *val = nmzci_opt_value(argc, argv, &i);
             long *dst = !strcmp(argv[i - 1], "--layer") ? &layer_n : &head_n;
-            if (!val || !nmzci_parse_int(val, 1, 100000, dst))
+            if (!val || !nmzci_parse_int(val, 1, INT_MAX, dst))
                 return val ? nmzci_fail("--layer/--head need a positive integer (1-based), got '%s'", val) : 1;
         } else {
             return nmzci_fail("show attention takes --text T | --data FILE [--from K] [--chars N], --layer N, --head H, "

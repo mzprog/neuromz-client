@@ -4,6 +4,7 @@
 #include "ctx.h"
 #include "remote.h"
 
+#include <limits.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -350,7 +351,7 @@ int nmzci_gen_diffuse_args(int argc, char **argv, const char **text, const char 
         if (!(val = nmzci_opt_value(argc, argv, &i))) return 1;
         if (!strcmp(a, "--out")) *out = val;
         else if (!strcmp(a, "--steps")) {
-            if (!nmzci_parse_int(val, 1, 100000, &n)) return nmzci_fail("--steps needs a positive integer, got '%s'", val);
+            if (!nmzci_parse_int(val, 1, INT_MAX, &n)) return nmzci_fail("--steps needs a positive integer, got '%s'", val);
             o->steps = (int)n;
         } else if (!strcmp(a, "--guidance")) {
             if (!nmzci_parse_double(val, &g) || g < 0 || g > 100) return nmzci_fail("--guidance is 0 to 100 (1: none), got '%s'", val);
@@ -448,10 +449,11 @@ int cmd_generate(nmzci_state *st, int argc, char **argv) {
     const nmz_bpe *tk;
     const char *data = NULL;
     long count = 0, n;
-    int i, new_only = 0, made = 0, attempts = 0, continuation = 0, rc = 0;
+    int i, new_only = 0, made = 0, continuation = 0, rc = 0;
+    long long attempts = 0; /* (up to 50 a wanted item: --count is any int) */
     double d;
     uint64_t seed = nmzci_gen_seed(); /* --seed N: the same text again */
-    char **seen = NULL, *stops[NMZ_GEN_MAX_STOPS], *prime_buf = NULL;
+    char **seen = NULL, **stops = NULL, *prime_buf = NULL; /* (stops: any number since the library's 2.3.0) */
     float *image = NULL; /* --image FILE: a join model's (--resize: of another size, fitted) */
     const char *image_file = NULL;
     int resize = 0;
@@ -517,7 +519,7 @@ int cmd_generate(nmzci_state *st, int argc, char **argv) {
             g.repetition_penalty = (float)d;
         }
         else if (!strcmp(a, "--length")) {
-            if (!nmzci_parse_int(val, 1, 1000000, &n)) {
+            if (!nmzci_parse_int(val, 1, INT_MAX, &n)) {
                 rc = fail("--length needs a positive integer, got '%s'", val);
                 goto out;
             }
@@ -529,7 +531,7 @@ int cmd_generate(nmzci_state *st, int argc, char **argv) {
             }
             g.temperature = (float)d;
         } else if (!strcmp(a, "--top-k")) {
-            if (!nmzci_parse_int(val, 0, 1000000, &n)) {
+            if (!nmzci_parse_int(val, 0, INT_MAX, &n)) {
                 rc = fail("--top-k needs an integer >= 0, got '%s'", val);
                 goto out;
             }
@@ -540,7 +542,7 @@ int cmd_generate(nmzci_state *st, int argc, char **argv) {
                 goto out;
             }
         } else if (!strcmp(a, "--count")) {
-            if (!nmzci_parse_int(val, 1, 10000, &count)) {
+            if (!nmzci_parse_int(val, 1, INT_MAX, &count)) {
                 rc = fail("--count needs a positive integer, got '%s'", val);
                 goto out;
             }
@@ -549,17 +551,19 @@ int cmd_generate(nmzci_state *st, int argc, char **argv) {
         } else if (!strcmp(a, "--image")) { /* the text written about it */
             image_file = val;
         } else if (!strcmp(a, "--stop")) { /* repeatable: the output ends before the first of them (\\n escapes) */
-            if (n_stops == NMZ_GEN_MAX_STOPS) {
-                rc = fail("at most 16 --stop texts (NMZ_GEN_MAX_STOPS)%s", "");
+            char **grown = realloc(stops, ((size_t)n_stops + 1) * sizeof *grown); /* (n_stops < argc) */
+            if (!grown) {
+                rc = fail("out of memory%s", "");
                 goto out;
             }
+            stops = grown;
             if (!(stops[n_stops] = stop_text(val))) {
                 rc = fail("out of memory%s", "");
                 goto out;
             }
             n_stops++;
         } else if (!strcmp(a, "--context")) {
-            if (!nmzci_parse_int(val, 1, 100000, &n)) {
+            if (!nmzci_parse_int(val, 1, INT_MAX, &n)) {
                 rc = fail("--context needs a positive integer, got '%s'", val);
                 goto out;
             }
@@ -701,11 +705,11 @@ int cmd_generate(nmzci_state *st, int argc, char **argv) {
         rc = fail("out of memory%s", NULL);
         goto out;
     }
-    while (made < count && attempts < count * 50 && !nmzci_stopped()) {
+    while (made < count && attempts < (long long)count * 50 && !nmzci_stopped()) {
         int need = (int)count - made, rows = need, k, r; /* repeated rounds replace duplicates */
         char **outs;
         if (rows > 1024) rows = 1024;
-        if (rows > count * 50 - attempts) rows = (int)count * 50 - attempts;
+        if (rows > (long long)count * 50 - attempts) rows = (int)((long long)count * 50 - attempts);
         outs = calloc((size_t)rows, sizeof *outs);
         g.seed = seed + (uint64_t)attempts;
         if (!outs || nmz_net_generate_batch(st->net, &g, rows, outs, NULL) != NMZ_OK) {
@@ -753,7 +757,7 @@ int cmd_generate(nmzci_state *st, int argc, char **argv) {
         free(outs);
     }
     if (made > 0) nmzci_json_end_arr();
-    if (made < count && !nmzci_stopped()) nmzci_printf("(only %d distinct item(s) after %d attempts)\n", made, attempts);
+    if (made < count && !nmzci_stopped()) nmzci_printf("(only %d distinct item(s) after %lld attempts)\n", made, attempts);
     for (i = 0; i < made; i++) free(seen[i]);
     free(seen);
 out:
@@ -761,6 +765,7 @@ out:
     nmzci_catch_ctrl_c(0);
     if (nmzci_gen_dest_end(&dest)) rc = 1;
     for (i = 0; i < n_stops; i++) free(stops[i]);
+    free(stops);
     free(prime_buf);
     free(image);
     return rc;

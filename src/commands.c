@@ -6,6 +6,7 @@
 #include "remote.h"
 #include "nmzp.h"
 
+#include <limits.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -40,7 +41,7 @@ int nmzci_parse_limit(int argc, char **argv, int *i, int *limit) {
     long n;
     const char *v = nmzci_opt_value(argc, argv, i);
     if (!v) return 0;
-    if (!nmzci_parse_int(v, 1, 1000000000L, &n)) return !fail("--limit needs a positive integer, got '%s'", v);
+    if (!nmzci_parse_int(v, 1, INT_MAX, &n)) return !fail("--limit needs a positive integer, got '%s'", v);
     *limit = (int)n;
     return 1;
 }
@@ -96,7 +97,7 @@ static int parse_sample(nmzci_state *st, int argc, char **argv, sample_args *a, 
             a->have_t = 1;
         } else if (!strcmp(s, "--sample")) {
             const char *v = nmzci_opt_value(argc, argv, &i);
-            if (!v || !nmzci_parse_int(v, 1, 1000000000L, &a->sample))
+            if (!v || !nmzci_parse_int(v, 1, INT_MAX, &a->sample))
                 return v ? fail("--sample needs a positive integer (1-based), got '%s'", v) : 1;
             i++;
         } else if (!strcmp(s, "--data")) {
@@ -386,7 +387,7 @@ static int parse_seq_args(nmzci_state *st, int argc, char **argv, seq_args *a) {
         if (!strcmp(s, "--pos") || !strcmp(s, "--head")) {
             if (!(val = nmzci_opt_value(argc, argv, &i))) return 1;
             if (!nmzci_net_has_attention(st->net)) return fail("%s applies to Transformer models (attention)", s);
-            if (!nmzci_parse_int(val, 0, 1000000, &n)) {
+            if (!nmzci_parse_int(val, 0, INT_MAX, &n)) {
                 nmzci_eprintf("error: %s needs an integer, got '%s'\n", s, val);
                 return 1;
             }
@@ -403,9 +404,9 @@ static int parse_seq_args(nmzci_state *st, int argc, char **argv, seq_args *a) {
             else if (!strcmp(s, "--data")) a->data = val;
             else if (!strcmp(s, "--out")) a->out = val;
             else if (!strcmp(s, "--sample")) {
-                if (!nmzci_parse_int(val, 1, 1000000000L, &a->sample)) return fail("--sample needs a positive integer, got '%s'", val);
+                if (!nmzci_parse_int(val, 1, INT_MAX, &a->sample)) return fail("--sample needs a positive integer, got '%s'", val);
             } else if (!strcmp(s, "--layer")) {
-                if (!nmzci_parse_int(val, 1, 1000, &n)) return fail("--layer needs a positive integer (1-based), got '%s'", val);
+                if (!nmzci_parse_int(val, 1, INT_MAX, &n)) return fail("--layer needs a positive integer (1-based), got '%s'", val);
                 if (nmzci_net_has_attention(st->net)) {
                     if (nmzci_seq_attention_layer(st->net, (int)n) < 0)
                         return fail("--layer %s: the model has fewer attention layers (blocks)", val);
@@ -413,7 +414,7 @@ static int parse_seq_args(nmzci_state *st, int argc, char **argv, seq_args *a) {
                 } else if ((a->layer = nmzci_seq_recurrent_layer(st->net, (int)n)) < 0)
                     return fail("--layer %s: the model has fewer recurrent layers (rnn/lstm/gru)", val);
             } else {
-                if (!nmzci_parse_int(val, 1, 100000, &n)) return fail("--unit needs a positive integer (1-based), got '%s'", val);
+                if (!nmzci_parse_int(val, 1, INT_MAX, &n)) return fail("--unit needs a positive integer (1-based), got '%s'", val);
                 a->unit = (int)n - 1;
             }
             continue;
@@ -445,10 +446,10 @@ static int parse_seq_args(nmzci_state *st, int argc, char **argv, seq_args *a) {
                     nmzci_char_label(bad, lbl, sizeof lbl), (unsigned)bad);
             return 1;
         }
-        if (m < 2 || m > 10000) {
+        if (m < 2) { /* (any number more: it was at most 10000) */
             free(u);
             nmzci_eprintf("error: --text has %d %s; it needs %s %s (the net predicts each next one)\n", m,
-                    nmz_net_unit_name(st->net, m != 1), m < 2 ? "at least 2" : "at most 10000", nmz_net_unit_name(st->net, 1));
+                    nmz_net_unit_name(st->net, m != 1), "at least 2", nmz_net_unit_name(st->net, 1));
             return 1;
         }
         a->T = m - 1;
@@ -946,7 +947,7 @@ int nmzci_gen_setting(int argc, char **argv, int *i, nmzci_gen_set *gs) {
     v = argv[++*i];
     if (!strcmp(a, "length")) {
         if (!strcmp(v, "none")) n = 0;
-        else if (!nmzci_parse_int(v, 1, 100000000, &n))
+        else if (!nmzci_parse_int(v, 1, INT_MAX, &n))
             return nmzci_fail("set length needs the number of characters (tokens) to generate, or none; got '%s'", v), -1;
         gs->length = (int)n;
         gs->has_length = 1;
@@ -1041,26 +1042,50 @@ int nmzci_set_pairs(int argc, char **argv) {
     if (argc < 2) return nmzci_fail("usage: set NAME VALUE ... (see `help set`)%s", NULL);
     for (i = 1; i < argc; i += 2) {
         if (argv[i][0] == '-') {
-            char msg[300];
-            snprintf(msg, sizeof msg, "'%.60s' is not a setting: a setting is a word and its value, e.g. set %.60s VALUE "
+            char *msg = nmzci_aprintf("'%s' is not a setting: a setting is a word and its value, e.g. set %s VALUE "
                                       "(see `help set`)",
-                     argv[i], argv[i] + strspn(argv[i], "-"));
-            return nmzci_fail("%s", msg);
+                                      argv[i], argv[i] + strspn(argv[i], "-")); /* (whole: it was cut at 60) */
+            int rc = nmzci_fail("%s", msg ? msg : "out of memory");
+            free(msg);
+            return rc;
         }
         if (i + 1 >= argc) return nmzci_fail("set %s needs a value (see `help set`)", argv[i]);
     }
     return 0;
 }
 
+/* a training setting's value, whole (malloc'd; NULL = no memory): the library's text fills the room it is given, so
+ * one that fills it is asked again with twice the room */
+static char *train_setting(const nmz_net *net, int i) {
+    size_t n = 256;
+    for (;;) {
+        char *v = malloc(n);
+        if (!v) return NULL;
+        if (nmz_net_train_setting(net, i, v, n) != NMZ_OK) v[0] = '\0';
+        if (strlen(v) + 1 < n || n > SIZE_MAX / 2) return v;
+        free(v);
+        n *= 2;
+    }
+}
+
+/* the loss as a spec, whole (malloc'd; NULL = no memory) */
+static char *loss_spec(const nmz_net *net) {
+    int n = nmz_net_loss_spec(net, NULL, 0); /* (the length it needs, like snprintf) */
+    char *s = n >= 0 ? malloc((size_t)n + 1) : NULL;
+    if (s) nmz_net_loss_spec(net, s, (size_t)n + 1);
+    return s;
+}
+
 /* the training settings, as `set` writes them: the main ones on one line, or (all) one per line */
 void nmzci_print_train_settings(const nmz_net *net, int all) {
     int i, n = nmz_train_setting_count(), first = 1;
-    char v[256];
     for (i = 0; i < n; i++) {
+        char *v;
         if (!all && !nmz_train_setting_main(i)) continue;
-        nmz_net_train_setting(net, i, v, sizeof v);
-        if (all) nmzci_printf("%s%-13s %s\n", first ? "" : "               ", nmz_train_setting_name(i), v);
-        else nmzci_printf("%s%s %s", first ? "" : ", ", nmz_train_setting_name(i), v);
+        v = train_setting(net, i); /* (whole: it was v[256]) */
+        if (all) nmzci_printf("%s%-13s %s\n", first ? "" : "               ", nmz_train_setting_name(i), v ? v : "");
+        else nmzci_printf("%s%s %s", first ? "" : ", ", nmz_train_setting_name(i), v ? v : "");
+        free(v);
         first = 0;
     }
     if (!all) nmzci_printf("\n               (--full: all %d; `set NAME VALUE` changes one)\n", n);
@@ -1070,11 +1095,11 @@ void nmzci_print_train_settings(const nmz_net *net, int all) {
 /* --json: "training", every setting as `set` takes it */
 void nmzci_json_train_settings(const nmz_net *net) {
     int i;
-    char v[256];
     nmzci_json_begin_obj("training");
     for (i = 0; i < nmz_train_setting_count(); i++) {
-        nmz_net_train_setting(net, i, v, sizeof v);
-        nmzci_json_str(nmz_train_setting_name(i), v);
+        char *v = train_setting(net, i);
+        nmzci_json_str(nmz_train_setting_name(i), v ? v : "");
+        free(v);
     }
     nmzci_json_end_obj();
 }
@@ -1083,9 +1108,9 @@ void nmzci_json_train_settings(const nmz_net *net) {
  * normalization (stored with the model), and the session's device. Nothing changes when one is refused. */
 static int cmd_set(nmzci_state *st, int argc, char **argv) {
     nmz_train_opts old;
-    char old_loss[256], changed[600] = "";
-    int i, others = 0, gen = 0, loss_set = 0;
-    size_t w = 0;
+    char *old_loss = NULL; /* (whole: it was old_loss[256], and an undo set the cut spec) */
+    nmzp_buf changed;      /* (whole: it was changed[600]) */
+    int i, others = 0, gen = 0, loss_set = 0, rc = 1;
     const char *norm = NULL;
     nmz_norm nk = NMZ_NORM_NONE;
     nmzci_gen_set gs;
@@ -1101,7 +1126,8 @@ static int cmd_set(nmzci_state *st, int argc, char **argv) {
     if (!others) return 0;
     if (!need_net(st)) return 1;
     old = *nmz_net_train_config(st->net);
-    nmz_net_loss_spec(st->net, old_loss, sizeof old_loss);
+    if (!(old_loss = loss_spec(st->net))) return fail("out of memory%s", "");
+    nmzp_buf_init(&changed);
     for (i = 1; i < argc; i += 2) {
         const char *a = argv[i], *v = argv[i + 1];
         int j = i, r;
@@ -1128,8 +1154,7 @@ static int cmd_set(nmzci_state *st, int argc, char **argv) {
             goto undo;
         }
         loss_set |= !strcmp(a, "loss");
-        if (w < sizeof changed)
-            w += (size_t)snprintf(changed + w, sizeof changed - w, "%s%s %s", w ? ", " : "", a, v);
+        nmzp_buf_printf(&changed, "%s%s %s", changed.len ? ", " : "", a, v);
     }
     if (gen && !nmz_net_vocab(st->net) && !nmz_net_tokenizer(st->net)) {
         fail("length, temperature, end, chat-user and chat-agent are a text model's generation settings%s", NULL);
@@ -1158,15 +1183,20 @@ static int cmd_set(nmzci_state *st, int argc, char **argv) {
         nmzci_printf("Chat: ");
         nmzci_print_chat_format(st->net);
     }
-    if (w) {
-        nmzci_printf("Training: %s (stored with the model; `train --NAME VALUE` changes one run only)\n", changed);
+    if (changed.len) {
+        nmzci_printf("Training: %s (stored with the model; `train --NAME VALUE` changes one run only)\n",
+                     changed.oom ? "(out of memory)" : changed.data);
         nmzci_json_train_settings(st->net);
     }
-    return 0;
+    rc = 0;
+    goto done;
 undo: /* as it was */
     *nmz_net_train_config(st->net) = old;
     if (loss_set) nmz_net_set_loss_spec(st->net, old_loss);
-    return 1;
+done:
+    free(old_loss);
+    nmzp_buf_free(&changed);
+    return rc;
 }
 
 static int cmd_reinit(nmzci_state *st, int argc, char **argv) {
@@ -1910,15 +1940,16 @@ int nmzci_run(nmzci_state *st, int argc, char **argv) {
     {
         static const char *const with_sub[] = {"show", "jobs", "models", "datasets", "batch", "project", "user",
                                                 "token", "quota", "retention", "settings", NULL};
-        char name[96];
+        char *name; /* (whole: it was name[96]) */
         int k, sub = 0;
         for (k = 0; with_sub[k]; k++) sub |= !strcmp(argv[0], with_sub[k]);
         if (sub && argc > 1 && argv[1][0] != '-') /* the step names its view: "show weights", "models list" */
-            snprintf(name, sizeof name, "%s %s", argv[0], argv[1]);
+            name = nmzci_aprintf("%s %s", argv[0], argv[1]);
         else
-            snprintf(name, sizeof name, "%s", argv[0]);
+            name = nmzci_strdup(argv[0]);
         nmzci_capture_end(&out, &err);
-        nmzci_json_step(name, rc, err);
+        nmzci_json_step(name ? name : argv[0], rc, err);
+        free(name);
         nmzci_capture_keep(json ? out : NULL, json ? err : NULL); /* nmzc_result_text */
         free(out);
         free(err);

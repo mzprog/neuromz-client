@@ -3,8 +3,10 @@
 #include "ctx.h"
 #include "remote.h"
 
+#include <limits.h>
 #include <math.h>
 #include <signal.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -181,9 +183,9 @@ void nmzci_print_train_summary(const nmzci_train_end *e) {
                                          : e->best > 0 && e->best < e->epochs ? " (as at that epoch)"
                                                                               : "");
         print_update(e);
-        nmzci_printf(", %s%s\n", CLI_DUR(e->secs), e->where);
+        nmzci_printf(", %s%s\n", CLI_DUR(e->secs), NMZCI_S(e->where));
         if (!isnan(e->vloss)) {
-            nmzci_printf("  validation%s: loss %.6g", e->val_what, e->vloss);
+            nmzci_printf("  validation%s: loss %.6g", NMZCI_S(e->val_what), e->vloss);
             if (e->ce) nmzci_printf(", perplexity %.3f", exp(e->vloss));
             if (!isnan(e->vacc)) nmzci_printf(", accuracy %.1f%%", 100.0 * e->vacc);
             if (!isnan(e->vpsnr)) nmzci_printf(", PSNR %.2f dB", e->vpsnr);
@@ -216,13 +218,12 @@ void nmzci_print_train_summary(const nmzci_train_end *e) {
 typedef struct progress {
     nmzci_prog line;
     nmzci_state *st;          /* the checkpoints: the session's net */
-    char ckpt[1100];        /* their file ("" = none) */
+    char *ckpt;             /* their file (whole, malloc'd; NULL = none) */
     long ckpt_epochs;       /* every N epochs (0 = none) */
     double ckpt_minutes;    /* and every N minutes, within an epoch too (0 = none) */
     double ckpt_t;          /* the last one (or the start) */
     int ckpt_said;          /* the first one was said */
-    double auc[64], acc[64]; /* the kept epoch's AUC and accuracy per output (validation) */
-    int n_auc;
+    nmzci_out_metrics kept; /* the kept epoch's AUC and accuracy per output (validation) */
     int n_batches;  /* an epoch's (the batch callback's) */
     nmz_net *net;          /* the health checks (NULL: none) */
     const nmz_dataset *ds; /* their rows: the first ones of the training data */
@@ -293,15 +294,17 @@ static void health_check(progress *p, int epoch) {
 /* the net as it is now to the checkpoint file (written beside it, then put in its place: a crash while it is written
  * leaves the one before); said once */
 static void checkpoint(progress *p, int epoch, int batch, int n_batches) {
-    char tmp[1200];
+    char *tmp = nmzci_aprintf("%s.tmp", p->ckpt);
     p->ckpt_t = nmzci_now();
-    snprintf(tmp, sizeof tmp, "%s.tmp", p->ckpt);
-    if (nmz_net_save(p->st->net, tmp) != NMZ_OK || nmzci_replace_file(tmp, p->ckpt)) {
+    if (!tmp || nmz_net_save(p->st->net, tmp) != NMZ_OK || nmzci_replace_file(tmp, p->ckpt)) {
         nmzci_prog_end(&p->line);
-        nmzci_eprintf("warning: the checkpoint %s was not written: %s (training goes on)\n", p->ckpt, nmz_last_error());
-        remove(tmp);
+        nmzci_eprintf("warning: the checkpoint %s was not written: %s (training goes on)\n", p->ckpt,
+                      tmp ? nmz_last_error() : "out of memory");
+        if (tmp) remove(tmp);
+        free(tmp);
         return;
     }
+    free(tmp);
     if (!p->ckpt_said) {
         char every[64] = "";
         nmzci_prog_end(&p->line);
@@ -316,7 +319,7 @@ static void checkpoint(progress *p, int epoch, int batch, int n_batches) {
 }
 
 static int checkpoint_due(const progress *p) {
-    return p->ckpt[0] && p->ckpt_minutes > 0 && nmzci_now() - p->ckpt_t >= p->ckpt_minutes * 60.0;
+    return p->ckpt && p->ckpt_minutes > 0 && nmzci_now() - p->ckpt_t >= p->ckpt_minutes * 60.0;
 }
 
 static int on_batch(const nmz_batch_info *b, void *user) {
@@ -341,8 +344,8 @@ static int on_epoch(const nmz_epoch_info *info, void *user) {
     nmzci_json_epoch(info);
     nmzci_prog_epoch(&p->line, info);
     health_check(p, info->epoch); /* the collapse warnings */
-    nmzci_keep_output_metrics(info, p->auc, p->acc, &p->n_auc);
-    if (!nmzci_stopped() && p->ckpt[0] && ((p->ckpt_epochs > 0 && info->epoch % p->ckpt_epochs == 0) || checkpoint_due(p)))
+    nmzci_keep_output_metrics(info, &p->kept);
+    if (!nmzci_stopped() && p->ckpt && ((p->ckpt_epochs > 0 && info->epoch % p->ckpt_epochs == 0) || checkpoint_due(p)))
         checkpoint(p, info->epoch, p->n_batches, p->n_batches);
     if (!nmzci_stopped() && p->sample) print_sample(p, info->epoch);
     return nmzci_stopped();
@@ -377,14 +380,27 @@ static int stopped_by_ctrl_c(nmzci_state *st, long steps, int n_batches, int bes
 
 /* the bce outputs' validation AUC and accuracy of the epoch whose weights are kept (the best validation loss: the
  * last epoch that improved), as the history has them */
-void nmzci_keep_output_metrics(const nmz_epoch_info *info, double *auc, double *acc, int *n) {
+void nmzci_keep_output_metrics(const nmz_epoch_info *info, nmzci_out_metrics *m) {
     int k;
     if (!info->val_auc || info->n_val_auc < 1 || !info->improved) return;
-    *n = info->n_val_auc < 64 ? info->n_val_auc : 64;
-    for (k = 0; k < *n; k++) {
-        auc[k] = info->val_auc[k];
-        acc[k] = info->val_output_accuracy ? info->val_output_accuracy[k] : NAN;
+    if (info->n_val_auc > m->cap) { /* (every output: no more than memory holds) */
+        size_t n = (size_t)info->n_val_auc;
+        double *a = n <= SIZE_MAX / 2 / sizeof *a ? realloc(m->auc, 2 * n * sizeof *a) : NULL;
+        if (!a) return; /* (no memory: the last kept ones stay) */
+        m->auc = a;
+        m->acc = a + n;
+        m->cap = info->n_val_auc;
     }
+    m->n = info->n_val_auc;
+    for (k = 0; k < m->n; k++) {
+        m->auc[k] = info->val_auc[k];
+        m->acc[k] = info->val_output_accuracy ? info->val_output_accuracy[k] : NAN;
+    }
+}
+
+void nmzci_out_metrics_free(nmzci_out_metrics *m) {
+    free(m->auc);
+    memset(m, 0, sizeof *m);
 }
 
 /* several bce outputs each decide: their accuracy one by one (`what`: the data), the accuracy shown is their mean */
@@ -471,16 +487,16 @@ static int train_body(nmzci_state *st, int argc, char **argv) {
     nmz_dataset **parts = NULL, *vds = NULL;
     progress pr;
     const char *val_file = NULL, *norm_from = NULL, *groups = NULL, *spec;
-    const char *val_files[16]; /* --val-file, repeated */
+    const char **val_files = NULL; /* --val-file, repeated (any number) */
     int n_val_files = 0;
-    char val_names[400] = "";
+    char *val_names = NULL, *val_what = NULL;
     char **specs = NULL, **files = NULL;
     nmzci_data_opts d;
     nmz_parts_opts po;
     unsigned mask = 0;
     int i, k, n_specs = 0, n_files = 0, fitted_before = 0, fitted_after = 0, rc = 1, total = 0, quiet = 0, verbose;
     int interrupted = 0;
-    long every = 0, step0 = 0, ckpt_minutes = CLI_CHECKPOINT_MINUTES;
+    long every = 0, step0 = 0, ckpt_minutes = CX->checkpoint_minutes; /* client.conf's checkpoint_minutes (30) */
     uint64_t seed = 1;
     nmz_status s;
     memset(&pr, 0, sizeof pr);
@@ -504,15 +520,20 @@ static int train_body(nmzci_state *st, int argc, char **argv) {
             } else if (!strcmp(argv[i], "--limit")) {
                 if (!nmzci_parse_limit(argc, argv, &i, &d.limit)) goto out;
             } else if (!strcmp(argv[i], "--val-file")) {
-                if (n_val_files == 16) {
-                    fail("at most 16 --val-file%s", "");
+                const char *v = nmzci_opt_value(argc, argv, &i), **g;
+                char *names;
+                if (!v) goto out;
+                g = realloc((void *)val_files, ((size_t)n_val_files + 1) * sizeof *g); /* (n_val_files < argc) */
+                names = g ? nmzci_aprintf("%s%s%s", NMZCI_S(val_names), n_val_files ? ", " : "", v) : NULL;
+                if (g) val_files = g;
+                if (!names) {
+                    fail("out of memory%s", "");
                     goto out;
                 }
-                if (!(val_files[n_val_files] = nmzci_opt_value(argc, argv, &i))) goto out;
+                free(val_names);
+                val_names = names;
+                val_files[n_val_files++] = v;
                 val_file = val_files[0];
-                snprintf(val_names + strlen(val_names), sizeof val_names - strlen(val_names), "%s%s", n_val_files ? ", " : "",
-                         val_files[n_val_files]);
-                n_val_files++;
             } else if (!strcmp(argv[i], "--normalize-from")) {
                 if (!(norm_from = nmzci_opt_value(argc, argv, &i))) goto out;
             } else if (!strcmp(argv[i], "--normalize-groups")) {
@@ -527,7 +548,7 @@ static int train_body(nmzci_state *st, int argc, char **argv) {
             } else if (!strcmp(argv[i], "--shuffle-files-from")) { /* a curriculum, then shuffled epochs */
                 const char *v = nmzci_opt_value(argc, argv, &i);
                 long e;
-                if (!v || !nmzci_parse_int(v, 1, 1000000, &e)) {
+                if (!v || !nmzci_parse_int(v, 1, INT_MAX, &e)) {
                     if (v) fail("--shuffle-files-from needs an epoch >= 1, got '%s'", v);
                     goto out;
                 }
@@ -547,7 +568,7 @@ static int train_body(nmzci_state *st, int argc, char **argv) {
                 if (mins >= 0) ckpt_minutes = mins;
             } else if (!strcmp(argv[i], "--every")) {
                 const char *v = nmzci_opt_value(argc, argv, &i);
-                if (!v || !nmzci_parse_int(v, 1, 1000000000L, &every)) {
+                if (!v || !nmzci_parse_int(v, 1, INT_MAX, &every)) {
                     if (v) fail("--every needs a positive integer, got '%s'", v);
                     goto out;
                 }
@@ -555,8 +576,8 @@ static int train_body(nmzci_state *st, int argc, char **argv) {
                 if (!(pr.sample = nmzci_opt_value(argc, argv, &i))) goto out;
             } else if (!strcmp(argv[i], "--sample-length")) {
                 const char *v = nmzci_opt_value(argc, argv, &i);
-                if (!v || !nmzci_parse_int(v, 1, CLI_SAMPLE_MAX, &pr.sample_length)) {
-                    if (v) fail("--sample-length needs 1 to 4000 characters, got '%s'", v);
+                if (!v || !nmzci_parse_int(v, 1, INT_MAX, &pr.sample_length)) { /* (here any: a server's 1..4000) */
+                    if (v) fail("--sample-length needs a positive number of characters, got '%s'", v);
                     goto out;
                 }
             } else {
@@ -623,15 +644,16 @@ static int train_body(nmzci_state *st, int argc, char **argv) {
         if (n_val_files == 1) {
             if (nmzci_load_data_ex(st, val_file, 1, &dv, &vds)) goto out;
         } else { /* several files validate as one */
-            nmz_dataset *vs[16];
-            int q, bad = 0;
-            memset(vs, 0, sizeof vs);
+            nmz_dataset **vs = calloc((size_t)n_val_files, sizeof *vs);
+            int q, bad = !vs;
+            if (bad) fail("out of memory%s", "");
             for (q = 0; q < n_val_files && !bad; q++) bad = nmzci_load_data_ex(st, val_files[q], 1, &dv, &vs[q]) != 0;
             if (!bad && (s = nmz_dataset_concat(&vds, (const nmz_dataset *const *)vs, n_val_files)) != NMZ_OK) {
                 lib_fail("--val-file");
                 bad = 1;
             }
-            for (q = 0; q < n_val_files; q++) nmz_dataset_free(vs[q]);
+            for (q = 0; vs && q < n_val_files; q++) nmz_dataset_free(vs[q]);
+            free(vs);
             if (bad) goto out;
             val_file = val_names;
         }
@@ -666,8 +688,11 @@ static int train_body(nmzci_state *st, int argc, char **argv) {
     o.user = &pr;
     pr.st = st;
     pr.ckpt_minutes = (double)ckpt_minutes;
-    if (pr.ckpt_epochs > 0 || ckpt_minutes > 0) /* beside the file the model goes to (-o, else its own), else here */
-        nmzci_checkpoint_path(st->oneshot && st->output ? st->output : st->path, pr.ckpt, sizeof pr.ckpt);
+    if ((pr.ckpt_epochs > 0 || ckpt_minutes > 0) && /* beside the file the model goes to (-o, else its own), else here */
+        !(pr.ckpt = nmzci_checkpoint_path(st->oneshot && st->output ? st->output : st->path))) {
+        fail("out of memory%s", "");
+        goto out;
+    }
     o.output_metrics = 1; /* the bce outputs' AUC on the validation split (nothing for other losses) */
     if (n_files == 1 && parts[0]->time_steps == 0 && !nmz_net_is_sequence(st->net)) { /* the collapse checks */
         pr.net = st->net;
@@ -789,19 +814,22 @@ static int train_body(nmzci_state *st, int argc, char **argv) {
         e.secs = nmzci_now() - pr.line.t0;
         e.batch = o.batch_size;
         e.accumulate = o.accumulate;
-        if (vds) snprintf(e.val_what, sizeof e.val_what, " (%s)", val_file);
-        else if (res.val_random) snprintf(e.val_what, sizeof e.val_what, " (%d %s taken at random)", res.n_val,
-                                          nmzci_is_csv(files[0]) ? "rows" : "lines");
-        else if (n_files > 1) snprintf(e.val_what, sizeof e.val_what, " (last %g%% of each file)", 100.0 * o.val_fraction);
-        else snprintf(e.val_what, sizeof e.val_what, " (last %g%% of the data)", 100.0 * o.val_fraction);
+        if (vds) val_what = nmzci_aprintf(" (%s)", val_file); /* (every file named, whole) */
+        else if (res.val_random) val_what = nmzci_aprintf(" (%d %s taken at random)", res.n_val,
+                                                          nmzci_is_csv(files[0]) ? "rows" : "lines");
+        else if (n_files > 1) val_what = nmzci_aprintf(" (last %g%% of each file)", 100.0 * o.val_fraction);
+        else val_what = nmzci_aprintf(" (last %g%% of the data)", 100.0 * o.val_fraction);
+        e.val_what = val_what;
         nmzci_print_train_summary(&e);
     }
-    { /* a bce head's outputs each decide: their accuracy one by one (the summary's is their mean) */
-        double acc[64];
-        int n = n_files == 1 ? nmz_net_output_accuracy(st->net, parts[0], acc, 64) : 0;
-        nmzci_print_output_accuracy("training set", "output_accuracy", acc, n < 64 ? n : 64);
+    { /* a bce head's outputs each decide: their accuracy one by one (the summary's is their mean; every output) */
+        int no = nmz_net_output_size(st->net);
+        double *acc = n_files == 1 && no > 0 ? malloc((size_t)no * sizeof *acc) : NULL;
+        int n = acc ? nmz_net_output_accuracy(st->net, parts[0], acc, no) : 0;
+        nmzci_print_output_accuracy("training set", "output_accuracy", acc, n < no ? n : no);
+        free(acc);
     }
-    nmzci_print_output_metrics(pr.auc, pr.acc, pr.n_auc);
+    nmzci_print_output_metrics(pr.kept.auc, pr.kept.acc, pr.kept.n);
     nmzci_device_memory_report();
     nmzci_json_train(&res, n_files, total);
     rc = 0;
@@ -811,6 +839,11 @@ out:
     nmz_dataset_free(vds);
     nmzci_free_files(files, n_files);
     free(specs);
+    free((void *)val_files);
+    free(val_names);
+    free(val_what);
+    free(pr.ckpt);
+    nmzci_out_metrics_free(&pr.kept);
     return rc;
 }
 
@@ -943,7 +976,7 @@ int cmd_test(nmzci_state *st, int argc, char **argv) {
         if (nmzci_parse_header_opt(argv[i], &d.header)) continue;
         if (!strcmp(argv[i], "--batch")) {
             const char *v = nmzci_opt_value(argc, argv, &i);
-            if (!v || !nmzci_parse_int(v, 1, 1000000, &batch))
+            if (!v || !nmzci_parse_int(v, 1, 1000000, &batch)) /* (as a server's test --batch: 1..1000000, PROTOCOL.md) */
                 return v ? fail("--batch needs 1 to 1000000 rows (sequences) a pass, got '%s'", v) : 1;
             continue;
         }
@@ -993,8 +1026,9 @@ int cmd_test(nmzci_state *st, int argc, char **argv) {
     n_cls = nmz_net_class_count(st->net);
     if (nmz_net_loss_kind(st->net) == NMZ_LOSS_HEADS) { /* each head on its own: accuracy and metrics per head */
         int nh = nmz_net_loss_head_count(st->net), h;
-        double hl[NMZ_MAX_LOSS_HEADS], ha[NMZ_MAX_LOSS_HEADS], L, A;
-        if (nmz_net_evaluate_batch(st->net, ds, (int)batch, &L, &A, hl, ha) == NMZ_OK) {
+        size_t room = nh > 0 ? (size_t)nh : 1; /* (2.3.0: a loss has any number of heads) */
+        double *hl = malloc(2 * room * sizeof *hl), *ha = hl ? hl + room : NULL, L, A;
+        if (hl && nmz_net_evaluate_batch(st->net, ds, (int)batch, &L, &A, hl, ha) == NMZ_OK) {
             nmzci_json_begin_arr("heads");
             for (h = 0; h < nh; h++) {
                 nmz_loss_head hd;
@@ -1014,10 +1048,13 @@ int cmd_test(nmzci_state *st, int argc, char **argv) {
             }
             nmzci_json_end_arr();
         }
-        {
-            double oa[64];
-            int no = nmz_net_output_accuracy(st->net, ds, oa, 64);
-            nmzci_print_output_accuracy(spec, "output_accuracy", oa, no < 64 ? no : 64);
+        free(hl);
+        { /* (every output) */
+            int nout = nmz_net_output_size(st->net);
+            double *oa = nout > 0 ? malloc((size_t)nout * sizeof *oa) : NULL;
+            int no = oa ? nmz_net_output_accuracy(st->net, ds, oa, nout) : 0;
+            nmzci_print_output_accuracy(spec, "output_accuracy", oa, no < nout ? no : nout);
+            free(oa);
         }
     } else if (!is_forecast_loss(st->net) && n_out > 1 && n_out <= 20 && isfinite(acc) && ds->n_outputs == n_out &&
                (y = malloc(sizeof(float) * (size_t)n_out)) != NULL) {

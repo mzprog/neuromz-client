@@ -16,9 +16,11 @@
 #include "client.h"
 #include "ctx.h"
 
+#include <limits.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdlib.h>
+#include <stdint.h>
 #include <string.h>
 
 
@@ -81,7 +83,32 @@ static void put_str(const char *s) {
     free(cps);
 }
 
+/* room for depth d (0 = the top); 0 = there is */
+static int depth_room(int d) {
+    int cap;
+    int *first;
+    size_t *start;
+    if (d < CX->jdepth_cap) return 0;
+    if (CX->jdepth_cap > INT_MAX / 2 - 1) return -1;
+    cap = CX->jdepth_cap ? CX->jdepth_cap * 2 : 32;
+    if ((size_t)cap > SIZE_MAX / sizeof *start) return -1;
+    if (!(first = realloc(CX->jdepth_first, (size_t)cap * sizeof *first))) return -1;
+    CX->jdepth_first = first;
+    if (!(start = realloc(CX->jdepth_start, (size_t)cap * sizeof *start))) return -1;
+    CX->jdepth_start = start;
+    CX->jdepth_cap = cap;
+    return 0;
+}
+
+/* an object or array begins: one level deeper (without memory for it, it stays at this one) */
+static void deeper(void) {
+    if (depth_room(CX->jdepth + 1)) return;
+    CX->jdepth_first[++CX->jdepth] = 1;
+    CX->jdepth_start[CX->jdepth] = CX->jlen;
+}
+
 static void sep(void) {
+    if (!CX->jdepth_cap) return;
     if (!CX->jdepth_first[CX->jdepth]) puts_(", ");
     CX->jdepth_first[CX->jdepth] = 0;
 }
@@ -98,8 +125,17 @@ void nmzci_json_reset(void) {
     CX->jlen = 0;
     if (CX->jbuf) CX->jbuf[0] = '\0';
     CX->jdepth = 0;
+    if (depth_room(0)) return;
     CX->jdepth_first[0] = 1;
     CX->jdepth_start[0] = 0;
+}
+
+void nmzci_json_depth_free(void) {
+    free(CX->jdepth_first);
+    free(CX->jdepth_start);
+    CX->jdepth_first = NULL;
+    CX->jdepth_start = NULL;
+    CX->jdepth = CX->jdepth_cap = 0;
 }
 
 /* k may be NULL inside an array */
@@ -129,7 +165,7 @@ void nmzci_json_int(const char *k, long long v) {
 /* an int key that a step may write more than once (a step that uploads several files): the first time it is
  * written as nmzci_json_int does; again in the same object, its value becomes the sum, so the key is there once */
 void nmzci_json_add_int(const char *k, long long v) {
-    size_t i = CX->jdepth_start[CX->jdepth], kl = strlen(k);
+    size_t i = CX->jdepth_cap ? CX->jdepth_start[CX->jdepth] : 0, kl = strlen(k);
     int d = 0;
     while (CX->jbuf && i < CX->jlen) {
         char c = CX->jbuf[i];
@@ -182,10 +218,7 @@ void nmzci_json_null(const char *k) {
 void nmzci_json_begin_obj(const char *k) {
     key(k);
     puts_("{");
-    if (CX->jdepth < 31) {
-        CX->jdepth_first[++CX->jdepth] = 1;
-        CX->jdepth_start[CX->jdepth] = CX->jlen;
-    }
+    deeper();
 }
 
 void nmzci_json_end_obj(void) {
@@ -196,10 +229,7 @@ void nmzci_json_end_obj(void) {
 void nmzci_json_begin_arr(const char *k) {
     key(k);
     puts_("[");
-    if (CX->jdepth < 31) {
-        CX->jdepth_first[++CX->jdepth] = 1;
-        CX->jdepth_start[CX->jdepth] = CX->jlen;
-    }
+    deeper();
 }
 
 void nmzci_json_end_arr(void) {
@@ -433,7 +463,7 @@ char *nmzci_json_run_object(const nmzci_state *st, int rc, int timings) {
     if (st && st->remote.active && st->remote.model[0]) {
         sb_puts(&b, "{\"name\": ");
         sb_str(&b, st->remote.model, strlen(st->remote.model));
-        if (st->remote.from_file[0]) {
+        if (st->remote.from_file && st->remote.from_file[0]) {
             char *abs = nmzci_abspath(st->remote.from_file);
             sb_puts(&b, ", \"file\": ");
             sb_str(&b, abs ? abs : st->remote.from_file, strlen(abs ? abs : st->remote.from_file));

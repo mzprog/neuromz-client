@@ -203,6 +203,15 @@ static int on_read_secret(void *user, const char *prompt, char *out, size_t n) {
     return 0;
 }
 
+static char *on_read_password(void *user, const char *prompt) { /* (whole: the caller's malloc'd copy) */
+    tc *t = user;
+    char *p;
+    (void)prompt;
+    if (!t->secret || !(p = malloc(strlen(t->secret) + 1))) return NULL;
+    strcpy(p, t->secret);
+    return p;
+}
+
 static const char *on_getenv(void *user, const char *name) {
     tc *t = user;
     int i;
@@ -232,6 +241,7 @@ static const char *g_stop_name;
 /* a context with every callback; progress: progress events (a terminal's line) */
 static int g_no_run_object; /* the next context keeps no steps */
 static int g_reply_timeout_ms; /* and waits so long for an answer when client.conf sets nothing (0: the program's) */
+static int g_read_password;    /* and reads a password with read_password (whole), not read_secret (a buffer) */
 static void tc_init(tc *t, const char *name, const char *dir, int progress) {
     nmzc_callbacks cb;
     nmzc_options o;
@@ -246,6 +256,7 @@ static void tc_init(tc *t, const char *name, const char *dir, int progress) {
     cb.stop = on_stop;
     cb.read_line = on_read_line;
     cb.read_secret = on_read_secret;
+    if (g_read_password) cb.read_password = on_read_password;
     cb.getenv = on_getenv;
     cb.connect = on_connect;
     memset(&o, 0, sizeof o);
@@ -1026,8 +1037,9 @@ static void test_server_users(void) {
     tc_init(&a, "users alice", dir, 0);
     snprintf(conf, sizeof conf,
              "[root]\nhost = 127.0.0.1:%d\nuser = root\npassword_env = CT_ROOT_PW\n"
-             "[alice]\nhost = 127.0.0.1:%d\nuser = alice\npassword_env = CT_ALICE_PW\n",
-             s.port, s.port);
+             "[alice]\nhost = 127.0.0.1:%d\nuser = alice\npassword_env = CT_ALICE_PW\n"
+             "[carol]\nhost = 127.0.0.1:%d\nuser = carol\npassword_env = CT_CAROL_PW\n",
+             s.port, s.port, s.port);
     write_file(r.conf, conf);
     chmod(r.conf, 0600);
     tc_env(&r, "CT_ROOT_PW", "root password 1234");
@@ -1041,6 +1053,51 @@ static void test_server_users(void) {
     r.secret = "alice password 1"; /* --password-stdin: through read_secret */
     CHECK(&r, run(&r, "user create alice --password-stdin") == 0 && has(&r.out, "Created user alice"), "user create");
     CHECK(&r, run(&r, "user list") == 0 && has(&r.out, "alice"), "user list");
+    { /* a password of 2,000 bytes, whole (round 5a): made through read_password, signed in with from password_env; its
+       * first 511 bytes (all a password was before) do not sign in */
+        tc c, d;
+        char *long_pw = malloc(2001), *cut = malloc(512);
+        if (!long_pw || !cut) abort();
+        memset(long_pw, 'q', 2000);
+        long_pw[1000] = 'Q';
+        long_pw[2000] = '\0';
+        memcpy(cut, long_pw, 511);
+        cut[511] = '\0';
+        g_read_password = 1;
+        tc_init(&c, "users carol made", dir, 0);
+        g_read_password = 0;
+        tc_env(&c, "CT_ROOT_PW", "root password 1234");
+        {
+            char *argv[] = {"client_test", "--profile", "root", NULL};
+            int shell = 0;
+            CHECK(&c, nmzc_start(c.ctx, 3, argv, &shell) == 0, "root's session, reading passwords whole");
+        }
+        c.secret = long_pw;
+        CHECK(&c, run(&c, "user create carol --password-stdin") == 0 && has(&c.out, "Created user carol"),
+              "user create with a 2,000-byte password");
+        tc_init(&d, "users carol", dir, 0);
+        tc_env(&d, "CT_CAROL_PW", long_pw);
+        {
+            char *argv[] = {"client_test", "--profile", "carol", NULL};
+            int shell = 0;
+            CHECK(&d, nmzc_start(d.ctx, 3, argv, &shell) == 0, "carol's session");
+        }
+        CHECK(&d, run(&d, "show server") == 0 && has(&d.out, "You: carol"), "signed in with the 2,000-byte password");
+        tc_free(&d);
+        tc_init(&d, "users carol cut", dir, 0);
+        tc_env(&d, "CT_CAROL_PW", cut);
+        {
+            char *argv[] = {"client_test", "--profile", "carol", NULL};
+            int shell = 0;
+            CHECK(&d, nmzc_start(d.ctx, 3, argv, &shell) == 0, "carol's session, cut");
+        }
+        CHECK(&d, run(&d, "show server") != 0, "its first 511 bytes do not sign in");
+        tc_free(&d);
+        CHECK(&c, run(&c, "user delete carol") == 0, "user delete carol");
+        tc_free(&c);
+        free(long_pw);
+        free(cut);
+    }
     { /* more users than a page of users.list (1000): user list has them all (round 4a, item 2) */
         int i, made = 0, lines = 0;
         const char *at;
@@ -1662,6 +1719,99 @@ static void test_download_stop(void) {
 
 /* generate's step (NMZC_EVENT_STEP, nmzc_result) has the text it made also when the text was written as it came
  * (round 4a, item 10) */
+/* round 5a: no fixed limits. client.conf's lines whole (a 5,000-byte line), the settings that were fixed numbers read
+ * from it (a wrong one refused), a failure's message whole */
+
+static void test_no_limits(void) {
+    tc t;
+    nmzc_conf_line l;
+    nmzc_profile p;
+    nmzc_failure f;
+    nmzc_session s;
+    char dir[1100], message[1200], *text, *path, *cmd;
+    int line = -1, kinds[4], k = 0, rc;
+    size_t i;
+    snprintf(dir, sizeof dir, "%s/limits", g_dir);
+    mkdir(dir, 0700);
+    /* the lines whole: a comment and a value of 5,000 bytes each (before: pieces of 1,023 bytes, the rest a broken line) */
+    text = malloc(10100);
+    if (!text) abort();
+    strcpy(text, "; ");
+    memset(text + 2, 'c', 5000);
+    strcpy(text + 5002, "\ncudnn_path = ");
+    i = strlen(text);
+    memset(text + i, 'v', 5000);
+    strcpy(text + i + 5000, "\n[here]\nmode = local\n");
+    memset(&l, 0, sizeof l);
+    l.text = text;
+    k = 0;
+    while (k < 4 && (kinds[k] = nmzc_conf_line_next(&l)) != NMZC_CONF_END && kinds[k] != NMZC_CONF_BROKEN) {
+        if (kinds[k] == NMZC_CONF_KEY && !strcmp(l.key, "cudnn_path"))
+            CHECK(NULL, strlen(l.value) == 5000 && l.value[4999] == 'v' && l.number == 2, "a 5,000-byte value, whole (%d)",
+                  (int)strlen(l.value));
+        k++;
+    }
+    CHECK(NULL, k == 4 && kinds[0] == NMZC_CONF_OTHER && kinds[1] == NMZC_CONF_KEY && kinds[2] == NMZC_CONF_SECTION,
+          "5,000-byte lines: each one line (%d lines)", k);
+    nmzc_conf_line_free(&l);
+    /* the settings that were fixed numbers, from client.conf: above the profiles and in one */
+    tc_init(&t, "no limits", dir, 0);
+    write_file(t.conf, "default = here\ncheckpoint_minutes = 7\ntransfer_retries = 0\nhashes_kept = 1000\npoll_ms = 250\n"
+                       "detach_wait_s = 9\n[here]\nmode = local\nhistory = 300\n");
+    chmod(t.conf, 0600);
+    rc = nmzc_profile_read(t.ctx, NULL, &p, message, sizeof message, &line);
+    CHECK(&t, rc == 0 && p.checkpoint_minutes == 7 && p.transfer_retries == 0 && p.hashes_kept == 1000 && p.poll_ms == 250 &&
+                  p.detach_wait_s == 9 && p.history == 300,
+          "the number settings of client.conf (%d: %s; %d %d %d %d %d %d)", rc, message, p.checkpoint_minutes,
+          p.transfer_retries, p.hashes_kept, p.poll_ms, p.detach_wait_s, p.history);
+    {
+        char *argv[] = {"client_test", NULL};
+        int shell = 0;
+        CHECK(&t, nmzc_start(t.ctx, 1, argv, &shell) == 0, "a session with them");
+        nmzc_session_get(t.ctx, &s);
+        CHECK(&t, s.history == 300, "the shell's history: client.conf's (%d)", s.history);
+    }
+    tc_free(&t);
+    tc_init(&t, "no limits, defaults", dir, 0);
+    write_file(t.conf, "default = here\n[here]\nmode = local\n");
+    chmod(t.conf, 0600);
+    rc = nmzc_profile_read(t.ctx, NULL, &p, message, sizeof message, &line);
+    CHECK(&t, rc == 0 && p.checkpoint_minutes == 30 && p.transfer_retries == 3 && p.hashes_kept == 500 && p.poll_ms == 1000 &&
+                  p.detach_wait_s == 5 && p.history == 200,
+          "their defaults: the numbers they were (%d)", rc);
+    tc_free(&t);
+    tc_init(&t, "no limits, a wrong one", dir, 0);
+    write_file(t.conf, "poll_ms = 0\n");
+    chmod(t.conf, 0600);
+    {
+        char *argv[] = {"client_test", "version", NULL};
+        int shell = 0;
+        CHECK(&t, nmzc_start(t.ctx, 2, argv, &shell) != 0 &&
+                      has(&t.err, "client.conf: poll_ms is a whole number of milliseconds, 1 or more, not '0'"),
+              "a wrong poll_ms, refused: %s", buf_s(&t.err));
+    }
+    tc_free(&t);
+    /* a failure's message whole: a 3,000-byte file name (the message was 1,200 bytes at most) */
+    tc_init(&t, "no limits, a long message", dir, 0);
+    write_file(t.conf, "default = here\n[here]\nmode = local\n");
+    chmod(t.conf, 0600);
+    path = malloc(3100);
+    cmd = malloc(3200);
+    if (!path || !cmd) abort();
+    snprintf(path, 3100, "%s/", dir);
+    for (i = strlen(path); i < 3000; i++) path[i] = 'n';
+    path[3000] = '\0';
+    snprintf(cmd, 3200, "load %s.nmz", path);
+    CHECK(&t, nmzc_run_line(t.ctx, cmd, NULL) != 0, "load of a file that is not there");
+    nmzc_failure_get(t.ctx, &f);
+    CHECK(&t, f.failed && strstr(f.message, path) != NULL && strlen(f.message) > 3000,
+          "the failure's message, whole (%d bytes)", (int)strlen(f.message));
+    tc_free(&t);
+    free(path);
+    free(cmd);
+    free(text);
+}
+
 static void test_generate_step(void) {
     tc u;
     char vocab[1200];
@@ -1727,6 +1877,7 @@ int main(int argc, char **argv) {
     test_for_programs();
     test_presets_devices();
     test_no_run_object();
+    test_no_limits();
     if (g_server) {
         test_server_tokens();
         test_server_users();

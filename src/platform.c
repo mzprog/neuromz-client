@@ -73,12 +73,12 @@ double nmzci_now(void) {
     return (double)clock() / CLOCKS_PER_SEC;
 }
 
-/* the home folder: HOME, on Windows USERPROFILE (UTF-8); 0 = found */
-int nmzci_home_dir(char *out, size_t n) {
+/* the home folder: HOME, on Windows USERPROFILE (UTF-8), malloc'd; NULL = not known */
+char *nmzci_home_text(void) {
 #if defined(_WIN32)
-    return nmzci_env_utf8("USERPROFILE", out, n);
+    return nmzci_env_text("USERPROFILE");
 #else
-    return nmzci_env_utf8("HOME", out, n);
+    return nmzci_env_text("HOME");
 #endif
 }
 
@@ -227,15 +227,20 @@ char *nmzci_abspath(const char *path) {
     free(full);
     return s ? s : nmzci_strdup(path);
 #elif defined(NMZ_POSIX)
-    char *r = realpath(path, NULL), cwd[4096], *j;
+    char *r = realpath(path, NULL), *cwd, *j;
     size_t n;
     if (r) return r;
-    /* a path that does not resolve (for a "no such file" message): the current folder joined to it */
-    if (path[0] == '/' || !getcwd(cwd, sizeof cwd)) return nmzci_strdup(path);
+    /* a path that does not resolve (for a "no such file" message): the current folder joined to it (as long as it
+     * is: getcwd(NULL, 0) mallocs it; it was cwd[4096]) */
+    if (path[0] == '/' || !(cwd = getcwd(NULL, 0))) return nmzci_strdup(path);
     if (path[0] == '.' && path[1] == '/') path += 2;
     n = strlen(cwd) + strlen(path) + 2;
-    if (!(j = malloc(n))) return nmzci_strdup(path);
+    if (!(j = malloc(n))) {
+        free(cwd);
+        return nmzci_strdup(path);
+    }
     snprintf(j, n, "%s/%s", strcmp(cwd, "/") ? cwd : "", path);
+    free(cwd);
     return j;
 #else
     return nmzci_strdup(path);
@@ -245,17 +250,35 @@ char *nmzci_abspath(const char *path) {
 /* client.conf's place when NEUROMZ_CLIENT_CONFIG is not set:
  * %APPDATA%\NeuroMZ\client.conf, $XDG_CONFIG_HOME/neuromz/client.conf or
  * ~/.config/neuromz/client.conf */
-void nmzci_client_config_path(char *out, size_t n) {
+char *nmzci_client_config_path(void) {
 #if defined(_WIN32)
     const char *appdata = nmzci_getenv("APPDATA");
-    snprintf(out, n, "%s\\NeuroMZ\\client.conf", appdata ? appdata : ".");
+    return nmzci_aprintf("%s\\NeuroMZ\\client.conf", appdata ? appdata : ".");
 #else
     const char *xdg = nmzci_getenv("XDG_CONFIG_HOME"), *home = nmzci_getenv("HOME");
-    if (xdg && *xdg) snprintf(out, n, "%s/neuromz/client.conf", xdg);
-    else snprintf(out, n, "%s/.config/neuromz/client.conf", home ? home : ".");
+    if (xdg && *xdg) return nmzci_aprintf("%s/neuromz/client.conf", xdg);
+    return nmzci_aprintf("%s/.config/neuromz/client.conf", home ? home : ".");
 #endif
 }
 
+
+char *nmzci_env_process_text(const char *name) {
+#if defined(_WIN32)
+    /* getenv gives the ANSI code page's bytes (1256, 1252, ...): a password's UTF-8 is in the wide value */
+    wchar_t *wn = widen(name), *wv = wn ? _wgetenv(wn) : NULL;
+    int k = wv && *wv ? WideCharToMultiByte(CP_UTF8, 0, wv, -1, NULL, 0, NULL, NULL) : 0;
+    char *out = k > 1 ? malloc((size_t)k) : NULL;
+    if (out && WideCharToMultiByte(CP_UTF8, 0, wv, -1, out, k, NULL, NULL) != k) {
+        free(out);
+        out = NULL;
+    }
+    free(wn);
+    return out;
+#else
+    const char *v = getenv(name);
+    return v && *v ? nmzci_strdup(v) : NULL;
+#endif
+}
 
 int nmzci_env_process(const char *name, char *out, size_t n) {
 #if defined(_WIN32)
@@ -398,11 +421,11 @@ static void command_err_keep(FILE *errf) {
     fclose(errf);
 }
 
-int nmzci_command_line(const char *cmd, char *out, size_t n) {
+char *nmzci_command_line(const char *cmd, int *ok) {
     FILE *p, *errf = CX->capturing ? tmpfile() : NULL;
     int rc;
-    size_t len;
-    out[0] = '\0';
+    char *out = NULL;
+    *ok = 0;
 #if defined(_WIN32)
     {
         /* _popen runs `cmd.exe /c CMD`, and cmd drops the first and the last quote of a line with
@@ -413,7 +436,7 @@ int nmzci_command_line(const char *cmd, char *out, size_t n) {
         int saved;
         if (!q) {
             if (errf) fclose(errf);
-            return -1;
+            return NULL;
         }
         q[0] = '"';
         memcpy(q + 1, cmd, l);
@@ -424,7 +447,7 @@ int nmzci_command_line(const char *cmd, char *out, size_t n) {
         p = _popen(q, "r");
         free(q);
         if (p) {
-            if (!fgets(out, (int)n, p)) out[0] = '\0';
+            out = nmzci_read_line(p); /* its first line, whole */
             while (fgetc(p) != EOF) { /* the rest is not ours, but the command must finish */
             }
             rc = _pclose(p);
@@ -435,7 +458,7 @@ int nmzci_command_line(const char *cmd, char *out, size_t n) {
         }
         if (!p) {
             if (errf) fclose(errf);
-            return -1;
+            return NULL;
         }
     }
 #elif defined(NMZ_POSIX)
@@ -450,9 +473,9 @@ int nmzci_command_line(const char *cmd, char *out, size_t n) {
     }
     if (!p) {
         if (errf) fclose(errf);
-        return -1;
+        return NULL;
     }
-    if (!fgets(out, (int)n, p)) out[0] = '\0';
+    out = nmzci_read_line(p); /* its first line, whole */
     while (fgetc(p) != EOF) { /* the rest is not ours, but the command must finish */
     }
     rc = pclose(p);
@@ -460,12 +483,11 @@ int nmzci_command_line(const char *cmd, char *out, size_t n) {
     p = NULL;
     (void)p;
     if (errf) fclose(errf);
-    return -1;
+    return NULL;
 #endif
     command_err_keep(errf);
-    len = strlen(out);
-    while (len && (out[len - 1] == '\n' || out[len - 1] == '\r')) out[--len] = '\0';
-    return rc == 0 ? 0 : -1;
+    *ok = rc == 0;
+    return out;
 }
 
 /* --------------------------------------------------------------- globs */

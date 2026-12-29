@@ -14,7 +14,7 @@ typedef struct req {
 } req;
 
 typedef struct reply {
-    int status; /* 0 = the answer (v), 1 = the server's ERROR (e), -1 = no connection (e.message) */
+    int status; /* 0 = the answer (v), 1 = the server's ERROR (e), -1 = no connection (e's message) */
     nmzp_val *v;
     nmzp_error e;
 } reply;

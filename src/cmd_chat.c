@@ -18,6 +18,7 @@
 #include "client.h"
 #include "ctx.h"
 
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -120,7 +121,7 @@ int cmd_chat(nmzci_state *st, int argc, char **argv) {
     uint64_t seed = 1;
     long v;
     double d;
-    char sid[40] = ""; /* a server's chat session */
+    char *sid = NULL; /* a server's chat session (whole: it is opaque; it was sid[40]) */
     if (!nmzci_need_net(st)) return 1; /* on a server: the model's structure, fetched (its format, tokenizer) */
     b = nmz_net_tokenizer(st->net);
     if ((!b && !nmz_net_vocab(st->net)) || !nmz_net_is_sequence(st->net))
@@ -155,13 +156,13 @@ int cmd_chat(nmzci_state *st, int argc, char **argv) {
         }
         if (!strcmp(a, "--say")) say[n_say++] = val; /* a scripted turn (repeatable): no reading from stdin */
         else if (!strcmp(a, "--length")) {
-            if (!nmzci_parse_int(val, 1, 100000, &v)) rc = nmzci_fail("--length needs a positive integer, got '%s'", val);
+            if (!nmzci_parse_int(val, 1, INT_MAX, &v)) rc = nmzci_fail("--length needs a positive integer, got '%s'", val);
             else g.length = (int)v;
         } else if (!strcmp(a, "--temperature")) {
             if (!nmzci_parse_double(val, &d) || d <= 0) rc = nmzci_fail("--temperature must be > 0, got '%s'", val);
             else g.temperature = (float)d;
         } else if (!strcmp(a, "--top-k")) {
-            if (!nmzci_parse_int(val, 0, 1000000, &v)) rc = nmzci_fail("--top-k needs an integer >= 0, got '%s'", val);
+            if (!nmzci_parse_int(val, 0, INT_MAX, &v)) rc = nmzci_fail("--top-k needs an integer >= 0, got '%s'", val);
             else g.top_k = (int)v;
         } else if (!nmzci_parse_u64(val, &seed)) { /* --seed */
             rc = nmzci_fail("--seed needs a non-negative integer, got '%s'", val);
@@ -176,7 +177,7 @@ int cmd_chat(nmzci_state *st, int argc, char **argv) {
         return nmzci_fail("no output length: set length N, or chat ... --length N%s", "");
     }
     ctx = nmz_net_context_length(st->net); /* 0: no window (a recurrent model) */
-    if (remote ? nmzci_remote_chat_open(st, sid, sizeof sid) != 0
+    if (remote ? nmzci_remote_chat_open(st, &sid) != 0
                : !st->gen && nmz_gen_session_new(st->net, &st->gen) != NMZ_OK) {
         if (!remote) nmzci_lib_fail("chat");
         free(say);
@@ -313,6 +314,7 @@ int cmd_chat(nmzci_state *st, int argc, char **argv) {
     }
     if (turned) nmzci_json_end_arr();
     if (remote) nmzci_remote_chat_close(st, sid);
+    free(sid);
     turns_free(t, n);
     free(t);
     free(say);

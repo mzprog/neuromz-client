@@ -19,7 +19,14 @@ typedef struct nmzci_sbuf {
 void nmzci_sbuf_put(nmzci_sbuf *b, const char *s, size_t n);
 void nmzci_sbuf_free(nmzci_sbuf *b);
 
-#define CLI_MAX_NAMES 256
+/* why the last command failed (nmzc_failure_get): its texts whole, in memory of their own */
+typedef struct nmzci_failure {
+    int failed, reached, code;
+    char *message, *server_message; /* NULL = "" */
+    char name[64]; /* an error's name (§11's words, 20 bytes at most) */
+    char job[32];  /* a job id (nmzp_error.job) */
+    long retry_after_s;
+} nmzci_failure;
 
 struct nmzc_ctx {
     nmzc_callbacks cb;
@@ -31,7 +38,7 @@ struct nmzc_ctx {
     char **start_rest;
     int started; /* nmzc_start ran (nmzc_run starts a session of its own without it) */
     int cpu_kernels, gpu_driver; /* this context's: in force on its thread while it runs (-1: the process's) */
-    char cuda_module[1024];      /* this context's cuda_module ("": none), where the library looks while it runs */
+    char *cuda_module;           /* this context's cuda_module (NULL: none), where the library looks while it runs */
 
     /* stopping */
     volatile sig_atomic_t stop_flag;
@@ -49,9 +56,9 @@ struct nmzc_ctx {
     int json_on;
     char *jbuf;
     size_t jlen, jcap;
-    int jdepth_first[32];
-    size_t jdepth_start[32]; /* where each open object or array begins in jbuf (nmzci_json_add_int) */
-    int jdepth;
+    int *jdepth_first;     /* (as deep as the values go: [jdepth_cap]) */
+    size_t *jdepth_start;  /* where each open object or array begins in jbuf (nmzci_json_add_int) */
+    int jdepth, jdepth_cap;
     nmzci_sbuf jsteps;
     int jn_steps, jall_ok;
     char *jerr_msg, *jerr_hint;
@@ -67,39 +74,40 @@ struct nmzc_ctx {
     int run_depth;
     /* remote.c */
     int gpu_driver_noted;
-    char detach_msg[300];
-    char job_told[32], job_state_told[24]; /* the last NMZC_EVENT_JOB */
+    char *detach_msg;                  /* (whole, malloc'd: it was detach_msg[300]) */
+    char *job_told, *job_state_told;   /* the last NMZC_EVENT_JOB (malloc'd; NULL = none) */
     /* remote_config.c */
-    char conf_kernels[16], conf_gpu_driver[16], conf_cudnn_path[1024], conf_compress[8], conf_compress_level[8];
-    char conf_reply_timeout[24];
-    char conf_cuda_module[1024];
+    char *conf[NMZCI_CONF_N]; /* client.conf's preferences as it has them (malloc'd, NULL = not set) */
     int conf_warned;
+    /* the settings of client.conf that are numbers, in force (ctx.c: start) */
+    int checkpoint_minutes, transfer_retries, hashes_kept, poll_ms, detach_wait_s, history;
     int conf_has_text;                    /* nmzc_profile_read_text: client.conf is this text (NULL: no file), */
     const char *conf_text, *conf_text_path; /* at that path */
-    char server_buf[400], on_buf[1200], where_buf[1000];
+    char server_buf[400], where_buf[1000]; /* (room for the host, a profile, a user and a project: names) */
+    char *on_text;                         /* nmzci_remote_on's last (malloc'd: it was on_buf[1200]) */
     /* remote_data.c */
     struct {
-        char name[96];
-        char *path;
-    } names[CLI_MAX_NAMES];
-    int n_names;
+        char *name, *path;
+    } *names;
+    int n_names, cap_names;
+    char *with_files; /* nmzci_with_files' last text */
     /* util.c */
     char fmt_out[4][32];
     int fmt_out_k;
     int timing;
     double t_start, t_last;
-    char phrase[64];
+    char *phrase; /* nmzci_job_state_phrase's last (malloc'd) */
     /* the caller's: nmzc_options, nmzc_set_password */
     char *stop_name;
     int no_run_object; /* nmzc_options' */
     int reply_timeout_default_ms; /* nmzc_options' reply_timeout_ms */
-    char stopped_by[64];
+    char *stopped_by; /* nmzci_stopped_by's (malloc'd: the stop's name whole) */
     char *password;
     /* why the last command failed (nmzc_failure_get) */
-    nmzc_failure failure;
+    nmzci_failure failure;
     /* a file on its way (NMZC_PROGRESS_BYTES) */
     int transfer;
-    char transfer_file[1024];
+    char *transfer_file; /* (whole, malloc'd: it was transfer_file[1024]) */
     long long transfer_done, transfer_size;
     double transfer_start, transfer_told;
     int transfer_stopped; /* (the transfer that was: NMZC_TRANSFER_*) */
@@ -142,5 +150,8 @@ const char *nmzci_stopped_by(void);
 const char *nmzci_given_password(void);
 /* a server's error, for nmzc_failure_get */
 void nmzci_note_failure(int code, const char *name, const char *message, const char *job, long retry_after_s);
+/* the context's failure: none (its texts freed); or failed, with this message (n bytes of it) */
+void nmzci_failure_clear(nmzc_ctx *c);
+void nmzci_failure_message(nmzc_ctx *c, const char *message, size_t n);
 
 #endif

@@ -9,6 +9,7 @@
  *
  * Whole seconds are rounded before the range is chosen, so 99.6 s is 1m 40s, never 100s.
  */
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -35,14 +36,14 @@ long long nmzci_parse_duration(const char *s) {
     long long n;
     if (!s || *s < '0' || *s > '9') return -1;
     n = strtoll(s, &end, 10);
-    if (n < 0 || n > 100000000LL) return -1;
+    if (n < 0 || n == LLONG_MAX) return -1; /* (any number of seconds that a long long holds: it was 1e8) */
     if (!*end) return n == 0 ? 0 : -1; /* a number needs its unit, but for 0 */
     if (end[1]) return -1;
     switch (*end) {
     case 's': return n;
-    case 'm': return n * 60;
-    case 'h': return n * 3600;
-    case 'd': return n * 86400;
+    case 'm': return n <= LLONG_MAX / 60 ? n * 60 : -1;
+    case 'h': return n <= LLONG_MAX / 3600 ? n * 3600 : -1;
+    case 'd': return n <= LLONG_MAX / 86400 ? n * 86400 : -1;
     default: return -1;
     }
 }

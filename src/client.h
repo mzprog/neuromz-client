@@ -39,31 +39,35 @@ typedef struct nmzci_remote {
     char profile[64];  /* "" = from --host */
     char host[256];
     int port;
-    char token[512];
+    char token[512];   /* (the protocol client's room: a server's token is "nmz_" and 48 hex digits) */
     char user[65];     /* a password login: the user ("" = the token) */
-    char password[512];       /* read when first needed, kept for reconnecting, never written */
+    /* The texts below are whole, malloc'd (NULL = none; they were fixed arrays that cut them before 2.0.0's round
+     * 5a), freed by nmzci_remote_free */
+    char *password;           /* read when first needed, kept for reconnecting, never written (wiped when freed) */
     int no_login;             /* the password could not be had (its error is printed): no client, no further message */
-    char password_env[64];    /* the variable it comes from (default NEUROMZ_PASSWORD) */
-    char password_command[512]; /* or a command that prints it (a password manager) */
+    char *password_env;       /* the variable it comes from (NULL: NEUROMZ_PASSWORD) */
+    char *password_command;   /* or a command that prints it (a password manager) */
     char project[65];  /* the project requests act in ("" = the server's default for the user) */
     char project_from[48]; /* where project came from: "--project", "NEUROMZ_PROJECT", "project use", "profile" */
     char save[8];      /* server | client */
-    char keep_alive[24]; /* --keep-alive DURATION: the GPU stays loaded after each request */
+    char *keep_alive;  /* --keep-alive DURATION: the GPU stays loaded after each request (whole, malloc'd; NULL = none) */
     char model[80];    /* the current model on the server, "" = none */
-    char from_file[1024]; /* the local file it was uploaded from (-m FILE, load FILE), "" = none */
+    char *from_file;   /* the local file it was uploaded from (-m FILE, load FILE), NULL = none */
     long fetched;      /* version of the copy in st->net (display commands), 0 = none */
     void *client;      /* nmzp_client */
     void *info;        /* nmzp_val: `-m NAME`'s models.describe answer, for the command that follows (one use) */
     char info_model[96]; /* the model it describes */
     int detach;          /* --detach: a job is submitted, its id printed, and the command returns */
-    char queue_batch[32]; /* --queue-batch B: the job joins batch B */
+    char *queue_batch;    /* --queue-batch B: the job joins batch B (whole, malloc'd; NULL = none) */
     char last_job[32];    /* the job a detached command submitted last (train --stages) */
     int stage_unsaid;     /* train --stages on an older server: a stage's job is not in the step (the run says them) */
-    char tags[104];       /* --tag T (repeatable): the job's tags, comma-separated */
+    char *tags;           /* --tag T (repeatable): the job's tags, comma-separated (whole, malloc'd; NULL = none; at
+                           * most 4, PROTOCOL §12.4: a 5th is refused) */
+    int n_tags;
     int shown_where;     /* the "(computed on ...)" line was printed in this session */
     int quiet;           /* --quiet: no provenance lines */
-    char server_build[192]; /* "neuromz-server 2.0.0-dev, build SHA DATE", asked once when a note names it; room for
-                             * the protocol's longest server name and version and a 48-byte build */
+    char *server_build; /* "neuromz-server 2.0.0-dev, build SHA DATE", asked once when a note names it (whole,
+                         * malloc'd; NULL = not asked yet) */
     char gpu_driver[16];   /* --gpu-driver or the profile's gpu_driver: sent with every request that computes */
     int compress;          /* dataset uploads compressed (zstd) when the server takes them: 1 (default), 0 */
     int compress_level;    /* zstd's level, 1..19 (client.conf compress_level; default NMZP_ZSTD_LEVEL) */
@@ -136,6 +140,8 @@ int nmzci_parse_double(const char *s, double *out);
 int nmzci_is_option(const char *s);
 const char *nmzci_opt_value(int argc, char **argv, int *i);
 char *nmzci_strdup(const char *s);
+void nmzci_wipe_free(char **p); /* a secret: its bytes zeroed, freed, *p = NULL */
+#define NMZCI_S(s) ((s) ? (s) : "") /* a text that may be NULL, as "" */
 void nmzci_set_path(nmzci_state *st, const char *path);
 void nmzci_replace_net(nmzci_state *st, nmz_net *net, const char *path);
 void nmzci_print_train_config(const nmz_train_opts *o, long per_epoch);
@@ -181,7 +187,7 @@ void nmzci_print_train_head(int cancelled, int converged, int early, long epochs
 int nmzci_groups_arg(const char *spec, char **out);
 /* --checkpoint-every N (epochs) or a time: 30m, 2h (minutes; 0m: none); the other one -1. 1 = bad (said) */
 int nmzci_checkpoint_arg(const char *v, long *epochs, long *minutes);
-void nmzci_checkpoint_path(const char *model, char *out, size_t n); /* beside the model's file, else here */
+char *nmzci_checkpoint_path(const char *model); /* beside the model's file, else here (malloc'd; NULL = no memory) */
 #define CLI_CHECKPOINT_MINUTES 30 /* a local run's checkpoints, as a server's default (checkpoint_minutes) */
 void nmzci_sleep_ms(int ms);
 const char *nmzci_build_id(void); /* this program's build: "SHA DATE" (nmzc_options.program_build) */
@@ -190,15 +196,43 @@ const char *nmzci_program_version(void); /* "2.3.0" (nmzc_options.program_versio
 /* the server's program and build ("neuromz-server 2.0.0-dev, build 23ef77c 2026-11-29"), and the
  * capabilities this program uses that it lacks, comma-separated ("" = none), for older-server notes */
 const char *nmzci_server_build(nmzci_state *st);
-int nmzci_server_lacks(nmzci_state *st, char *out, size_t n);
-const char *nmzci_conf_cpu_kernels(void);
-const char *nmzci_conf_gpu_driver(void); /* client.conf's gpu_driver, "" = not set */
-const char *nmzci_conf_compress(void);       /* client.conf's compress, "" = not set */
-const char *nmzci_conf_compress_level(void); /* client.conf's compress_level, "" = not set */
-const char *nmzci_conf_reply_timeout(void);  /* client.conf's reply_timeout_ms, "" = not set */
+char *nmzci_server_lacks(nmzci_state *st, int *count); /* malloc'd ("" = nothing; NULL = no memory) */
+/* client.conf's preferences: above every profile, or the chosen profile's (which wins); cuda_module above them only */
+enum {
+    NMZCI_CONF_CPU_KERNELS,
+    NMZCI_CONF_GPU_DRIVER,
+    NMZCI_CONF_CUDNN_PATH,
+    NMZCI_CONF_CUDA_MODULE,
+    NMZCI_CONF_COMPRESS,
+    NMZCI_CONF_COMPRESS_LEVEL,
+    NMZCI_CONF_REPLY_TIMEOUT,
+    NMZCI_CONF_CHECKPOINT_MINUTES, /* a local run's checkpoints, every N minutes (0: none) */
+    NMZCI_CONF_TRANSFER_RETRIES,   /* an upload, a download or an import whose connection broke: tried again N times */
+    NMZCI_CONF_HASHES_KEPT,        /* client.hashes: the files whose SHA-256 it remembers */
+    NMZCI_CONF_POLL_MS,            /* a job's status asked every N ms while its progress line shows it (jobs wait) */
+    NMZCI_CONF_DETACH_WAIT_S,      /* --detach: N seconds for a queued job with nothing ahead of it to start */
+    NMZCI_CONF_HISTORY,            /* the shell's line editor: the lines it keeps (the program's: nmzc_session) */
+    NMZCI_CONF_N
+};
+const char *nmzci_conf(int key);      /* its text as client.conf has it, "" = not set */
+/* the context's number settings from client.conf (ctx.h): 0 = right; else -1 and *why (malloc'd; NULL: out of
+ * memory) is the first wrong one's message without "error: " */
+int nmzci_conf_numbers(char **why);
+const char *nmzci_conf_key(int key);  /* its name in client.conf */
+/* the defaults of the new ones (2.0.0's round 5a: they were fixed numbers) */
+#define NMZCI_TRANSFER_RETRIES 3
+#define NMZCI_HASHES_KEPT 500
+#define NMZCI_POLL_MS 1000
+#define NMZCI_DETACH_WAIT_S 5
+#define NMZCI_HISTORY 200
+#define nmzci_conf_cpu_kernels() nmzci_conf(NMZCI_CONF_CPU_KERNELS)
+#define nmzci_conf_gpu_driver() nmzci_conf(NMZCI_CONF_GPU_DRIVER)
+#define nmzci_conf_compress() nmzci_conf(NMZCI_CONF_COMPRESS)
+#define nmzci_conf_compress_level() nmzci_conf(NMZCI_CONF_COMPRESS_LEVEL)
+#define nmzci_conf_reply_timeout() nmzci_conf(NMZCI_CONF_REPLY_TIMEOUT)
 #define NMZCI_REPLY_TIMEOUT_MS 600000          /* reply_timeout_ms's default: inference on a big model may take a while */
-const char *nmzci_conf_cudnn_path(void); /* client.conf's cudnn_path, "" = not set */
-const char *nmzci_conf_cuda_module(void); /* client.conf's cuda_module, "" = not set */
+#define nmzci_conf_cudnn_path() nmzci_conf(NMZCI_CONF_CUDNN_PATH)
+#define nmzci_conf_cuda_module() nmzci_conf(NMZCI_CONF_CUDA_MODULE)
 void nmzci_print_outputs(const float *y, int n_out, int n_cls, const char *const *cls, int ce);
 int nmzci_read_rows(const char *path, int n_in, float **out, int *n_rows);
 void nmzci_data_defaults(nmzci_data_opts *d);
@@ -270,6 +304,21 @@ const char *nmzci_char_label(uint32_t cp, char *buf, size_t n);
 void nmzci_write(int stream, const char *p, size_t n);
 int nmzci_printf(const char *fmt, ...) CLI_PRINTF(1, 2);
 int nmzci_eprintf(const char *fmt, ...) CLI_PRINTF(1, 2);
+/* printf's text, whole, malloc'd (NULL: out of memory) */
+char *nmzci_aprintf(const char *fmt, ...) CLI_PRINTF(1, 2);
+char *nmzci_vaprintf(const char *fmt, va_list ap);
+/* *to := a malloc'd copy of s (NULL: ""), the one before freed; -1 = out of memory (*to as it was) */
+int nmzci_set_str(char **to, const char *s);
+/* a list's next page: the server's cursor, whole (it is opaque), malloc'd into *cursor; NULL = the last page (also
+ * when there is no memory: said, -1) */
+int nmzci_set_cursor(char **cursor, const char *next);
+/* a new file's path in the temporary folder (TEMP, else TMPDIR, else "."): PREFIX, 8 random hex digits, EXT
+ * (malloc'd; NULL = no memory) */
+char *nmzci_temp_path(const char *prefix, const char *ext);
+/* a layer's one-line description, and a text model's line ("" for another model), whole (malloc'd; NULL = no
+ * memory) */
+char *nmzci_layer_text(const nmz_layer *l);
+char *nmzci_net_text_line(const nmz_net *net);
 int nmzci_vprintf(const char *fmt, va_list ap);
 int nmzci_veprintf(const char *fmt, va_list ap);
 int nmzci_putchar(int c);
@@ -293,12 +342,17 @@ char *nmzci_json_stopped_object(const nmzci_state *st, int lines, const char *me
 /* the caller's facts: is the output (input) a terminal, its columns */
 int nmzci_stdout_is_tty(void);
 int nmzci_stdin_is_tty(void);
-/* a password, through the caller (nmzc_callbacks.read_secret); 0 = ok */
-int nmzci_read_password(const char *prompt, char *out, size_t n);
+/* a password, through the caller (nmzc_callbacks.read_password, else read_secret): malloc'd (the caller wipes and frees
+ * it), NULL = none */
+char *nmzci_read_password(const char *prompt);
+#define NMZCI_SECRET_ROOM 512 /* read_secret's buffer: that callback's own size (a program's of before read_password) */
 /* a line of the user's input (nmzc_callbacks.read_line): malloc'd, NULL at its end */
 char *nmzci_input_line(void);
 /* an environment variable: the caller's getenv callback, else the process's (UTF-8 on Windows); 0 = set, not empty */
 int nmzci_env_utf8(const char *name, char *out, size_t n);
+/* the same, whole: malloc'd; NULL = not set, empty, or out of memory (the process's own: nmzci_env_process_text) */
+char *nmzci_env_text(const char *name);
+char *nmzci_env_process_text(const char *name);
 const char *nmzci_getenv(const char *name); /* NULL: not set */
 
 /* platform.c — the only file that talks to the operating system */
@@ -309,10 +363,11 @@ void nmzci_timing_init(void);
 int nmzci_timing_on(void);
 void nmzci_timing(const char *fmt, ...);
 /* client.conf's default place (%APPDATA%, $XDG_CONFIG_HOME or ~/.config) */
-void nmzci_client_config_path(char *out, size_t n);
-int nmzci_home_dir(char *out, size_t n); /* HOME / USERPROFILE; 0 = found */
-/* the first line a shell command prints (password_command); 0 = it exited 0 */
-int nmzci_command_line(const char *cmd, char *out, size_t n);
+char *nmzci_client_config_path(void); /* the platform's place for client.conf: malloc'd (NULL: out of memory) */
+char *nmzci_home_text(void); /* HOME / USERPROFILE: malloc'd; NULL = not known */
+/* the first line CMD prints, whole, without its end (malloc'd; NULL: none, or out of memory); *ok = it ran and
+ * exited 0 */
+char *nmzci_command_line(const char *cmd, int *ok);
 /* CMD through the system's shell on this machine; its exit code, or -1 (platform.c) */
 int nmzci_shell_run(const char *cmd, int out_to_err);
 int nmzci_make_parents(const char *file); /* the folders of a file's path, made where missing; 0 = there */
@@ -358,6 +413,7 @@ int nmzci_write_trace(const char *path, const nmz_trace_recorder *rec, const cha
 int nmzci_json_enabled(void);
 void nmzci_json_enable(int on);
 void nmzci_json_reset(void);
+void nmzci_json_depth_free(void); /* (the context ends) */
 void nmzci_json_str(const char *k, const char *v); /* k NULL inside arrays */
 void nmzci_json_num(const char *k, double v);
 void nmzci_json_timing(double at, double step, const char *what); /* NEUROMZ_TIMING with --json */
@@ -417,6 +473,9 @@ int nmzci_remote_gate_stats(nmzci_state *st, const char *text, long from, long c
 int nmzci_remote_attention_stats(nmzci_state *st, const char *text, long from, long chars, int layer_n, int head_n,
                            nmz_attn_stats *out, int **ids, int *n, char *dataset, size_t dn);
 void nmzci_remote_free(nmzci_state *st);
+void nmzci_remote_texts_free(nmzci_remote *r); /* its malloc'd texts (the password wiped) */
+/* client.conf's path (NEUROMZ_CLIENT_CONFIG, else the platform's place): malloc'd, NULL = out of memory */
+char *nmzci_config_path(void);
 const char *nmzci_remote_where(const nmzci_state *st); /* "server HOST:PORT"; --verbose: profile, user, project */
 const char *nmzci_remote_server(const nmzci_state *st); /* "server HOST:PORT (P)": the run's provenance line */
 const char *nmzci_remote_on(const nmzci_state *st, const char *extra); /* " (on server ..., extra)" with --verbose, else "" */
@@ -452,15 +511,23 @@ typedef struct nmzci_train_end {
     double loss, target, acc, vloss, vacc, secs;
     double psnr, vpsnr; /* an image output's (NaN otherwise) */
     int batch, accumulate; /* the mini-batch and the mini-batches an update (> 1: the line says the update's samples) */
-    char val_what[410]; /* " (FILES)", " (last 10% of the data)": --verbose's validation line */
-    char where[300];    /* --verbose: " (on server ...)" after a remote run, "" */
+    const char *val_what; /* " (FILES)", " (last 10% of the data)": --verbose's validation line (the caller's, whole;
+                           * NULL = "") */
+    const char *where;    /* --verbose: " (on server ...)" after a remote run (the caller's; NULL = "") */
 } nmzci_train_end;
 void nmzci_print_train_summary(const nmzci_train_end *e);
 #define CLI_SAMPLE_LENGTH 200 /* train --sample: the characters of each sample, unless --sample-length says */
-#define CLI_SAMPLE_MAX 4000 /* (the messages say 4000) */
+#define CLI_SAMPLE_MAX 4000 /* a server's sample_length: 1 to 4000 (PROTOCOL.md, train-sample; the message says 4000) */
 /* "  AUC per output (validation): 1 0.93 2 0.71" when any is known; --json "output_auc" */
 void nmzci_warn_collapse(int bit, int a, int b, int layer, double v, int epoch); /* the collapse warnings */
-void nmzci_keep_output_metrics(const nmz_epoch_info *info, double *auc, double *acc, int *n);
+/* the kept epoch's AUC and accuracy per output, as many outputs as it has (malloc'd, grown: they were 64 before
+ * 2.0.0's round 5a, the rest dropped) */
+typedef struct nmzci_out_metrics {
+    double *auc, *acc;
+    int n, cap;
+} nmzci_out_metrics;
+void nmzci_keep_output_metrics(const nmz_epoch_info *info, nmzci_out_metrics *m);
+void nmzci_out_metrics_free(nmzci_out_metrics *m);
 void nmzci_print_output_accuracy(const char *what, const char *key, const double *acc, int n);
 void nmzci_print_output_metrics(const double *auc, const double *acc, int n);
 /* cmd_train.c: the epoch line of train (shared with remote training) */
@@ -522,7 +589,7 @@ typedef struct nmzci_answer {
 int nmzci_chat_piece(void *user, const char *p, size_t n); /* user: a nmzci_answer; non-zero: out of memory */
 /* a chat session on the server (chat.open, chat.turn, chat.close): 0, or non-zero with the error printed.
  * The turn sends g's prime, length, temperature, top-k, seed, context and stops and streams the answer to a */
-int nmzci_remote_chat_open(nmzci_state *st, char *sid, size_t n);
+int nmzci_remote_chat_open(nmzci_state *st, char **sid); /* *sid malloc'd (the server's session, whole) */
 int nmzci_remote_chat_turn(nmzci_state *st, const char *sid, const nmz_gen_opts *g, nmzci_answer *a, int *reused);
 void nmzci_remote_chat_close(nmzci_state *st, const char *sid);
 int nmzci_show_gates(nmzci_state *st, int argc, char **argv);

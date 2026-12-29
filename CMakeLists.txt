@@ -22,11 +22,11 @@ endif()
 
 set(NMZC_TOP_LEVEL ${PROJECT_IS_TOP_LEVEL})
 if(NMZC_TOP_LEVEL)
-  set(NMZ_LIBRARY_REF "09d51cb25b23baa2c21b7a0e57bde8eb8b4e8480" CACHE STRING
+  set(NMZ_LIBRARY_REF "f562ff6b9702f7754f7111a683329432c8e2a8b4" CACHE STRING
       "Commit of the NeuroMZ library fetched from GitHub (a full SHA on its 2.3.0-dev; a branch or tag to try one)")
   set(NMZ_LIBRARY_REPO "https://github.com/mzprog/neuromz.git" CACHE STRING "Git URL of the NeuroMZ library")
   set(NMZ_LOCAL_PATH "" CACHE PATH "A local checkout of the library instead (e.g. ../neuromz)")
-  set(NMZP_REF "f28f91fe52ee2430a56c8d621809007986f7025c" CACHE STRING
+  set(NMZP_REF "fe60e66c66bef3f989492756c32fa065c288dc18" CACHE STRING
       "Commit of neuromz-protocol fetched from GitHub (a full SHA on its 2.3.0-dev; a branch or tag to try one)")
   set(NMZP_REPO "https://github.com/mzprog/neuromz-protocol.git" CACHE STRING "Git URL of neuromz-protocol")
   set(NMZP_LOCAL_PATH "" CACHE PATH "A local checkout of neuromz-protocol instead (e.g. ../neuromz-protocol)")
