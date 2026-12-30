@@ -480,9 +480,9 @@ static int show_importance(nmzci_state *st, int argc, char **argv) {
         } else if (!strcmp(argv[i], "--repeats") || !strcmp(argv[i], "--seed")) {
             const char *opt = argv[i];
             if (!(v = nmzci_opt_value(argc, argv, &i))) return 1;
-            if (!nmzci_parse_int(v, !strcmp(opt, "--seed") ? 0 : 1, !strcmp(opt, "--seed") ? 2147483647L : 1000, &n))
+            if (!nmzci_parse_int(v, !strcmp(opt, "--seed") ? 0 : 1, 2147483647L, &n)) /* (--repeats: any, it was 1..1000) */
                 return fail(!strcmp(opt, "--seed") ? "--seed needs a whole number >= 0, got '%s'"
-                                                  : "--repeats needs 1..1000, got '%s'",
+                                                  : "--repeats needs a positive whole number, got '%s'",
                             v);
             if (!strcmp(opt, "--seed")) io.seed = (uint64_t)n;
             else io.repeats = (int)n;
@@ -709,8 +709,14 @@ static int show_tokens(nmzci_state *st) {
     nmzci_json_end_arr();
     if (ns) {
         nmzci_printf("  special:");
-        for (k = 0; k < ns; k++) nmzci_printf(" %d %s", nmz_bpe_special_id(bp, k),
-                                       nmz_net_unit_label(st->net, nmz_bpe_special_id(bp, k), nmzci_print_is_ascii(), lbl, sizeof lbl));
+        for (k = 0; k < ns; k++) { /* each label whole (nmz_net_unit_label_size: it was cut to 159 bytes) */
+            int id = nmz_bpe_special_id(bp, k);
+            size_t ln = nmz_net_unit_label_size(st->net, id, nmzci_print_is_ascii());
+            char *whole = malloc(ln ? ln : 1);
+            if (whole) nmz_net_unit_label(st->net, id, nmzci_print_is_ascii(), whole, ln ? ln : 1);
+            nmzci_printf(" %d %s", id, whole ? whole : nmz_net_unit_label(st->net, id, nmzci_print_is_ascii(), lbl, sizeof lbl));
+            free(whole);
+        }
         nmzci_printf("\n");
     }
     for (k = 0; k < shown; k++) { /* four to a line, each in 18 columns */
@@ -842,7 +848,7 @@ int cmd_show(nmzci_state *st, int argc, char **argv) {
         show_filters(st);
         return 0;
     }
-    if (st->remote.active && st->remote.model[0]) /* a model on a server: its name there and its versions */
+    if (st->remote.active && NMZCI_S(st->remote.model)[0]) /* a model on a server: its name there and its versions */
         nmzci_remote_show_heading(st);
     else
         nmzci_printf("Network %s%s\n", st->path ? st->path : "(not saved yet)", st->dirty && st->path ? "  [unsaved changes]" : "");

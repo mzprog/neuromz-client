@@ -313,20 +313,32 @@ int nmzc_has(nmzc_ctx *ctx, const char *capability) {
     nmzci_state *st = &ctx->st;
     nmzp_client *c = NULL;
     int has = -1;
+    nmzci_failure_clear(ctx);
     if (st->remote.active) {
-        nmzp_error e = {0};
+        reply rp;
+        int lost = 0;
+        memset(&rp, 0, sizeof rp);
         fresh_link(st);
         nmzci_capture_begin(1);
         c = nmzci_remote_client(st);
-        if (c && !c->connected && nmzp_client_connect(c, &e)) c = NULL;
-        nmzp_error_clear(&e);
+        if (c && !c->connected && nmzp_client_connect(c, &rp.e)) lost = 1;
         {
             char *out = NULL, *err = NULL;
-            nmzci_capture_end(&out, &err);
+            nmzci_capture_end(&out, &err); /* (what connecting said: the failure) */
             free(out);
             free(err);
         }
+        if (lost) { /* why it cannot be reached, as nmzc_ask says it (nmzc_failure_get) */
+            rp.status = -1;
+            failed(st, &rp);
+            c = NULL;
+        } else if (!c && !ctx->failure.failed) {
+            nmzci_failure_message(ctx, "out of memory", 13);
+        }
+        nmzp_error_clear(&rp.e);
         if (c) has = nmzp_client_has(c, capability) ? 1 : 0;
+    } else {
+        no_server();
     }
     NMZC_LEAVE();
     return has;
@@ -400,7 +412,7 @@ int nmzc_plan(nmzc_ctx *ctx, const char *project, const char *model, const char 
     NMZC_ENTER(ctx);
     nmzci_state *st = &ctx->st;
     reply fail;
-    char own[sizeof st->remote.project];
+    char *own = st->remote.project, *given = NULL; /* (the session's project, NULL or its own, put back after) */
     int rc;
     nmzci_failure_clear(ctx);
     *jobs = NULL;
@@ -409,12 +421,21 @@ int nmzc_plan(nmzc_ctx *ctx, const char *project, const char *model, const char 
         NMZC_LEAVE();
         return rc;
     }
-    memcpy(own, st->remote.project, sizeof own);
-    if (project && *project) snprintf(st->remote.project, sizeof st->remote.project, "%s", project);
+    if (project && *project) {
+        if (!(given = nmzci_strdup(project))) {
+            nmzci_failure_message(ctx, "out of memory", 13);
+            NMZC_LEAVE();
+            return -1;
+        }
+        st->remote.project = given;
+    }
     fresh_link(st);
     nmzci_capture_begin(1);
     rc = nmzci_plan_find(st, model, batch_in, batch, n, jobs, &fail);
-    memcpy(st->remote.project, own, sizeof own);
+    if (given) {
+        free(given);
+        st->remote.project = own;
+    }
     {
         char *out = NULL, *err = NULL;
         nmzci_capture_end(&out, &err);

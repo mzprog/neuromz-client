@@ -47,16 +47,17 @@ typedef struct nmzci_remote {
     int no_login;             /* the password could not be had (its error is printed): no client, no further message */
     char *password_env;       /* the variable it comes from (NULL: NEUROMZ_PASSWORD) */
     char *password_command;   /* or a command that prints it (a password manager) */
-    char project[65];  /* the project requests act in ("" = the server's default for the user) */
+    char *project;     /* the project requests act in (NULL or "" = the server's default for the user; whole, malloc'd:
+                        * it was project[65] before 2.0.0's round 5c) */
     char project_from[48]; /* where project came from: "--project", "NEUROMZ_PROJECT", "project use", "profile" */
     char save[8];      /* server | client */
     char *keep_alive;  /* --keep-alive DURATION: the GPU stays loaded after each request (whole, malloc'd; NULL = none) */
-    char model[80];    /* the current model on the server, "" = none */
+    char *model;       /* the current model on the server (NULL or "" = none; whole, malloc'd: it was model[80]) */
     char *from_file;   /* the local file it was uploaded from (-m FILE, load FILE), NULL = none */
-    long fetched;      /* version of the copy in st->net (display commands), 0 = none */
+    int64_t fetched;   /* version of the copy in st->net (display commands), 0 = none */
     void *client;      /* nmzp_client */
     void *info;        /* nmzp_val: `-m NAME`'s models.describe answer, for the command that follows (one use) */
-    char info_model[96]; /* the model it describes */
+    char *info_model;    /* the model it describes (malloc'd; NULL = none) */
     int detach;          /* --detach: a job is submitted, its id printed, and the command returns */
     char *queue_batch;    /* --queue-batch B: the job joins batch B (whole, malloc'd; NULL = none) */
     char last_job[32];    /* the job a detached command submitted last (train --stages) */
@@ -184,10 +185,11 @@ int nmzci_gen_diffuse_args(int argc, char **argv, const char **text, const char 
  * bytes (a server's); where: "" or a server's note */
 int nmzci_gen_write_images(const float *px, const unsigned char *const *png, const size_t *len, int64_t count, int64_t c,
                          int64_t h, int64_t w, const char *out, const nmz_diffuse_opts *o, const char *where);
-void nmzci_print_train_head(int cancelled, int converged, int early, long epochs, long best, double loss, double target);
+void nmzci_print_train_head(int cancelled, int converged, int early, int64_t epochs, int64_t best, double loss,
+                            double target);
 int nmzci_groups_arg(const char *spec, char **out);
 /* --checkpoint-every N (epochs) or a time: 30m, 2h (minutes; 0m: none); the other one -1. 1 = bad (said) */
-int nmzci_checkpoint_arg(const char *v, long *epochs, long *minutes);
+int nmzci_checkpoint_arg(const char *v, int64_t *epochs, int64_t *minutes);
 char *nmzci_checkpoint_path(const char *model); /* beside the model's file, else here (malloc'd; NULL = no memory) */
 #define CLI_CHECKPOINT_MINUTES 30 /* a local run's checkpoints, as a server's default (checkpoint_minutes) */
 void nmzci_sleep_ms(int ms);
@@ -476,11 +478,11 @@ int nmzci_remote_view(nmzci_state *st, int apply, const nmz_tensor *x, const nmz
                     char **lines, size_t *n_lines);
 /* show gates, show attention of a server's model: the statistics computed by the server (text NULL: of the
  * model's training data there, chars from character `from`, 0 = its default); dataset gets the training
- * data's name */
+ * data's name, whole ("" for a text; the context's, as nmzci_remote_data's) */
 int nmzci_remote_gate_stats(nmzci_state *st, const char *text, int64_t from, int64_t chars, nmz_gate_stats *out, int64_t *n,
-                      char *dataset, size_t dn);
+                      const char **dataset);
 int nmzci_remote_attention_stats(nmzci_state *st, const char *text, int64_t from, int64_t chars, int layer_n, int head_n,
-                           nmz_attn_stats *out, int **ids, int64_t *n, char *dataset, size_t dn);
+                           nmz_attn_stats *out, int **ids, int64_t *n, const char **dataset);
 void nmzci_remote_free(nmzci_state *st);
 void nmzci_remote_texts_free(nmzci_remote *r); /* its malloc'd texts (the password wiped) */
 /* client.conf's path (NEUROMZ_CLIENT_CONFIG, else the platform's place): malloc'd, NULL = out of memory */
@@ -492,7 +494,7 @@ const char *nmzci_remote_on(const nmzci_state *st, const char *extra); /* " (on 
 typedef struct nmzci_prog {
     int every, quiet, tty, max_epochs, ce, has_val;
     int drawn; /* characters of the live line now on screen (0 = none) */
-    long epoch;     /* the epoch running, 1-based: never less than before */
+    int64_t epoch;  /* the epoch running, 1-based: never less than before */
     double frac;    /* the part of the run done, 0..1: never less than before */
     double t0, last_draw, loss, val;
     double after;   /* a plan's stages after this run, in seconds (jobs wait MODEL); -1: none */
@@ -500,9 +502,9 @@ typedef struct nmzci_prog {
     char phase[48]; /* what the epoch is at: "training 45%", "validating 45%", "saving"; "" between epochs */
 } nmzci_prog;
 void nmzci_prog_init(nmzci_prog *p, int max_epochs, int every, int has_val, int ce, int quiet);
-void nmzci_prog_batch(nmzci_prog *p, long epoch, int64_t batch, int64_t n_batches);
+void nmzci_prog_batch(nmzci_prog *p, int64_t epoch, int64_t batch, int64_t n_batches);
 /* the passes after an epoch's mini-batches: WHAT (evaluating, validating) done of total samples, or saving (total 0) */
-void nmzci_prog_phase(nmzci_prog *p, long epoch, const char *what, long long done, long long total);
+void nmzci_prog_phase(nmzci_prog *p, int64_t epoch, const char *what, long long done, long long total);
 /* work that is not by epochs (a ranking's passes): what it is at, and the part F of it done (never back) */
 void nmzci_prog_part(nmzci_prog *p, const char *what, double f);
 void nmzci_prog_epoch(nmzci_prog *p, const nmz_epoch_info *info);
@@ -516,7 +518,7 @@ double nmzci_prog_left(const nmzci_prog *p);
 typedef struct nmzci_train_end {
     int cancelled, converged, early, ce;
     int in_training; /* (2.3.0) loss and accuracy measured as the one epoch trained, not by a pass after it */
-    long epochs, best;
+    int64_t epochs, best;
     double loss, target, acc, vloss, vacc, secs;
     double psnr, vpsnr; /* an image output's (NaN otherwise) */
     int64_t batch;
@@ -527,7 +529,7 @@ typedef struct nmzci_train_end {
 } nmzci_train_end;
 void nmzci_print_train_summary(const nmzci_train_end *e);
 #define CLI_SAMPLE_LENGTH 200 /* train --sample: the characters of each sample, unless --sample-length says */
-#define CLI_SAMPLE_MAX 4000 /* a server's sample_length: 1 to 4000 (PROTOCOL.md, train-sample; the message says 4000) */
+#define CLI_SAMPLE_MAX 4000 /* a server's sample_length before no-fixed-limits: 1 to 4000 (PROTOCOL.md, train-sample) */
 /* "  AUC per output (validation): 1 0.93 2 0.71" when any is known; --json "output_auc" */
 void nmzci_warn_collapse(int bit, int64_t a, int64_t b, int layer, double v, int epoch); /* the collapse warnings */
 /* the kept epoch's AUC and accuracy per output, as many outputs as it has (malloc'd, grown: they were 64 before

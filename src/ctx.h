@@ -25,7 +25,7 @@ typedef struct nmzci_failure {
     char *message, *server_message; /* NULL = "" */
     char name[64]; /* an error's name (§11's words, 20 bytes at most) */
     char job[32];  /* a job id (nmzp_error.job) */
-    long retry_after_s;
+    int64_t retry_after_s;
 } nmzci_failure;
 
 struct nmzc_ctx {
@@ -75,6 +75,7 @@ struct nmzc_ctx {
     /* remote.c */
     int gpu_driver_noted;
     char *detach_msg;                  /* (whole, malloc'd: it was detach_msg[300]) */
+    int detach_depth; /* following a job: its begins not yet ended (a wait in parts nests them: one stoppable wait) */
     char *job_told, *job_state_told;   /* the last NMZC_EVENT_JOB (malloc'd; NULL = none) */
     /* remote_config.c */
     char *conf[NMZCI_CONF_N]; /* client.conf's preferences as it has them (malloc'd, NULL = not set) */
@@ -83,13 +84,17 @@ struct nmzc_ctx {
     int checkpoint_minutes, transfer_retries, hashes_kept, poll_ms, detach_wait_s, history;
     int conf_has_text;                    /* nmzc_profile_read_text: client.conf is this text (NULL: no file), */
     const char *conf_text, *conf_text_path; /* at that path */
-    char server_buf[400], where_buf[1000]; /* (room for the host, a profile, a user and a project: names) */
+    char server_buf[400];                  /* (room for the host and a profile's name) */
+    char *where_buf;                       /* nmzci_remote_where's (malloc'd, only ever grown: a pointer it gave */
+    size_t where_room;                     /* stays good while the text is the same; it was where_buf[1000]) */
     char *on_text;                         /* nmzci_remote_on's last (malloc'd: it was on_buf[1200]) */
     /* remote_data.c */
     struct {
         char *name, *path;
     } *names;
     int n_names, cap_names;
+    char **kept;      /* nmzci_remote_data's dataset names, whole, each once (malloc'd: the callers' ds[96] before) */
+    size_t n_kept, cap_kept;
     char *with_files; /* nmzci_with_files' last text */
     /* util.c */
     char fmt_out[4][32];
@@ -124,6 +129,9 @@ void nmzci_leave(nmzc_ctx *before);
 
 /* the stop of stoppable work: on = begins (the flag cleared) or ends; kind NMZC_STOP_*; message: DETACH's */
 void nmzci_stoppable(int kind, int on, const char *message);
+/* the same within work of that kind that goes on (a wait that follows its job in parts): the event alone, a stop
+ * asked for meanwhile still asked */
+void nmzci_stoppable_inner(int kind, int on, const char *message);
 int nmzci_stopped(void); /* asked to stop (nmzc_request_stop, the stop callback) */
 int nmzci_wait_ms(int ms); /* a wait that a stop ends at once: 1 = it was stopped */
 const volatile sig_atomic_t *nmzci_stop_flag(void);
@@ -149,7 +157,7 @@ const char *nmzci_stopped_by(void);
 /* the caller's options: a profile's password key is taken; the password it gave ("" = none) */
 const char *nmzci_given_password(void);
 /* a server's error, for nmzc_failure_get */
-void nmzci_note_failure(int code, const char *name, const char *message, const char *job, long retry_after_s);
+void nmzci_note_failure(int code, const char *name, const char *message, const char *job, int64_t retry_after_s);
 /* the context's failure: none (its texts freed); or failed, with this message (n bytes of it) */
 void nmzci_failure_clear(nmzc_ctx *c);
 void nmzci_failure_message(nmzc_ctx *c, const char *message, size_t n);

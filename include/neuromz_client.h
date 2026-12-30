@@ -12,6 +12,7 @@
 #define NEUROMZ_CLIENT_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -70,7 +71,7 @@ typedef struct nmzc_ctx nmzc_ctx;
 typedef struct nmzc_progress {
     int what;          /* NMZC_PROGRESS_* */
     int now;           /* 1: a change worth showing at once (a new phase or epoch); 0: one of many */
-    long epoch;        /* the epoch running, 1-based (0: not known) */
+    int64_t epoch;     /* the epoch running, 1-based (0: not known; a long before 2.0.0's round 5c) */
     int max_epochs;    /* the run's epochs (0: not known) */
     double fraction;   /* the part of the run done, 0..1 (it never goes back) */
     const char *phase; /* what the epoch is at: "training 45%", "validating 45%", "saving"; "" between epochs */
@@ -158,7 +159,8 @@ NMZC_API void nmzc_destroy(nmzc_ctx *ctx);
  * program (argv[0] is skipped, as in main). The global options are read (--json, --profile, -m FILE, ...),
  * the client configuration and the server are set up, and CMD runs (with -m's load before it and -o's save
  * after it). Without CMD nothing runs: *shell is set to 1 and the caller reads the commands (nmzc_run_line)
- * until their end. Returns the exit code so far (0 = ok; 2 = the command line or the configuration is wrong).
+ * until their end. Returns the exit code so far (0 = ok; 2 = the command line or the configuration is wrong: why is in
+ * nmzc_failure_get, as a command's failure is, since 2.0.0's round 5c).
  * Once a session (nmzc_finish ends it); nmzc_run without it starts one as `neuromz` alone would. The arguments
  * must stay valid until nmzc_finish. */
 NMZC_API int nmzc_start(nmzc_ctx *ctx, int argc, char **argv, int *shell);
@@ -168,7 +170,7 @@ NMZC_API int nmzc_run(nmzc_ctx *ctx, int argc, char **argv);
 
 /* A line of the shell: split into words as the shell does (`help quoting`, ~ expanded) and run.
  * An empty line runs nothing; *ran (may be NULL) says whether a command ran. A line that cannot be split
- * writes "error: ..." and returns 1. */
+ * writes "error: ..." and returns 1 (nmzc_failure_get has it). */
 NMZC_API int nmzc_run_line(nmzc_ctx *ctx, const char *line, int *ran);
 
 /* The words of a line as the shell splits them, ~ expanded (malloc'd; nmzc_free_words): their number, 0 for
@@ -200,7 +202,8 @@ typedef struct nmzc_failure {
                                  * until its next command or call that can fail (they were message[1200] and
                                  * server_message[1024], cut to fit, before 2.0.0's round 5a) */
     char job[32];        /* the job the error is about ("" = none) */
-    long retry_after_s;  /* a login locked after too many failures: the seconds to wait (0 = none) */
+    int64_t retry_after_s; /* a login locked after too many failures: the seconds to wait (0 = none; a long before
+                            * 2.0.0's round 5c) */
 } nmzc_failure;
 NMZC_API void nmzc_failure_get(const nmzc_ctx *ctx, nmzc_failure *f);
 
@@ -269,7 +272,8 @@ NMZC_API int nmzc_ask(nmzc_ctx *ctx, const void *request, size_t n, struct nmzp_
  * write (to free, also when it failed) */
 NMZC_API int nmzc_ask_download(nmzc_ctx *ctx, const void *request, size_t n, struct nmzp_val **head,
                                int (*write)(void *user, const void *p, size_t n), void *user);
-/* the server has this capability: 1, or 0; -1 when it cannot be reached (it is connected to for it) */
+/* the server has this capability: 1, or 0; -1 when it cannot be reached (it is connected to for it), and
+ * nmzc_failure_get says why (since 2.0.0's round 5c) */
 NMZC_API int nmzc_has(nmzc_ctx *ctx, const char *capability);
 /* A size of data that a request would carry (a dimension, a count of rows or elements, an index: PROTOCOL §4.5; what
  * names it in the message, e.g. "--limit"): 1 = it may be sent (it fits in 32 bits, or the server reads sizes whole:
@@ -325,7 +329,8 @@ typedef struct nmzc_preset {
 } nmzc_preset;
 /* All of them, by name: *out to free(). 0 = ok; -1 = failed. */
 NMZC_API int nmzc_preset_list(nmzc_ctx *ctx, nmzc_preset **out, size_t *count);
-/* Its arguments of `new` (*args, nmzc_preset_args_free) and its summary. 0 = ok; -1 = there is none. */
+/* Its arguments of `new` (*args, nmzc_preset_args_free) and its summary. 0 = ok; -1 = there is none (said in
+ * nmzc_failure_get since 2.0.0's round 5c). */
 NMZC_API int nmzc_preset_args(nmzc_ctx *ctx, const char *name, char ***args, int *count, char *summary, size_t n);
 NMZC_API void nmzc_preset_args_free(char **args, int count);
 /* `preset save NAME ARGS...`, `preset delete NAME`, `preset restore [NAME]` (NULL or "": all; *count written).

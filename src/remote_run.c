@@ -18,7 +18,7 @@ int nmzci_r_test(nmzci_state *st, int argc, char **argv) {
     const char *spec = NULL, *out_path = NULL;
     int64_t limit = 0, batch = 0;
     int i, header = -1, kind, img_out;
-    char ds[96];
+    const char *ds = NULL;
     req r;
     reply info, rp;
     nmzci_data_opts d;
@@ -40,8 +40,8 @@ int nmzci_r_test(nmzci_state *st, int argc, char **argv) {
         else if (!strcmp(argv[i], "--out") && i + 1 < argc) out_path = argv[++i];
         else if (!strcmp(argv[i], "--batch")) {
             const char *v = nmzci_opt_value(argc, argv, &i);
-            if (!v || !nmzci_parse_int(v, 1, 1000000, &batch))
-                return v ? nmzci_fail("--batch needs 1 to 1000000 rows (sequences) a pass, got '%s'", v) : 1;
+            if (!v || !nmzci_parse_int(v, 1, INT64_MAX, &batch)) /* (any; a server before no-fixed-limits: below) */
+                return v ? nmzci_fail("--batch needs a positive number of rows (sequences) a pass, got '%s'", v) : 1;
         } else if (!strcmp(argv[i], "--header") || !strcmp(argv[i], "--no-header")) header = !strcmp(argv[i], "--header");
         else if (nmzci_is_option(argv[i])) return nmzci_fail("unknown option '%s' for test", argv[i]);
         else spec = argv[i];
@@ -57,7 +57,13 @@ int nmzci_r_test(nmzci_state *st, int argc, char **argv) {
     if (d.noise > 0 && d.diffusion) return nmzci_fail("--noise: a diffusion model draws its own noise (--seed N picks it)%s", "");
     if (d.noise > 0 && !img_out) return nmzci_fail("--noise is for an image-output model (C:out)%s", "");
     if (batch > 0 && ((nmzci_remote_client(st) && nmzci_fetch_caps(st)) || nmzci_need_cap(st, "test-batch", "test --batch"))) return 1;
-    if (nmzci_selection_caps(st, &d) || nmzci_remote_data(st, spec, 1, kind, ds, sizeof ds)) return 1;
+    if (batch > 1000000) { /* (a server before no-fixed-limits: 1 to 1000000 rows a pass) */
+        char *what = nmzci_aprintf("--batch %" PRId64, batch);
+        int bad = nmzci_old_limit(st, what ? what : "--batch", batch, 1000000, "a test pass of at most 1000000 rows");
+        free(what);
+        if (bad) return 1;
+    }
+    if (nmzci_selection_caps(st, &d) || nmzci_remote_data(st, spec, 1, kind, &ds)) return 1;
     if (out_path || st->remote.detach) { /* the rows as a predict job (with the targets), then the aggregate from its result */
         follow s;
         nmzp_val *res = NULL;
@@ -86,7 +92,7 @@ int nmzci_r_test(nmzci_state *st, int argc, char **argv) {
     begin(&r, "models.test");
     nmzci_put_selection(st, &r, &d);
     nmzci_keep_alive_arg(st, &r.w);
-    nmzp_mw_kstr(&r.w, "name", st->remote.model);
+    nmzp_mw_kstr(&r.w, "name", NMZCI_S(st->remote.model));
     nmzp_mw_kstr(&r.w, "dataset", ds);
     nmzci_req_size(st, &r, "--limit", limit);
     if (limit > 0) nmzp_mw_kint(&r.w, "limit", limit);
@@ -218,7 +224,8 @@ static int r_predict_rows(nmzci_state *st, const char *path, int ce) {
         long long room_in = (long long)c->max_frame - 4096, room_out = (long long)c->max_frame_out - 4096 - 16LL * n_out;
         long long by_in = room_in / (4 * n_in), by_out = room_out / (4 * n_out + 12);
         long long p = by_in < by_out ? by_in : by_out;
-        if (p > 100000) p = 100000; /* the reference server's own limit per request */
+        if (p > 100000 && !nmzp_client_has(c, "no-fixed-limits")) p = 100000; /* (a server before it: its limit per
+                                                                                * request; a newer one has none) */
         if (p < 1 && c->max_message > 0) p = 1; /* a row larger than a frame: one a request, as a stream */
         if (p < 1) {
             nmzci_fail("one row of the model's inputs or outputs does not fit a frame, and the server takes no larger "
@@ -236,7 +243,7 @@ static int r_predict_rows(nmzci_state *st, const char *path, int ce) {
         const unsigned char *ob;
         begin(&r, "models.predict");
         nmzci_keep_alive_arg(st, &r.w);
-        nmzp_mw_kstr(&r.w, "name", st->remote.model);
+        nmzp_mw_kstr(&r.w, "name", NMZCI_S(st->remote.model));
         nmzp_mw_key(&r.w, "inputs");
         nmzp_mw_f32(&r.w, x + (size_t)at * (size_t)n_in, (size_t)b * (size_t)n_in);
         nmzci_device_arg(st, &r.w);
@@ -307,7 +314,7 @@ int nmzci_r_predict(nmzci_state *st, int argc, char **argv) {
         if (batch) { /* every row of a file: a predict job, the rows downloaded */
             const char *out_path = NULL;
             int64_t limit = 0;
-            char ds[96];
+            const char *ds;
             follow s;
             double t0 = nmzci_now();
             nmzci_data_opts d;
@@ -324,7 +331,7 @@ int nmzci_r_predict(nmzci_state *st, int argc, char **argv) {
                 else return nmzci_fail("unknown argument '%s' for predict --data", argv[i]);
             }
             if (!data) return nmzci_fail("usage: predict --data FILE [--out FILE.csv] [--limit N]%s", NULL);
-            if (nmzci_selection_caps(st, &d) || nmzci_remote_data(st, data, 1, 0, ds, sizeof ds)) return 1;
+            if (nmzci_selection_caps(st, &d) || nmzci_remote_data(st, data, 1, 0, &ds)) return 1;
             rc = nmzci_predict_job(st, ds, &d, 0, limit, out_path ? out_path : "-", &s);
             if (!rc && !s.detached) {
                 nmzp_val *res = s.result.len ? nmzp_decode(s.result.data, s.result.len, NULL, 0) : NULL;
@@ -347,10 +354,10 @@ int nmzci_r_predict(nmzci_state *st, int argc, char **argv) {
     }
     begin(&r, "models.predict");
     nmzci_keep_alive_arg(st, &r.w);
-    nmzp_mw_kstr(&r.w, "name", st->remote.model);
+    nmzp_mw_kstr(&r.w, "name", NMZCI_S(st->remote.model));
     if (sample > 0) {
-        char ds[96];
-        if (nmzci_remote_data(st, data ? data : "mnist:test", 1, 0, ds, sizeof ds)) {
+        const char *ds;
+        if (nmzci_remote_data(st, data ? data : "mnist:test", 1, 0, &ds)) {
             nmzp_buf_free(&r.b);
             return 1;
         }
@@ -474,7 +481,7 @@ static int r_generate_image(nmzci_state *st, int argc, char **argv, const reply 
     if (nmzci_gen_image_args(argc, argv, &in, &out, &resize) || nmzci_need_cap(st, "image-output", "generate of an image")) return 1;
     if (!(img = nmzci_read_file(in, &len))) return nmzci_fail_file("--image", in);
     begin(&r, "models.generate");
-    nmzp_mw_kstr(&r.w, "name", st->remote.model);
+    nmzp_mw_kstr(&r.w, "name", NMZCI_S(st->remote.model));
     nmzp_mw_kbin(&r.w, "image", img, len);
     free(img);
     if (resize) nmzp_mw_kbool(&r.w, "resize", 1);
@@ -518,7 +525,7 @@ static int r_generate_diffusion(nmzci_state *st, int argc, char **argv, const re
     if (nmzci_gen_diffuse_args(argc, argv, &text, &out, &o, &count) || nmzci_need_cap(st, "diffusion", "generate of a diffusion model"))
         return 1;
     begin(&r, "models.generate");
-    nmzp_mw_kstr(&r.w, "name", st->remote.model);
+    nmzp_mw_kstr(&r.w, "name", NMZCI_S(st->remote.model));
     if (*text) nmzp_mw_kstr(&r.w, "prime", text);
     nmzp_mw_kint(&r.w, "steps", o.steps);
     nmzp_mw_kfloat(&r.w, "guidance", o.guidance);
@@ -600,7 +607,7 @@ int nmzci_r_generate(nmzci_state *st, int argc, char **argv) {
     stream = nmzp_client_has(nmzci_remote_client(st), "generate-stream") && count <= 1 && !nmzci_json_enabled() && !dest.out;
 again:
     begin(&r, stream ? "models.generate_stream" : "models.generate");
-    nmzp_mw_kstr(&r.w, "name", st->remote.model);
+    nmzp_mw_kstr(&r.w, "name", NMZCI_S(st->remote.model));
     if (prime) nmzp_mw_kstr(&r.w, "prime", prime);
     n_stops = 0;
     for (i = 1; i < argc; i++) {
@@ -612,8 +619,8 @@ again:
         for (k = 0; map[k].flag && strcmp(map[k].flag, argv[i]); k++) {
         }
         if (!strcmp(argv[i], "--data") && i + 1 < argc) {
-            char ds[96];
-            if (nmzci_remote_data(st, argv[++i], 0, 1, ds, sizeof ds)) {
+            const char *ds;
+            if (nmzci_remote_data(st, argv[++i], 0, 1, &ds)) {
                 nmzp_buf_free(&r.b);
                 goto fail;
             }
@@ -831,7 +838,7 @@ int nmzci_remote_predict_one(nmzci_state *st, const float *x, int64_t n_in, floa
     const unsigned char *ob;
     begin(&r, "models.predict");
     nmzci_keep_alive_arg(st, &r.w);
-    nmzp_mw_kstr(&r.w, "name", st->remote.model);
+    nmzp_mw_kstr(&r.w, "name", NMZCI_S(st->remote.model));
     nmzp_mw_key(&r.w, "inputs");
     nmzp_mw_f32(&r.w, x, (size_t)n_in);
     nmzci_device_arg(st, &r.w);
@@ -855,13 +862,13 @@ int nmzci_remote_predict_one(nmzci_state *st, const float *x, int64_t n_in, floa
  * server's default) and answers the numbers; they fill the library's structs, so the views print as they do
  * for a model here. *n: the characters; dataset: the training data's name ("" for a text) */
 static int inspect_call(nmzci_state *st, const char *op, const char *text, int64_t from, int64_t chars, int layer_n,
-                        int head_n, reply *rp, int64_t *n, char *dataset, size_t dn) {
+                        int head_n, reply *rp, int64_t *n, const char **dataset) {
     req r;
     long long c = 0;
     if (nmzci_need_cap(st, "model-inspect", op[7] == 'g' ? "show gates" : "show attention")) return 1;
     begin(&r, op);
     nmzci_keep_alive_arg(st, &r.w);
-    nmzp_mw_kstr(&r.w, "name", st->remote.model);
+    nmzp_mw_kstr(&r.w, "name", NMZCI_S(st->remote.model));
     if (text) {
         nmzp_mw_kstr(&r.w, "text", text);
     } else {
@@ -880,7 +887,11 @@ static int inspect_call(nmzci_state *st, const char *op, const char *text, int64
     }
     if (!nmzp_get_int(rp->v, "characters", &c)) nmzp_get_int(rp->v, "tokens", &c); /* the text's length in its units */
     *n = c;
-    snprintf(dataset, dn, "%s", nmzp_get_str(rp->v, "dataset") ? nmzp_get_str(rp->v, "dataset") : "");
+    if (!(*dataset = nmzci_keep_name(nmzp_get_str(rp->v, "dataset") ? nmzp_get_str(rp->v, "dataset") : ""))) {
+        *dataset = "";
+        nmzci_reply_free(rp);
+        return nmzci_fail("out of memory%s", "");
+    }
     return 0;
 }
 
@@ -894,13 +905,13 @@ static int doubles(const nmzp_val *a, size_t n, double **out) {
 }
 
 int nmzci_remote_gate_stats(nmzci_state *st, const char *text, int64_t from, int64_t chars, nmz_gate_stats *out, int64_t *n,
-                      char *dataset, size_t dn) {
+                      const char **dataset) {
     reply rp;
     const nmzp_val *ls;
     size_t i;
     int k, b, bad = 0;
     memset(out, 0, sizeof *out);
-    if (inspect_call(st, "models.gates", text, from, chars, 0, 0, &rp, n, dataset, dn)) return 1;
+    if (inspect_call(st, "models.gates", text, from, chars, 0, 0, &rp, n, dataset)) return 1;
     ls = nmzp_get(rp.v, "layers");
     if (!ls || ls->type != NMZP_ARRAY || !(out->layers = calloc(ls->n ? ls->n : 1, sizeof *out->layers))) bad = 1;
     for (i = 0; !bad && i < ls->n; i++) {
@@ -934,7 +945,7 @@ int nmzci_remote_gate_stats(nmzci_state *st, const char *text, int64_t from, int
 }
 
 int nmzci_remote_attention_stats(nmzci_state *st, const char *text, int64_t from, int64_t chars, int layer_n, int head_n,
-                           nmz_attn_stats *out, int **ids, int64_t *n, char *dataset, size_t dn) {
+                           nmz_attn_stats *out, int **ids, int64_t *n, const char **dataset) {
     reply rp;
     const nmzp_val *ls, *iv;
     const unsigned char *wb;
@@ -943,7 +954,7 @@ int nmzci_remote_attention_stats(nmzci_state *st, const char *text, int64_t from
     int bad = 0;
     memset(out, 0, sizeof *out);
     *ids = NULL;
-    if (inspect_call(st, "models.attention", text, from, chars, layer_n, head_n, &rp, n, dataset, dn)) return 1;
+    if (inspect_call(st, "models.attention", text, from, chars, layer_n, head_n, &rp, n, dataset)) return 1;
     nmzp_get_int(rp.v, "window", &v);
     out->window = v;
     nmzp_get_int(rp.v, "heads", &v);

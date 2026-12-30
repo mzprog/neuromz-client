@@ -14,6 +14,7 @@ typedef struct req {
     int refused;           /* it carries a size of data the server cannot read (nmzci_req_size): it is not sent */
     const char *refused_what; /* ... the first such size, named as the caller named it (its text: the caller's, */
     long long refused_v;      /* living as long as the request), and its value: the refusal is said from them */
+    int old_project;          /* it names a project longer than a server before no-fixed-limits takes (64) */
 } req;
 
 typedef struct reply {
@@ -35,6 +36,23 @@ int nmzci_remote_call(nmzci_state *st, req *r, reply *rp);
  * it as the error payload_too_large without sending it (the connection is made first when it is not yet, to know
  * the server). A size within 32 bits needs no connection. */
 int nmzci_req_size(nmzci_state *st, req *r, const char *what, long long v);
+/* The fixed limits of a server before capability no-fixed-limits (PROTOCOL.md before 1.3: NeuroMZ 2.2, and 2.3 before
+ * its round 5c), which a newer server has none of: what an older one refuses, the client refuses before sending */
+#define NMZCI_OLD_NAME_MAX 64     /* a name's characters (§1): a model's (with @ and its version's label), a dataset's, ... */
+#define NMZCI_OLD_LABEL_MAX 24    /* a version's label (train's "as") */
+#define NMZCI_OLD_TAGS 4          /* a job's tags */
+#define NMZCI_OLD_TAG_MAX 24      /* ... and each tag's characters */
+#define NMZCI_OLD_VALIDATIONS 64  /* a job's validation datasets */
+#define NMZCI_OLD_IMPORT_FILES 16 /* the files of one models.import */
+/* What a request carries, against such a limit (what: "--tag 'night'", value: its count or length, old: the limit,
+ * limit: the limit in words, "a tag of at most 24 characters"): 0 = it may go (within it, the server has
+ * no-fixed-limits, or there is no connection: the request says why); 1 = refused, and said as the server would
+ * refuse it (bad_request), with the limit and that the server needs a newer NeuroMZ: nothing is sent. The
+ * connection is made first when it is not yet, to know the server. Locally there is no limit. */
+int nmzci_old_limit(nmzci_state *st, const char *what, long long value, long long old, const char *limit);
+/* the same for a name (what: "the model name", "--as"; NAME@LABEL counts whole): nmzp_name_valid's characters are
+ * the caller's to check */
+int nmzci_old_name(nmzci_state *st, const char *what, const char *name);
 /* for the requests sent another way: 1 = r was refused (rp has the refusal as an ERROR, status 1; r's buffer is
  * freed); 0 = send it */
 int nmzci_req_refused(nmzci_state *st, req *r, reply *rp);

@@ -52,8 +52,8 @@ its `password_command` and the environment (as a program's dialog took it): copi
 
 | | |
 |---|---|
-| `int nmzc_start(ctx, argc, argv, &shell)` | a whole command line as the program takes it (`argv[0]` skipped): the global options (`--json`, `--profile`, `-m FILE`, `-o FILE`, ...), the configuration and the server, then the command. Without a command `*shell` is 1 and commands follow with `nmzc_run_line`. Once a session; returns the exit code so far (2: the command line or the configuration is wrong) |
-| `int nmzc_run_line(ctx, line, &ran)` | a line of the shell, split as the shell splits it (`help quoting`, `~` expanded); `*ran` says whether a command ran. 0 = it succeeded |
+| `int nmzc_start(ctx, argc, argv, &shell)` | a whole command line as the program takes it (`argv[0]` skipped): the global options (`--json`, `--profile`, `-m FILE`, `-o FILE`, ...), the configuration and the server, then the command. Without a command `*shell` is 1 and commands follow with `nmzc_run_line`. Once a session; returns the exit code so far (2: the command line or the configuration is wrong). Since 2.0.0's round 5c a failure here (a wrong option, client.conf, the profile, `--device`, a second start) is in `nmzc_failure_get` as a command's failure is |
+| `int nmzc_run_line(ctx, line, &ran)` | a line of the shell, split as the shell splits it (`help quoting`, `~` expanded); `*ran` says whether a command ran. 0 = it succeeded; a line that cannot be split (an open quote) is in `nmzc_failure_get` too (round 5c) |
 | `int nmzc_run(ctx, argc, argv)` | one command already split (`argv[0]` is its name). Without `nmzc_start` a session starts as `neuromz` alone would (the configuration's default) |
 | `int nmzc_split_line(ctx, line, &words, &err)` / `nmzc_free_words(words, n)` | the words of a line: their number, 0 for an empty line, -1 with `*err` |
 | `int nmzc_finish(ctx, rc)` | the session's end: with `--json` the run's object is written to `NMZC_OUT`; the model and the connection are let go. The context can start a new session |
@@ -70,7 +70,7 @@ wrong, 130 stopped while following a server's job (the job goes on).
 |---|---|
 | `const char *nmzc_result(ctx)` | the last command's result, the JSON object of the program's `--json` step (`{"step": "train", "ok": true, ...}`, `error`, `notes`); in text mode too. Valid until the next command |
 | `const char *nmzc_result_text(ctx, stream)` | under `--json`/`--jsonl`, the last command's text, which is kept and not written |
-| `void nmzc_failure_get(ctx, &f)` | why the last command failed, in parts: `failed`, `message` (its first error, without `error: `), and when a server answered (`reached`) its `code`, `name`, `server_message`, the `job` it is about and `retry_after_s` (a locked login). `message` and `server_message` are whole texts of the context's (never NULL), valid until its next command |
+| `void nmzc_failure_get(ctx, &f)` | why the last command failed, in parts: `failed`, `message` (its first error, without `error: `), and when a server answered (`reached`) its `code`, `name`, `server_message`, the `job` it is about and `retry_after_s` (a locked login; an `int64_t` since round 5c, it was a `long`). `message` and `server_message` are whole texts of the context's (never NULL), valid until its next command |
 | `char *nmzc_run_json(ctx, rc)` | the run's whole object so far, as `--json` writes it at the end (malloc'd) |
 | `void nmzc_session_get(ctx, &s)` | the session: `remote`, `host`, `port`, `model` (on the server), `file`, `has_model`, `unsaved` (local), `json`, `interactive`, `echo`, `marker`, `quit`, `server_line` |
 
@@ -91,7 +91,7 @@ with the groups it finished; `NMZC_STOP_DETACH` following a server's job ends (t
 forgotten when it begins.
 
 `nmzc_progress`: `what` (`NMZC_PROGRESS_LINE` where the run is, `NMZC_PROGRESS_TEXT` a line of text,
-`NMZC_PROGRESS_CLEAR` the line is done with), `now` (worth showing at once), `epoch`, `max_epochs`,
+`NMZC_PROGRESS_CLEAR` the line is done with), `now` (worth showing at once), `epoch` (an `int64_t` since 2.0.0's round 5c; it was a `long`, 32-bit on Windows), `max_epochs`,
 `fraction` (0..1, never back), `phase` (`training 45%`, `validating 45%`, ...), `lead` (a plan's
 `stage 6/87  `), `text` and `timed` (TEXT), `loss`, `val` (NaN: none), `elapsed`, `left` (-1: not
 known), `after` (a plan's stages after this one, -1: none). The pointers are valid during the call. Work that
@@ -131,11 +131,11 @@ what went wrong in `nmzc_failure_get`, as a command says it, and writes nothing.
 | `nmzc_conf_line_next(&l)` | `client.conf`'s next line, whole, as the commands read it: a key, a section, other, or a broken one with its problem; `nmzc_conf_line_free(&l)` for a reader that stops before the end |
 | `nmzc_ask(ctx, request, n, &answer)` | a request on the session's connection (connected, greeted and signed in as a command is); 1 = the server refused it (`nmzc_failure`'s `code` and `server_message`, its own words) |
 | `nmzc_ask_download(ctx, request, n, &head, write, user)` | the same of a download: `*head` (the first map) is there before the first `write`; free it, also after a failure |
-| `nmzc_has(ctx, capability)`, `nmzc_disconnect(ctx)`, `nmzc_link_get(ctx, &l)` | a capability of the server; the connection closed (the next request makes it anew); the connection's state |
+| `nmzc_has(ctx, capability)`, `nmzc_disconnect(ctx)`, `nmzc_link_get(ctx, &l)` | a capability of the server (-1: it cannot be reached, and since round 5c `nmzc_failure_get` says why); the connection closed (the next request makes it anew); the connection's state. A server with `no-fixed-limits` (2.3 from round 5c) takes names, tags and counts of any length and number; to one without it a program's own requests keep to the protocol's old limits (names of 64 characters, a label of 24, 4 tags of 24, 64 validations, 16 import files), as the commands do |
 | `nmzc_size_fits(ctx, what, v)` | before a request of `nmzc_ask` that carries a size of data (a dimension, a count of rows or elements, an index): 1 = it may go (within 32 bits, or the server reads sizes whole: `wide-sizes`); 0 = not to this server, and `nmzc_failure` says why as a command would (`payload_too_large`, the protocol's message, `what` naming the size); -1 = no server. Within 32 bits it is 1 without connecting (2.3.0) |
 | `nmzc_plan(ctx, project, model, batch_in, batch, n, &jobs)` | the jobs of a model's plan, as `train` and `jobs` choose it (NULL project: the session's), in the plan's order |
 | `nmzc_queue_order(jobs, n)` | jobs in the queue's order, as `jobs queue` sorts them (an `order` that is NaN counts as 0) |
-| `nmzc_preset_list`, `nmzc_preset_args`, `nmzc_preset_save`, `nmzc_preset_delete`, `nmzc_preset_restore`, `nmzc_shipped_preset` | the presets, as the `preset` command keeps them (the shipped ones written first) |
+| `nmzc_preset_list`, `nmzc_preset_args`, `nmzc_preset_save`, `nmzc_preset_delete`, `nmzc_preset_restore`, `nmzc_shipped_preset` | the presets, as the `preset` command keeps them (the shipped ones written first); `nmzc_preset_args`'s -1 (no such preset, not a preset name) is in `nmzc_failure_get` since round 5c |
 | `nmzc_devices_get(ctx, &d)` | what `show device --full` tells, with the context's own settings |
 
 The commands that read a server's list (`projects list`, `jobs queue`, `status`, `jobs wait`, `batch list`,

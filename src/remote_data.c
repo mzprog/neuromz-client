@@ -37,6 +37,7 @@ nmzp_client *nmzci_remote_client(nmzci_state *st) {
         snprintf(c->name, sizeof c->name, "%s", nmzci_program_name());
         snprintf(c->version, sizeof c->version, "%s", nmzci_program_version());
         c->timeout_ms = st->remote.reply_timeout_ms > 0 ? st->remote.reply_timeout_ms : NMZCI_REPLY_TIMEOUT_MS;
+        if (CX->detach_depth) c->interrupt = nmzci_stop_flag(); /* (made while a job is followed: a stop reaches it) */
         st->remote.client = c;
         /* the run's one provenance line, before the first request's result; the shell said it at its start */
         if (!st->remote.quiet && !nmzci_json_enabled() && !st->interactive) nmzci_printf("=> %s\n", nmzci_remote_server(st));
@@ -56,13 +57,16 @@ nmzp_mw *nmzci_remote_begin(nmzci_state *st, req *r, const char *op) {
     r->refused = 0;
     r->refused_what = NULL;
     r->refused_v = 0;
+    r->old_project = 0;
     nmzp_buf_init(&r->b);
     nmzp_mw_init(&r->w, &r->b);
     nmzp_mw_map(&r->w);
     nmzp_mw_kstr(&r->w, "op", op);
-    if (st->remote.project[0] && strncmp(op, "users.", 6) && strncmp(op, "tokens.", 7) && strncmp(op, "projects.", 9) &&
-        strncmp(op, "settings.", 9) && strncmp(op, "server.", 7) && strcmp(op, "health"))
-        nmzp_mw_kstr(&r->w, "project", st->remote.project);
+    if (NMZCI_S(st->remote.project)[0] && strncmp(op, "users.", 6) && strncmp(op, "tokens.", 7) && strncmp(op, "projects.", 9) &&
+        strncmp(op, "settings.", 9) && strncmp(op, "server.", 7) && strcmp(op, "health")) {
+        nmzp_mw_kstr(&r->w, "project", NMZCI_S(st->remote.project));
+        r->old_project = strlen(st->remote.project) > NMZCI_OLD_NAME_MAX; /* (nmzci_req_refused) */
+    }
     return &r->w;
 }
 
@@ -208,7 +212,7 @@ int nmzci_server_error(nmzci_state *st, const reply *rp) {
         nmzci_eprintf(st->remote.user[0] ? "  (the user name or the password is wrong)\n"
                                            : "  (the token is missing or wrong: `token =` in the profile, or --token)\n");
     if (rp->e.code == NMZP_E_TOO_MANY_FAILURES && rp->e.retry_after_s)
-        nmzci_eprintf("  (locked after too many failed logins: try again in %ld s)\n", rp->e.retry_after_s);
+        nmzci_eprintf("  (locked after too many failed logins: try again in %lld s)\n", (long long)rp->e.retry_after_s);
     return 1;
 }
 
@@ -230,8 +234,38 @@ int nmzci_req_size(nmzci_state *st, req *r, const char *what, long long v) {
     return 0;
 }
 
+/* the client's connection, connected (to know the server's capabilities), or NULL */
+static nmzp_client *connected(nmzci_state *st) {
+    nmzp_client *c = nmzci_remote_client(st);
+    if (c && !c->connected) {
+        nmzp_error e = {0};
+        int r2 = nmzp_client_connect(c, &e);
+        nmzp_error_clear(&e);
+        if (r2) return NULL; /* (the request connects again and says why not) */
+    }
+    return c;
+}
+
+/* e: the refusal of what (past limit) by the server c before no-fixed-limits, as the server would say it */
+static void old_refusal(const nmzp_client *c, const char *what, const char *limit, nmzp_error *e) {
+    nmzp_error_set(e, NMZP_E_BAD_REQUEST, "bad_request",
+                   "%s, more than the server at %s:%d (%s %s) takes (%s): it needs a newer NeuroMZ server (2.3 or later)",
+                   what, c->host, c->port, c->server[0] ? c->server : "?", c->server_version[0] ? c->server_version : "?",
+                   limit);
+}
+
 int nmzci_req_refused(nmzci_state *st, req *r, reply *rp) {
     nmzp_client *c = (nmzp_client *)st->remote.client;
+    if (!r->refused && r->old_project && (c = connected(st)) != NULL && !nmzp_client_has(c, "no-fixed-limits")) {
+        char *what = nmzci_aprintf("the project '%s' has %zu characters", NMZCI_S(st->remote.project),
+                                   strlen(NMZCI_S(st->remote.project)));
+        memset(rp, 0, sizeof *rp);
+        rp->status = 1; /* (the client says it before sending) */
+        old_refusal(c, what ? what : "the project", "a name of at most 64 characters", &rp->e);
+        free(what);
+        nmzp_buf_free(&r->b);
+        return 1;
+    }
     if (!r->refused) return 0;
     memset(rp, 0, sizeof *rp);
     rp->status = 1; /* the protocol's message, as the server would answer it (the client says it before sending) */
@@ -240,6 +274,31 @@ int nmzci_req_refused(nmzci_state *st, req *r, reply *rp) {
                        r->refused_what ? r->refused_what : "a size", r->refused_v); /* (the connection went since) */
     nmzp_buf_free(&r->b);
     return 1;
+}
+
+int nmzci_old_limit(nmzci_state *st, const char *what, long long value, long long old, const char *limit) {
+    nmzp_client *c;
+    reply rp;
+    if (value <= old || !st->remote.active) return 0; /* (within it; locally there is none) */
+    if (!(c = connected(st))) return 0; /* (no connection: the request says why) */
+    if (nmzp_client_has(c, "no-fixed-limits")) return 0;
+    memset(&rp, 0, sizeof rp);
+    rp.status = 1; /* the refusal as the server would answer it (the client says it before sending) */
+    old_refusal(c, what, limit, &rp.e);
+    nmzci_server_error(st, &rp);
+    nmzci_reply_free(&rp);
+    return 1;
+}
+
+int nmzci_old_name(nmzci_state *st, const char *what, const char *name) {
+    size_t n = name ? strlen(name) : 0;
+    char *w;
+    int rc;
+    if (n <= NMZCI_OLD_NAME_MAX || !st->remote.active) return 0;
+    w = nmzci_aprintf("%s '%s' has %zu characters", what, name, n); /* (whole: the name as it was given) */
+    rc = nmzci_old_limit(st, w ? w : what, (long long)n, NMZCI_OLD_NAME_MAX, "a name of at most 64 characters");
+    free(w);
+    return rc;
 }
 
 /* send r (consumed) and wait for its answer */
@@ -396,7 +455,7 @@ int nmzci_remote_download_to(nmzci_state *st, req *r, nmzp_write_fn write, void 
 }
 
 int nmzci_need_model(nmzci_state *st) {
-    if (st->remote.model[0]) return 1;
+    if (NMZCI_S(st->remote.model)[0]) return 1;
     nmzci_eprintf("error: no model selected on %s\nhint: -m FILE or `load FILE` uploads one, `load NAME` picks one there, "
                     "`new ...` creates one\n",
             nmzci_remote_where(st));
@@ -877,8 +936,37 @@ done:
     return rc;
 }
 
+/* name kept in the context (each once): NULL = out of memory */
+const char *nmzci_keep_name(const char *name) {
+    size_t k;
+    char *d;
+    for (k = 0; k < CX->n_kept; k++)
+        if (!strcmp(CX->kept[k], name)) return CX->kept[k];
+    if (CX->n_kept == CX->cap_kept) {
+        size_t cap = CX->cap_kept ? CX->cap_kept * 2 : 8;
+        char **more = cap <= SIZE_MAX / sizeof *more ? realloc(CX->kept, cap * sizeof *more) : NULL;
+        if (!more) return NULL;
+        CX->kept = more;
+        CX->cap_kept = cap;
+    }
+    if (!(d = nmzci_strdup(name))) return NULL;
+    CX->kept[CX->n_kept++] = d;
+    return d;
+}
+
+static int remote_data(nmzci_state *st, const char *spec, int want_test, int kind, char *out, size_t n, const char **whole);
+
 /* the server's dataset for a local data spec (the same specs as local mode) */
-int nmzci_remote_data(nmzci_state *st, const char *spec, int want_test, int kind, char *out, size_t n) {
+int nmzci_remote_data(nmzci_state *st, const char *spec, int want_test, int kind, const char **out) {
+    char made[160] = ""; /* (a name the client makes: at most 64 characters) */
+    const char *whole = NULL;
+    *out = NULL;
+    if (remote_data(st, spec, want_test, kind, made, sizeof made, &whole)) return 1;
+    if (!(*out = nmzci_keep_name(whole ? whole : made))) return nmzci_fail("out of memory%s", "");
+    return 0;
+}
+
+static int remote_data(nmzci_state *st, const char *spec, int want_test, int kind, char *out, size_t n, const char **whole) {
     if (!strcmp(spec, "mnist") || !strcmp(spec, "mnist:train") || !strcmp(spec, "mnist:test") || ends_with(spec, "idx3-ubyte")) {
         char *img, *lab, labname[96];
         int rc;
@@ -923,6 +1011,7 @@ int nmzci_remote_data(nmzci_state *st, const char *spec, int want_test, int kind
         reply rp;
         int ok;
         if (!nmzp_name_valid(spec)) return nmzci_fail("no such file: %s", spec);
+        if (nmzci_old_name(st, "the dataset name", spec)) return 1; /* (a server before no-fixed-limits: at most 64) */
         begin(&r, "datasets.describe");
         nmzp_mw_kstr(&r.w, "name", spec);
         ok = nmzci_remote_call(st, &r, &rp) == 0;
@@ -933,7 +1022,7 @@ int nmzci_remote_data(nmzci_state *st, const char *spec, int want_test, int kind
         }
         nmzci_reply_free(&rp);
         if (!ok) return nmzci_fail("no such file here, and no dataset of that name on the server: %s", spec);
-        snprintf(out, n, "%s", spec);
+        *whole = spec; /* (of any length) */
         return 0;
     }
     if ((kind & DATA_IMAGES) && nmzci_is_csv(spec)) return put_image_csv(st, spec, out, n);
@@ -945,7 +1034,7 @@ int nmzci_remote_data(nmzci_state *st, const char *spec, int want_test, int kind
  * images (--images), a CSV goes with the images it names, as an image model's train would send it */
 int nmzci_remote_put_data(nmzci_state *st, const char *file, const char *format, int images, char *out, size_t n) {
     if (!nmzci_file_exists(file)) return nmzci_fail("no such file: %s", file);
-    if ((!format || !strcmp(format, "csv")) && nmzci_is_csv(file) && (images || (st->remote.model[0] && image_model(st))))
+    if ((!format || !strcmp(format, "csv")) && nmzci_is_csv(file) && (images || (NMZCI_S(st->remote.model)[0] && image_model(st))))
         return put_image_csv(st, file, out, n);
     return put_dataset(st, file, NULL, format ? format : nmzci_is_nmzd(file) ? "nmzd" : "csv", NULL, out, n);
 }
@@ -953,7 +1042,7 @@ int nmzci_remote_put_data(nmzci_state *st, const char *file, const char *format,
 /* the server's description of the current model */
 int nmzci_model_info(nmzci_state *st, reply *rp) {
     req r;
-    if (st->remote.info && !strcmp(st->remote.info_model, st->remote.model)) { /* `-m NAME` described it a moment
+    if (st->remote.info && st->remote.info_model && !strcmp(st->remote.info_model, NMZCI_S(st->remote.model))) { /* `-m NAME` described it a moment
                                                                                   * ago, in this call: not asked again */
         memset(rp, 0, sizeof *rp);
         rp->v = (nmzp_val *)st->remote.info;
@@ -961,7 +1050,7 @@ int nmzci_model_info(nmzci_state *st, reply *rp) {
         return 0;
     }
     begin(&r, "models.describe");
-    nmzp_mw_kstr(&r.w, "name", st->remote.model);
+    nmzp_mw_kstr(&r.w, "name", NMZCI_S(st->remote.model));
     if (nmzci_remote_call(st, &r, rp) == 0) return 0;
     nmzci_server_error(st, rp);
     nmzci_reply_free(rp);
@@ -1043,12 +1132,12 @@ int nmzci_fetch(nmzci_state *st) {
     if (nmzci_model_info(st, &info)) return 1;
     nmzp_get_int(info.v, "version", &v);
     nmzci_reply_free(&info);
-    if (st->net && st->remote.fetched == (long)v) return 0;
-    if (download_structure(st, st->remote.model, &net)) return 1;
+    if (st->net && st->remote.fetched == (int64_t)v) return 0;
+    if (download_structure(st, NMZCI_S(st->remote.model), &net)) return 1;
     nmzci_gen_session_drop(st);
     nmz_net_free(st->net);
     st->net = net;
-    st->remote.fetched = (long)v;
+    st->remote.fetched = (int64_t)v;
     return 0;
 }
 
@@ -1116,7 +1205,7 @@ int nmzci_fetch_values(nmzci_state *st, const int *layers, int n_layers, int max
     if (!st->net || !nmz_net_is_structure_only(st->net)) return 0; /* the whole model (an older server's) */
     nmzp_buf_init(&data);
     begin(&r, "models.parameters");
-    nmzp_mw_kstr(&r.w, "name", st->remote.model);
+    nmzp_mw_kstr(&r.w, "name", NMZCI_S(st->remote.model));
     if (layers) {
         nmzp_mw_key(&r.w, "layers");
         nmzp_mw_arr(&r.w);

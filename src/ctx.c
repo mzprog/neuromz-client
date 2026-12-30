@@ -321,11 +321,9 @@ int nmzci_wait_ms(int ms) {
     return nmzci_stopped();
 }
 
-void nmzci_stoppable(int kind, int on, const char *message) {
+void nmzci_stoppable_inner(int kind, int on, const char *message) {
     nmzc_ctx *c = CX;
     nmzc_event ev;
-    if (on) c->stop_flag = 0;
-    c->stop_kind = on ? kind : 0;
     if (!c->cb.event) return;
     memset(&ev, 0, sizeof ev);
     ev.kind = NMZC_EVENT_STOPPABLE;
@@ -333,6 +331,13 @@ void nmzci_stoppable(int kind, int on, const char *message) {
     ev.stop = kind;
     ev.message = message;
     c->cb.event(c->cb.user, &ev);
+}
+
+void nmzci_stoppable(int kind, int on, const char *message) {
+    nmzc_ctx *c = CX;
+    if (on) c->stop_flag = 0;
+    c->stop_kind = on ? kind : 0;
+    nmzci_stoppable_inner(kind, on, message);
 }
 
 void nmzci_catch_ctrl_c(int on) {
@@ -404,6 +409,11 @@ void nmzc_destroy(nmzc_ctx *ctx) {
         free(ctx->names[k].path);
     }
     free(ctx->names);
+    {
+        size_t kk;
+        for (kk = 0; kk < ctx->n_kept; kk++) free(ctx->kept[kk]);
+        free(ctx->kept);
+    }
     free(ctx->with_files);
     nmzci_sbuf_free(&ctx->cap_out);
     nmzci_sbuf_free(&ctx->cap_err);
@@ -433,6 +443,7 @@ void nmzc_destroy(nmzc_ctx *ctx) {
     }
     free(ctx->phrase);
     free(ctx->on_text);
+    free(ctx->where_buf);
     nmzc_set_password(ctx, NULL);
     NMZC_LEAVE();
     free(ctx);
@@ -452,10 +463,24 @@ static int early_fail(const char *fmt, ...) {
     va_start(ap, fmt);
     msg = nmzci_vaprintf(fmt, ap); /* (whole: it was msg[600]) */
     va_end(ap);
+    nmzci_failure_message(CX, msg ? msg : "out of memory", msg ? strlen(msg) : 13); /* (nmzc_failure_get) */
     if (nmzci_json_enabled()) nmzci_json_run_error(msg ? msg : "out of memory", NULL);
     else nmzci_eprintf("error: %s\n", msg ? msg : "out of memory");
     free(msg);
     return 2;
+}
+
+/* a failure before any command ran that said why on standard error ("error: ..."): its first message for
+ * nmzc_failure_get, as a command's (else what --json says of it) */
+static void early_said(nmzc_ctx *c, const char *otherwise) {
+    const char *err = c->rec_err.p ? c->rec_err.p : "", *at = !strncmp(err, "error: ", 7) ? err : strstr(err, "\nerror: ");
+    if (c->failure.failed) return;
+    if (at) {
+        at += *at == '\n' ? 8 : 7;
+        nmzci_failure_message(c, at, strcspn(at, "\n"));
+    } else {
+        nmzci_failure_message(c, otherwise, strlen(otherwise));
+    }
 }
 
 static int start(nmzc_ctx *c, int argc, char **argv, int *shell) {
@@ -473,6 +498,7 @@ static int start(nmzc_ctx *c, int argc, char **argv, int *shell) {
     if (!rest || !home) {
         free(rest);
         free(home);
+        nmzci_failure_message(c, "out of memory", 13);
         return 2;
     }
     c->start_rest = rest;
@@ -552,12 +578,14 @@ static int start(nmzc_ctx *c, int argc, char **argv, int *shell) {
         return nmzci_run(st, n_rest, rest);
     }
     if (device && nmzci_device_set(st, device, 1)) {
+        early_said(c, "--device needs auto, cpu or cuda");
         if (nmzci_json_enabled()) nmzci_json_run_error("--device needs auto, cpu or cuda", NULL);
         return 2;
     }
     st->oneshot = n_rest > 0;
     /* local, or a server: client.conf's default profile, --profile, --host, --token, --user, --project */
     if (nmzci_remote_setup(st, profile, host, token, user, project)) {
+        early_said(c, "the client configuration or the server options are wrong");
         if (nmzci_json_enabled()) nmzci_json_run_error("the client configuration or the server options are wrong", NULL);
         return 2;
     }
@@ -652,12 +680,23 @@ int nmzc_start(nmzc_ctx *ctx, int argc, char **argv, int *shell) {
     int rc, sh = 0;
     NMZC_ENTER(ctx);
     if (ctx->started) { /* once a session: nmzc_finish ends it */
-        nmzci_eprintf("error: nmzc_start: the session has started already (nmzc_finish ends it)\n");
+        static const char m[] = "nmzc_start: the session has started already (nmzc_finish ends it)";
+        nmzci_failure_clear(ctx);
+        nmzci_failure_message(ctx, m, sizeof m - 1);
+        nmzci_eprintf("error: %s\n", m);
         NMZC_LEAVE();
         return 2;
     }
     ctx->started = 1;
+    nmzci_failure_clear(ctx);
+    nmzci_sbuf_free(&ctx->rec_err); /* what the setup says, kept for its failure until a command runs */
+    ctx->recording = 1;
     rc = start(ctx, argc, argv, &sh);
+    if (ctx->recording) { /* (no command ran: a failure is the setup's own) */
+        if (rc) early_said(ctx, "the command line or the client configuration is wrong");
+        ctx->recording = 0;
+        nmzci_sbuf_free(&ctx->rec_err);
+    }
     if (shell) *shell = sh;
     NMZC_LEAVE();
     return rc;
@@ -698,6 +737,8 @@ int nmzc_run_line(nmzc_ctx *ctx, const char *line, int *ran) {
     n = nmzc_split_line(ctx, line, &tok, &err);
     if (n < 0) {
         NMZC_ENTER(ctx);
+        nmzci_failure_clear(ctx); /* (the line's: nmzc_failure_get) */
+        nmzci_failure_message(ctx, err, strlen(err));
         nmzci_eprintf("error: %s\n", err);
         NMZC_LEAVE();
         return 1;
@@ -762,7 +803,7 @@ void nmzc_session_get(const nmzc_ctx *ctx, nmzc_session *s) {
     s->remote = st->remote.active;
     s->host = st->remote.host;
     s->port = st->remote.port;
-    s->model = st->remote.model;
+    s->model = NMZCI_S(st->remote.model);
     s->file = st->path;
     s->has_model = st->net != NULL;
     s->unsaved = st->dirty;
@@ -818,7 +859,7 @@ const char *nmzci_stopped_by(void) {
     return c->stopped_by ? c->stopped_by : "Stopped";
 }
 
-void nmzci_note_failure(int code, const char *name, const char *message, const char *job, long retry_after_s) {
+void nmzci_note_failure(int code, const char *name, const char *message, const char *job, int64_t retry_after_s) {
     nmzci_failure *f = &CX->failure;
     char *m = dup_str(message ? message : "");
     f->failed = 1;

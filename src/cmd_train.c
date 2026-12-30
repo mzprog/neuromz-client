@@ -35,7 +35,7 @@ void nmzci_print_epoch(const nmz_epoch_info *info, int ce, int has_val, double t
     nmzci_printf("  %s ", has_val ? "val" : "train");
     if (!isnan(info->psnr)) nmzci_printf("PSNR %5.2f dB", has_val ? info->val_psnr : info->psnr); /* an image output's */
     else nmzci_print_acc(has_val ? info->val_accuracy : info->accuracy);
-    if (info->clipped_batches) nmzci_printf("  clipped %d", info->clipped_batches);
+    if (info->clipped_batches) nmzci_printf("  clipped %" PRId64, (int64_t)info->clipped_batches);
     nmzci_printf("   lr %-8.3g %8s\n", (double)info->learning_rate, CLI_DUR(nmzci_now() - t0));
     nmzci_flush(NMZC_OUT);
 }
@@ -111,7 +111,7 @@ void nmzci_prog_text(nmzci_prog *p, const char *text, int timed) {
 
 /* where the run is: EPOCH (the one running, 1-based) and the part F of it done; neither goes back (a status or an
  * event late, or a replayed one, never moves the line backwards) */
-static void prog_at(nmzci_prog *p, long epoch, double f) {
+static void prog_at(nmzci_prog *p, int64_t epoch, double f) {
     double frac;
     if (p->max_epochs > 0 && epoch > p->max_epochs) epoch = p->max_epochs;
     if (epoch > p->epoch) p->epoch = epoch;
@@ -121,7 +121,7 @@ static void prog_at(nmzci_prog *p, long epoch, double f) {
     }
 }
 
-void nmzci_prog_batch(nmzci_prog *p, long epoch, int64_t batch, int64_t n_batches) {
+void nmzci_prog_batch(nmzci_prog *p, int64_t epoch, int64_t batch, int64_t n_batches) {
     if (epoch < p->epoch) return; /* (an epoch done already) */
     prog_at(p, epoch, n_batches > 0 ? (double)batch / (double)n_batches : 0);
     if (n_batches > 0) snprintf(p->phase, sizeof p->phase, "training %d%%", (int)(100 * batch / n_batches));
@@ -129,7 +129,7 @@ void nmzci_prog_batch(nmzci_prog *p, long epoch, int64_t batch, int64_t n_batche
     prog_draw(p, 0);
 }
 
-void nmzci_prog_phase(nmzci_prog *p, long epoch, const char *what, long long done, long long total) {
+void nmzci_prog_phase(nmzci_prog *p, int64_t epoch, const char *what, long long done, long long total) {
     char was[sizeof p->phase];
     if (epoch < p->epoch) return;
     snprintf(was, sizeof was, "%s", p->phase);
@@ -193,11 +193,11 @@ void nmzci_print_train_summary(const nmzci_train_end *e) {
         }
     } else {
         char kept[48] = ""; /* a validation set: the epoch whose weights the model has (the best validation loss's) */
-        if (e->best > 0) snprintf(kept, sizeof kept, " (kept epoch %ld)", e->best);
-        if (e->cancelled) nmzci_printf("Cancelled after %ld epoch%s%s: ", e->epochs, CLI_S(e->epochs), kept);
-        else if (e->converged) nmzci_printf("Converged after %ld epoch%s%s: ", e->epochs, CLI_S(e->epochs), kept);
-        else if (e->early) nmzci_printf("Early stop after %ld epochs%s: ", e->epochs, kept);
-        else nmzci_printf("Trained %ld epoch%s%s: ", e->epochs, CLI_S(e->epochs), kept);
+        if (e->best > 0) snprintf(kept, sizeof kept, " (kept epoch %" PRId64 ")", e->best);
+        if (e->cancelled) nmzci_printf("Cancelled after %" PRId64 " epoch%s%s: ", e->epochs, CLI_S(e->epochs), kept);
+        else if (e->converged) nmzci_printf("Converged after %" PRId64 " epoch%s%s: ", e->epochs, CLI_S(e->epochs), kept);
+        else if (e->early) nmzci_printf("Early stop after %" PRId64 " epochs%s: ", e->epochs, kept);
+        else nmzci_printf("Trained %" PRId64 " epoch%s%s: ", e->epochs, CLI_S(e->epochs), kept);
         nmzci_printf("loss %.6g", e->loss);
         if (e->in_training) nmzci_printf(" (during training)"); /* (2.3.0) a run of one epoch: no pass after it */
         if (e->converged && e->target > 0) nmzci_printf(" <= %g", e->target);
@@ -219,7 +219,7 @@ typedef struct progress {
     nmzci_prog line;
     nmzci_state *st;          /* the checkpoints: the session's net */
     char *ckpt;             /* their file (whole, malloc'd; NULL = none) */
-    long ckpt_epochs;       /* every N epochs (0 = none) */
+    int64_t ckpt_epochs;    /* every N epochs (0 = none) */
     double ckpt_minutes;    /* and every N minutes, within an epoch too (0 = none) */
     double ckpt_t;          /* the last one (or the start) */
     int ckpt_said;          /* the first one was said */
@@ -309,7 +309,7 @@ static void checkpoint(progress *p, int epoch, int64_t batch, int64_t n_batches)
     if (!p->ckpt_said) {
         char every[64] = "";
         nmzci_prog_end(&p->line);
-        if (p->ckpt_epochs > 0) snprintf(every, sizeof every, "%ld epoch%s", p->ckpt_epochs, p->ckpt_epochs == 1 ? "" : "s");
+        if (p->ckpt_epochs > 0) snprintf(every, sizeof every, "%" PRId64 " epoch%s", p->ckpt_epochs, p->ckpt_epochs == 1 ? "" : "s");
         if (p->ckpt_minutes > 0)
             snprintf(every + strlen(every), sizeof every - strlen(every), "%s%g minute%s", every[0] ? " and " : "",
                      p->ckpt_minutes, p->ckpt_minutes == 1 ? "" : "s");
@@ -499,7 +499,7 @@ static int train_body(nmzci_state *st, int argc, char **argv) {
     int i, k, n_specs = 0, n_files = 0, fitted_before = 0, fitted_after = 0, rc = 1, quiet = 0, verbose;
     int interrupted = 0;
     int64_t total = 0, every = 0, step0 = 0;
-    long ckpt_minutes = CX->checkpoint_minutes; /* client.conf's checkpoint_minutes (30) */
+    int64_t ckpt_minutes = CX->checkpoint_minutes; /* client.conf's checkpoint_minutes (30) */
     uint64_t seed = 1;
     nmz_status s;
     memset(&pr, 0, sizeof pr);
@@ -565,7 +565,7 @@ static int train_body(nmzci_state *st, int argc, char **argv) {
                 }
             } else if (!strcmp(argv[i], "--checkpoint-every")) {
                 const char *v = nmzci_opt_value(argc, argv, &i);
-                long ep, mins;
+                int64_t ep, mins;
                 if (!v || nmzci_checkpoint_arg(v, &ep, &mins)) goto out;
                 if (ep >= 0) pr.ckpt_epochs = ep;
                 if (mins >= 0) ckpt_minutes = mins;
@@ -989,8 +989,8 @@ int cmd_test(nmzci_state *st, int argc, char **argv) {
         if (nmzci_parse_header_opt(argv[i], &d.header)) continue;
         if (!strcmp(argv[i], "--batch")) {
             const char *v = nmzci_opt_value(argc, argv, &i);
-            if (!v || !nmzci_parse_int(v, 1, 1000000, &batch)) /* (as a server's test --batch: 1..1000000, PROTOCOL.md) */
-                return v ? fail("--batch needs 1 to 1000000 rows (sequences) a pass, got '%s'", v) : 1;
+            if (!v || !nmzci_parse_int(v, 1, INT64_MAX, &batch)) /* (any: the memory check bounds it; it was 1..1000000) */
+                return v ? fail("--batch needs a positive number of rows (sequences) a pass, got '%s'", v) : 1;
             continue;
         }
         if (!strcmp(argv[i], "--limit")) {

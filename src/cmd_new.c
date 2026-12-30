@@ -653,22 +653,28 @@ static int preset_cmd(int argc, char **argv, const char *dir, const char *path) 
     return nmzci_fail(PRESET_USAGE " (got '%s')", sub);
 }
 
-/* --name NAME: the model's file, NAME.nmz (NAME as a server's model names are: letters, digits, . _ -) */
-static int named_file(const char *name, int overwrite, char *path, size_t n) {
+/* --name NAME: the model's file, NAME.nmz (NAME as a server's model names are: letters, digits, . _ -; of any
+ * length, the file system's own limit the one there is); *path malloc'd */
+static int named_file(const char *name, int overwrite, char **path) {
     size_t len = strlen(name);
     int has_ext = len > 4 && !strcmp(name + len - 4, ".nmz");
-    char base[80];
-    snprintf(base, sizeof base, "%.*s", (int)(has_ext ? len - 4 : len), name);
-    if (len >= sizeof base || !nmzp_name_valid(base))
-        return nmzci_fail("'%s' is not a valid model name (letters, digits, . _ -; at most 64)", name);
-    snprintf(path, n, "%s.nmz", base);
-    if (!overwrite && nmzci_file_exists(path))
-        return nmzci_fail("a model of that name exists here (%s): --overwrite replaces it", path);
+    char *base = nmzci_aprintf("%.*s", (int)(has_ext ? len - 4 : len), name);
+    int ok = base && nmzp_name_valid(base);
+    *path = ok ? nmzci_aprintf("%s.nmz", base) : NULL;
+    free(base);
+    if (!ok) return nmzci_fail("'%s' is not a valid model name (letters, digits, . _ -)", name);
+    if (!*path) return nmzci_fail("out of memory%s", "");
+    if (!overwrite && nmzci_file_exists(*path)) {
+        int rc = nmzci_fail("a model of that name exists here (%s): --overwrite replaces it", *path);
+        free(*path);
+        *path = NULL;
+        return rc;
+    }
     return 0;
 }
 
 int cmd_new(nmzci_state *st, int argc, char **argv) {
-    char **av, path[96] = "";
+    char **av, *path = NULL; /* (whole: it was path[96]) */
     nmzci_args pa;
     new_ctx c;
     nmz_model_env env;
@@ -706,7 +712,7 @@ int cmd_new(nmzci_state *st, int argc, char **argv) {
         }
         av[n++] = pa.argv[i];
     }
-    if (name && named_file(name, overwrite, path, sizeof path)) {
+    if (name && named_file(name, overwrite, &path)) {
         free(av);
         nmzci_args_free(&pa);
         return 1;
@@ -723,23 +729,26 @@ int cmd_new(nmzci_state *st, int argc, char **argv) {
     nmzci_args_free(&pa);
     if (s != NMZ_OK) {
         if (!c.reported && nmz_last_error()[0]) nmzci_eprintf("error: %s\n", nmz_last_error());
+        free(path);
         return 1;
     }
-    if (path[0] && nmz_net_save(net, path) != NMZ_OK) { /* a named model exists from the start, as on a server */
+    if (path && nmz_net_save(net, path) != NMZ_OK) { /* a named model exists from the start, as on a server */
         char *why = nmzci_aprintf("%s: %s", path, nmz_last_error()); /* (whole: it was why[600]) */
         int rc = nmzci_fail("cannot write %s", why ? why : path);
         free(why);
+        free(path);
         nmz_net_free(net);
         return rc;
     }
-    nmzci_replace_net(st, net, path[0] ? path : NULL);
+    nmzci_replace_net(st, net, path);
     nmzci_print_net_summary(net);
-    if (path[0]) {
+    if (path) {
         nmzci_printf("Saved to %s (`save` writes it again)\n", path);
         nmzci_json_file(path);
     } else if (st->oneshot && !st->output) {
         nmzci_printf("(not saved: add -o FILE or --name NAME to keep it)\n");
     }
+    free(path);
     return 0;
 }
 
@@ -805,12 +814,24 @@ int nmzc_preset_list(nmzc_ctx *ctx, nmzc_preset **out, size_t *count) {
 int nmzc_preset_args(nmzc_ctx *ctx, const char *name, char ***args, int *count, char *summary, size_t n) {
     NMZC_ENTER(ctx);
     char *own = NULL;
+    int rc = 0;
     *count = 0;
+    nmzci_failure_clear(ctx);
+    nmzci_capture_begin(1);
     *args = preset_name_ok(name) ? preset_read(name, count, &own) : NULL;
     if (summary && n) snprintf(summary, n, "%s", NMZCI_S(own)); /* (the caller's room) */
     free(own);
+    if (!*args && !preset_name_ok(name)) { /* (why, as `new --preset NAME` says it) */
+        rc = nmzci_fail("'%s' is not a preset name (letters, digits, . _ -; at most 64)", NMZCI_S(name));
+    } else if (!*args) {
+        char *dir = presets_dir(), *msg = nmzci_aprintf("no preset named '%s' in %s", name, NMZCI_S(dir));
+        rc = nmzci_fail("%s", msg ? msg : "out of memory");
+        free(msg);
+        free(dir);
+    }
+    rc = quietly_done(rc);
     NMZC_LEAVE();
-    return *args ? 0 : -1;
+    return rc;
 }
 
 void nmzc_preset_args_free(char **args, int count) { preset_free(args, count); }

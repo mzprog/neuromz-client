@@ -3,6 +3,8 @@
 #include "client.h"
 #include "ctx.h"
 
+#include <stdarg.h>
+#include <stdio.h>
 #include <limits.h>
 #include <math.h>
 #include <stdlib.h>
@@ -234,7 +236,7 @@ static int read_profile_at(const char *path, const char *want, nmzci_remote *r, 
                 }
                 *is_local = 0;
             } else if (!strcmp(k, "port")) {
-                long p = atol(v);
+                long long p = atoll(v); /* (64-bit: a long is 32 on Windows) */
                 if (p < 1 || p > 65535) {
                     nmzci_eprintf("error: %s:%d: port is 1..65535\n", path, line_no);
                     goto bad;
@@ -252,6 +254,11 @@ static int read_profile_at(const char *path, const char *want, nmzci_remote *r, 
                     nmzci_eprintf("error: %s:%d: user is a name (A-Z a-z 0-9 . _ -)\n", path, line_no);
                     goto bad;
                 }
+                if (strlen(v) >= sizeof r->user) { /* (the protocol library logs in with at most 64: not cut) */
+                    nmzci_eprintf("error: %s:%d: user has %zu characters; a password login takes a user name of at most "
+                                  "%zu\n", path, line_no, strlen(v), sizeof r->user - 1);
+                    goto bad;
+                }
                 snprintf(r->user, sizeof r->user, "%s", v);
             } else if (!strcmp(k, "password_env")) {
                 if (nmzci_set_str(&r->password_env, v)) goto oom;
@@ -262,7 +269,7 @@ static int read_profile_at(const char *path, const char *want, nmzci_remote *r, 
                     nmzci_eprintf("error: %s:%d: project is a name (A-Z a-z 0-9 . _ -)\n", path, line_no);
                     goto bad;
                 }
-                snprintf(r->project, sizeof r->project, "%s", v);
+                if (nmzci_set_str(&r->project, v)) goto oom;
                 snprintf(r->project_from, sizeof r->project_from, "profile");
             } else if (!strcmp(k, "password")) { /* the user's, saved (by NeuroMZ Lab, or by hand) */
                 char *pw = nmzci_strdup(v);
@@ -315,23 +322,23 @@ char *nmzci_state_path(void) {
     return out;
 }
 
-static int state_project(const char *profile, char *out, size_t n) {
-    char *path = nmzci_state_path(), *line;
+/* the project `project use` remembered for the profile (malloc'd, whole), or NULL */
+static char *state_project(const char *profile) {
+    char *path = nmzci_state_path(), *line, *found = NULL;
     FILE *f;
-    int found = 0;
-    if (!path) return 0;
+    if (!path) return NULL;
     f = nmzci_fopen(path, "rb");
     free(path);
-    if (!f) return 0;
+    if (!f) return NULL;
     while ((line = nmzci_read_line(f)) != NULL) { /* (each line whole) */
         char *eq = strchr(line, '='), *k, *v;
         if (eq) {
             *eq = '\0';
             k = trim(line);
             v = trim(eq + 1);
-            if (!strcmp(k, profile[0] ? profile : "-") && nmzp_name_valid(v)) { /* (a name: under 65 bytes) */
-                snprintf(out, n, "%s", v);
-                found = 1;
+            if (!strcmp(k, profile[0] ? profile : "-") && nmzp_name_valid(v)) { /* (a name, whole) */
+                free(found);
+                found = nmzci_strdup(v);
             }
         }
         free(line);
@@ -403,6 +410,11 @@ static int remote_setup(nmzci_state *st, const char *profile, const char *host, 
             nmzci_eprintf("error: --user takes a user name, got '%s'\n", user);
             return 1;
         }
+        if (strlen(user) >= sizeof r->user) { /* (the protocol library logs in with at most 64: not cut) */
+            nmzci_eprintf("error: --user: '%s' has %zu characters; a password login takes a user name of at most %zu\n",
+                          user, strlen(user), sizeof r->user - 1);
+            return 1;
+        }
         if (strcmp(r->user, user)) nmzci_wipe_free(&r->password); /* (the profile's user's saved one) */
         snprintf(r->user, sizeof r->user, "%s", user);
         r->token[0] = '\0'; /* --user: a password login, whatever the profile's token */
@@ -413,22 +425,28 @@ static int remote_setup(nmzci_state *st, const char *profile, const char *host, 
     }
     { /* the project: --project, NEUROMZ_PROJECT, `project use`, the profile's */
         const char *envp = nmzci_getenv("NEUROMZ_PROJECT"), *pj = NULL;
-        char remembered[65];
+        char *remembered = NULL;
         if (project) {
             pj = project;
             snprintf(r->project_from, sizeof r->project_from, "--project");
         } else if (envp && *envp) {
             pj = envp;
             snprintf(r->project_from, sizeof r->project_from, "NEUROMZ_PROJECT");
-        } else if (state_project(r->profile, remembered, sizeof remembered)) {
+        } else if ((remembered = state_project(r->profile)) != NULL) {
             pj = remembered;
             snprintf(r->project_from, sizeof r->project_from, "project use");
         }
-        if (pj && pj[0] && !nmzp_name_valid(pj)) { /* (checked whole: a name has at most 64 characters) */
+        if (pj && pj[0] && !nmzp_name_valid(pj)) { /* (checked whole, of any length) */
             nmzci_eprintf("error: the project '%s' (%s) is not a valid name\n", pj, r->project_from);
+            free(remembered);
             return 1;
         }
-        if (pj) snprintf(r->project, sizeof r->project, "%s", pj);
+        if (pj && nmzci_set_str(&r->project, pj)) {
+            nmzci_eprintf("error: out of memory\n");
+            free(remembered);
+            return 1;
+        }
+        free(remembered);
     }
     if (host) {
         if (nmzp_parse_hostport(host, r->host, sizeof r->host, &r->port)) {
@@ -485,7 +503,7 @@ static int conf_number(int key, int64_t lo, int64_t def, const char *what, int *
 /* the new number settings: their lowest values, defaults and words (2.0.0's round 5a) */
 static const struct {
     int key;
-    long lo, def;
+    int64_t lo, def;
     const char *what;
 } k_numbers[] = {
     {NMZCI_CONF_CHECKPOINT_MINUTES, 0, CLI_CHECKPOINT_MINUTES, "a whole number of minutes (0: none)"},
@@ -611,7 +629,7 @@ int nmzc_profile_read(nmzc_ctx *ctx, const char *name, nmzc_profile *p, char *me
             if (bad) rc = -1;
         }
         if (!rc) numbers_into(p); /* the number settings, as numbers */
-        snprintf(p->project, sizeof p->project, "%s", r->project);
+        if (field(p->project, sizeof p->project, r->project, "the project")) rc = -1; /* (not cut: said) */
         snprintf(p->project_from, sizeof p->project_from, "%s", r->project_from);
         snprintf(p->save, sizeof p->save, "%s", r->save);
         nmzci_remote_free(st);
@@ -648,7 +666,11 @@ void nmzci_remote_texts_free(nmzci_remote *r) {
     free(r->queue_batch);
     free(r->tags);
     free(r->server_build);
+    free(r->project);
+    free(r->model);
+    free(r->info_model);
     r->password_env = r->password_command = r->from_file = r->keep_alive = r->queue_batch = r->tags = r->server_build = NULL;
+    r->project = r->model = r->info_model = NULL;
     r->n_tags = 0;
 }
 
@@ -686,29 +708,42 @@ const char *nmzci_remote_on(const nmzci_state *st, const char *extra) {
 }
 
 /* in messages: "server HOST:PORT"; with --verbose also the profile, the user and the project */
-const char *nmzci_remote_where(const nmzci_state *st) {
-    char *b = CX->where_buf;
-    const size_t bn = sizeof CX->where_buf;
-    if (!nmzci_verbose()) {
-        snprintf(b, bn, "server %s:%d", st->remote.host, st->remote.port);
-        return b;
+/* the text into CX->where_buf, grown to hold it whole (no memory: what fits) */
+static const char *where_set(const char *fmt, ...) CLI_PRINTF(1, 2);
+static const char *where_set(const char *fmt, ...) {
+    va_list ap;
+    int n;
+    va_start(ap, fmt);
+    n = vsnprintf(NULL, 0, fmt, ap);
+    va_end(ap);
+    if (n < 0) n = 0;
+    if ((size_t)n + 1 > CX->where_room) {
+        char *b = realloc(CX->where_buf, (size_t)n + 1);
+        if (b) {
+            CX->where_buf = b;
+            CX->where_room = (size_t)n + 1;
+        }
     }
+    if (!CX->where_buf) return "server";
+    va_start(ap, fmt);
+    vsnprintf(CX->where_buf, CX->where_room, fmt, ap);
+    va_end(ap);
+    return CX->where_buf;
+}
+
+const char *nmzci_remote_where(const nmzci_state *st) {
+    if (!nmzci_verbose()) return where_set("server %s:%d", st->remote.host, st->remote.port);
     const nmzp_client *c = (const nmzp_client *)st->remote.client;
-    char who[160] = "", proj[120] = "";
-    if (c && c->connected && c->user[0]) snprintf(who, sizeof who, ", user %s", c->user);
-    else if (st->remote.user[0]) snprintf(who, sizeof who, ", user %s", st->remote.user);
-    if (st->remote.project[0]) snprintf(proj, sizeof proj, ", project %s", st->remote.project);
-    else if (c && c->connected && c->default_project[0]) snprintf(proj, sizeof proj, ", project %s", c->default_project);
-    if (st->remote.profile[0])
-        snprintf(b, bn, "server %s:%d (profile %s)%s%s", st->remote.host, st->remote.port, st->remote.profile, who, proj);
-    else
-        snprintf(b, bn, "server %s:%d%s%s", st->remote.host, st->remote.port, who, proj);
-    return b;
+    const char *user = c && c->connected && c->user[0] ? c->user : st->remote.user;
+    const char *proj = NMZCI_S(st->remote.project)[0] ? st->remote.project : c && c->connected ? c->default_project : "";
+    return where_set("server %s:%d%s%s%s%s%s%s%s", st->remote.host, st->remote.port, st->remote.profile[0] ? " (profile " : "",
+                     st->remote.profile, st->remote.profile[0] ? ")" : "", user[0] ? ", user " : "", user,
+                     proj[0] ? ", project " : "", proj);
 }
 
 const char *nmzci_remote_project(const nmzci_state *st) {
     const nmzp_client *c = (const nmzp_client *)st->remote.client;
-    if (st->remote.project[0]) return st->remote.project;
+    if (NMZCI_S(st->remote.project)[0]) return NMZCI_S(st->remote.project);
     if (c && c->default_project[0]) return c->default_project;
     return "(the user's default)";
 }

@@ -1549,8 +1549,8 @@ static const struct {
      "  starts again, and the rest of the plan follows; `jobs show` says where it went on."},
     {"jobs", "jobs list [--state S] [--queue-batch B] [--tag T] [--all-projects] [--limit N] | jobs show ID [--follow] | jobs wait ID|MODEL... | jobs cancel|retry|delete ID... | jobs prune [--older-than AGE] [--model M] [--tag T] [--state S] [--dry-run] | jobs output ID [--out FILE] | jobs queue | jobs pause|resume ID | jobs move ID --first|--before ID2",
      "The jobs on the server (remote mode): training, predict (`predict --data`, `test --out`) and importance\n"
-     "  jobs. A job command takes --tag T (repeatable, up to 4) and `jobs list --tag T` lists those; `jobs show\n"
-     "  ID --follow` is `jobs wait ID`.\n"
+     "  jobs. A job command takes --tag T (repeatable; a server before 2.3's no-fixed-limits takes 4) and `jobs\n"
+     "  list --tag T` lists those; `jobs show ID --follow` is `jobs wait ID`.\n"
      "  The queue: `jobs queue` lists the waiting jobs in the order they start; `jobs pause ID` holds a\n"
      "  waiting job back (it keeps its place, and its model's later jobs wait for it) until `jobs resume ID`;\n"
      "  `jobs move ID --first` or `--before ID2` changes its place. A running job is stopped with `jobs cancel`.\n"

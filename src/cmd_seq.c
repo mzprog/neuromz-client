@@ -170,7 +170,8 @@ int nmzci_show_gates(nmzci_state *st, int argc, char **argv) {
     nmz_gate_stats gs;
     int *ids = NULL, i, rc = 1, gated = 0, remote;
     int64_t n = 0;
-    char dataset[80] = "", *t = NULL;
+    const char *dataset = ""; /* (the context's, whole) */
+    char *t = NULL;
     const char *source;
     double t0;
     memset(&ts, 0, sizeof ts);
@@ -192,14 +193,14 @@ int nmzci_show_gates(nmzci_state *st, int argc, char **argv) {
     if (!gated) return nmzci_fail("this model has no gated layer (lstm or gru); a vanilla rnn has no gates%s", NULL);
     t0 = nmzci_now();
     if (remote && !ts.text && !ts.data) { /* the training data is on the server */
-        if (nmzci_remote_gate_stats(st, NULL, ts.from, ts.chars, &gs, &n, dataset, sizeof dataset)) goto out;
+        if (nmzci_remote_gate_stats(st, NULL, ts.from, ts.chars, &gs, &n, &dataset)) goto out;
         nmzci_printf("(no --text or --data: using %" PRId64 " %s of the training data, dataset %s on %s)\n", n,
                nmz_net_unit_name(st->net, 1), dataset,
                nmzci_remote_where(st));
     } else {
         if (text_src_load(&ts, 20000, remote ? NULL : st->net, 2000)) goto out;
         if (remote) {
-            if (!(t = text_copy(&ts)) || nmzci_remote_gate_stats(st, t, 0, 0, &gs, &n, dataset, sizeof dataset)) goto out;
+            if (!(t = text_copy(&ts)) || nmzci_remote_gate_stats(st, t, 0, 0, &gs, &n, &dataset)) goto out;
         } else {
             if (!(ids = encode(st->net, ts.s, ts.len, &n, "the model"))) goto out;
             if (n < 1) {
@@ -612,7 +613,8 @@ int nmzci_show_attention(nmzci_state *st, int argc, char **argv) {
     int i, *ids = NULL, *first = NULL, rc = 1, layer, remote;
     int64_t n = 0, W;
     int64_t layer_n = 1, head_n = 1;
-    char dataset[80] = "", *t = NULL;
+    const char *dataset = ""; /* (the context's, whole) */
+    char *t = NULL;
     const char *source;
     double t0 = nmzci_now();
     memset(&ts, 0, sizeof ts);
@@ -638,8 +640,7 @@ int nmzci_show_attention(nmzci_state *st, int argc, char **argv) {
     layer = nmzci_seq_attention_layer(st->net, (int)layer_n);
     if (layer < 0) return nmzci_fail("--layer: the model has fewer attention layers (blocks)%s", NULL);
     if (remote && !ts.text && !ts.data) { /* the training data is on the server */
-        if (nmzci_remote_attention_stats(st, NULL, ts.from, ts.chars, (int)layer_n, (int)head_n, &as, &first, &n, dataset,
-                                   sizeof dataset))
+        if (nmzci_remote_attention_stats(st, NULL, ts.from, ts.chars, (int)layer_n, (int)head_n, &as, &first, &n, &dataset))
             goto out;
         nmzci_printf("(no --text or --data: using %" PRId64 " %s of the training data, dataset %s on %s)\n", n,
                nmz_net_unit_name(st->net, 1), dataset,
@@ -648,7 +649,7 @@ int nmzci_show_attention(nmzci_state *st, int argc, char **argv) {
         if (text_src_load(&ts, 4000, remote ? NULL : st->net, 2000)) goto out;
         if (remote) {
             if (!(t = text_copy(&ts)) ||
-                nmzci_remote_attention_stats(st, t, 0, 0, (int)layer_n, (int)head_n, &as, &first, &n, dataset, sizeof dataset))
+                nmzci_remote_attention_stats(st, t, 0, 0, (int)layer_n, (int)head_n, &as, &first, &n, &dataset))
                 goto out;
         } else {
             if (!(ids = encode(st->net, ts.s, ts.len, &n, "the model"))) goto out;

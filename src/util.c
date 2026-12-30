@@ -405,22 +405,23 @@ static int check_fit(nmzci_state *st, const char *spec, int inputs_only, int lea
  * limit; a run that reaches the limit says so, with the epoch it kept.
  * target: the loss target (NaN: not known, 0: none). */
 /* best > 0 (a validation set): the epoch whose weights the model has, the best validation loss's */
-void nmzci_print_train_head(int cancelled, int converged, int early, long epochs, long best, double loss, double target) {
+void nmzci_print_train_head(int cancelled, int converged, int early, int64_t epochs, int64_t best, double loss,
+                            double target) {
     char kept[96] = "";
-    if (best > 0) snprintf(kept, sizeof kept, ": kept the weights of epoch %ld (best validation loss)", best);
+    if (best > 0) snprintf(kept, sizeof kept, ": kept the weights of epoch %" PRId64 " (best validation loss)", best);
     if (cancelled)
-        nmzci_printf("Cancelled after %ld epoch(s)%s, loss %.6g, ", epochs, kept, loss);
+        nmzci_printf("Cancelled after %" PRId64 " epoch(s)%s, loss %.6g, ", epochs, kept, loss);
     else if (converged)
-        nmzci_printf("Converged after %ld epoch(s)%s, loss %.6g <= target %g, ", epochs, kept, loss, target);
+        nmzci_printf("Converged after %" PRId64 " epoch(s)%s, loss %.6g <= target %g, ", epochs, kept, loss, target);
     else if (early)
-        nmzci_printf("Early stop after %ld epoch(s) (no better validation loss since epoch %ld)%s, loss %.6g, ", epochs, best,
+        nmzci_printf("Early stop after %" PRId64 " epoch(s) (no better validation loss since epoch %" PRId64 ")%s, loss %.6g, ", epochs, best,
                kept, loss);
     else if (best > 0)
-        nmzci_printf("Finished %ld epoch(s) (the epoch limit)%s, loss %.6g, ", epochs, kept, loss);
+        nmzci_printf("Finished %" PRId64 " epoch(s) (the epoch limit)%s, loss %.6g, ", epochs, kept, loss);
     else if (target > 0)
-        nmzci_printf("Stopped at the epoch limit (%ld): loss %.6g > target %g, ", epochs, loss, target);
+        nmzci_printf("Stopped at the epoch limit (%" PRId64 "): loss %.6g > target %g, ", epochs, loss, target);
     else
-        nmzci_printf("Finished %ld epoch(s): loss %.6g, ", epochs, loss);
+        nmzci_printf("Finished %" PRId64 " epoch(s): loss %.6g, ", epochs, loss);
 }
 
 /* a local run's checkpoint file: beside the model's (dir/m.nmz: dir/m.checkpoint.nmz), else here */
@@ -435,14 +436,14 @@ char *nmzci_checkpoint_path(const char *model) {
     return nmzci_aprintf("%s.checkpoint.nmz", model);
 }
 
-int nmzci_checkpoint_arg(const char *v, long *epochs, long *minutes) {
+int nmzci_checkpoint_arg(const char *v, int64_t *epochs, int64_t *minutes) {
     char *end;
-    long n = strtol(v, &end, 10);
+    long long n = strtoll(v, &end, 10); /* (64-bit: a long is 32 on Windows) */
     *epochs = *minutes = -1;
-    if (end != v && n >= 0 && n < LONG_MAX) { /* (any number: a server takes 0..100000, PROTOCOL §12.4) */
+    if (end != v && n >= 0 && n < LLONG_MAX) { /* (any number: a server takes 0..100000, PROTOCOL §12.4) */
         if (!*end) *epochs = n;
         else if (!strcmp(end, "m") || !strcmp(end, "min")) *minutes = n;
-        else if (!strcmp(end, "h") && n <= LONG_MAX / 60) *minutes = n * 60;
+        else if (!strcmp(end, "h") && n <= LLONG_MAX / 60) *minutes = n * 60;
     }
     if (*epochs >= 0 || *minutes >= 0) return 0;
     return nmzci_fail("--checkpoint-every takes epochs (N, 0 = none) or a time (30m, 2h; 0m = none), not '%s'", v);

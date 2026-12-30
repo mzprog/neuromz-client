@@ -58,7 +58,11 @@ int nmzci_remote_file_sha256(const char *file, char hex[65]); /* through client.
 /* remote_data's kind: DATA_SEQUENCE, a sequence model's file (a text file goes as text); DATA_IMAGES, a model
  * that reads images (a CSV names them: those the server lacks go first) */
 enum { DATA_SEQUENCE = 1, DATA_IMAGES = 2 };
-int nmzci_remote_data(nmzci_state *st, const char *spec, int want_test, int kind, char *out, size_t n);
+/* *out: the dataset's name on the server, whole (the context's: good until nmzc_destroy; it was a buffer of the
+ * caller's, char out[n], before 2.0.0's round 5c) */
+int nmzci_remote_data(nmzci_state *st, const char *spec, int want_test, int kind, const char **out);
+/* name kept in the context until nmzc_destroy, each text once: NULL = out of memory */
+const char *nmzci_keep_name(const char *name);
 int nmzci_model_info(nmzci_state *st, reply *rp);
 int nmzci_is_sequence(const reply *info);
 int nmzci_data_kind(const reply *info);    /* remote_data's kind for models.describe's model */

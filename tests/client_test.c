@@ -27,6 +27,9 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#if defined(__linux__)
+#include <sys/prctl.h>
+#endif
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -95,6 +98,9 @@ typedef struct tc {
     int next_line;
     int kernels_seen, driver_seen; /* the library's CPU kernels and GPU driver in force when the last step came */
     int refuse_connect;      /* the connect callback refuses; the connections it was asked about: */
+    int stop_in_connect;     /* the connect callback asks the context to stop (a Ctrl-C while it connects) */
+    int connect_in_detach;   /* the last connection was asked about while a job was followed (NMZC_STOP_DETACH on) */
+    int detach_depth, detach_starts; /* NMZC_STOP_DETACH on and not off; how often it went on from off */
     int connects;
     char connect_host[256];
     int connect_port;
@@ -148,6 +154,8 @@ static void on_event(void *user, const nmzc_event *ev) {
     } else if (ev->kind == NMZC_EVENT_STOPPABLE && ev->stop >= 0 && ev->stop < 8) {
         if (ev->on) t->stoppable_on[ev->stop]++;
         else t->stoppable_off[ev->stop]++;
+        if (ev->stop == NMZC_STOP_DETACH && ev->on && t->detach_depth++ == 0) t->detach_starts++;
+        if (ev->stop == NMZC_STOP_DETACH && !ev->on && t->detach_depth > 0) t->detach_depth--;
         if (ev->on && ev->message) snprintf(t->detach_msg, sizeof t->detach_msg, "%s", ev->message);
     } else if (ev->kind == NMZC_EVENT_STEP) {
         t->steps++;
@@ -227,6 +235,8 @@ static int on_connect(void *user, const char *host, int port) {
     t->connects++;
     snprintf(t->connect_host, sizeof t->connect_host, "%s", host);
     t->connect_port = port;
+    t->connect_in_detach = t->detach_depth > 0;
+    if (t->stop_in_connect) nmzc_request_stop(t->ctx);
     return t->refuse_connect;
 }
 
@@ -279,14 +289,21 @@ static void tc_free(tc *t) {
 
 /* a line as the shell takes it; out and err hold what it wrote */
 static int run(tc *t, const char *fmt, ...) {
-    char line[4096];
+    char *line;
+    int n, rc;
     va_list ap;
     va_start(ap, fmt);
-    vsnprintf(line, sizeof line, fmt, ap);
+    n = vsnprintf(NULL, 0, fmt, ap);
+    va_end(ap);
+    if (n < 0 || !(line = malloc((size_t)n + 1))) return -1;
+    va_start(ap, fmt);
+    vsnprintf(line, (size_t)n + 1, fmt, ap); /* (whole: a line of 70 --val-file too) */
     va_end(ap);
     buf_clear(&t->out);
     buf_clear(&t->err);
-    return nmzc_run_line(t->ctx, line, NULL);
+    rc = nmzc_run_line(t->ctx, line, NULL);
+    free(line);
+    return rc;
 }
 
 /* ------------------------------------------------------------ files */
@@ -351,6 +368,21 @@ static void *stop_later(void *arg) {
     stopper *s = arg;
     sleep_ms(s->ms);
     nmzc_request_stop(s->ctx);
+    return NULL;
+}
+
+/* a stop asked after ms unless the test is done first (a bound for a wait that a bug would not end) */
+typedef struct guard {
+    nmzc_ctx *ctx;
+    int ms;
+    volatile int done;
+} guard;
+
+static void *stop_unless_done(void *arg) {
+    guard *g = arg;
+    int k;
+    for (k = 0; k < g->ms / 50 && !g->done; k++) sleep_ms(50);
+    if (!g->done) nmzc_request_stop(g->ctx);
     return NULL;
 }
 
@@ -692,7 +724,17 @@ static int server_start(server *s, const char *name, const char *const *extra, c
     }
 #undef ARG
     argv[n] = NULL;
-    s->pid = fork();
+    {
+        pid_t parent = getpid();
+        s->pid = fork();
+        if (s->pid == 0) {
+#if defined(__linux__)
+            /* the server ends with the test, however the test ends (a crash, a timeout's kill): no server left behind */
+            prctl(PR_SET_PDEATHSIG, SIGTERM);
+#endif
+            if (getppid() != parent) _exit(127); /* (the test ended already) */
+        }
+    }
     if (s->pid < 0) return -1;
     if (s->pid == 0) {
         char home[1200];
@@ -943,6 +985,15 @@ static void test_server_tokens(void) {
     /* a plan: two stages, then waited for */
     CHECK(&t, run(&t, "train %s %s --epochs 2 --stages", g_xor, g_xor) == 0, "train --stages");
     CHECK(&t, run(&t, "jobs wait ct-xor") == 0 && has(&t.out, "Plan of model ct-xor"), "the plan, waited for");
+    { /* on a terminal (its progress line, then its end): one stoppable wait, no moment between the two where a Ctrl-C
+       * ends the program unsaid (round 5c, D7) */
+        char sj[64];
+        CHECK(&t, run(&t, "train %s --epochs 3 --detach", g_xor) == 0, "a short job");
+        job_id(&t.out, sj, sizeof sj);
+        t.detach_starts = 0;
+        CHECK(&t, run(&t, "jobs wait %s", sj) == 0 && t.detach_starts == 1 && t.detach_depth == 0,
+              "jobs wait on a terminal: one stoppable wait (%d, %d)", t.detach_starts, t.detach_depth);
+    }
     CHECK(&t, run(&t, "status ct-xor") == 0, "status of the model");
     /* a training on the server stopped by the stop callback: it goes on there */
     CHECK(&t, run(&t, "train %s --epochs 10000 --lr 0.1 --target-loss 0 --detach", g_big) == 0, "another job");
@@ -954,6 +1005,32 @@ static void test_server_tokens(void) {
         CHECK(&t, rc == 130 && has(&t.err, "detached: job"), "the stop callback during jobs wait: %d", rc);
     }
     t.stop_after_events = 0;
+    { /* jobs wait: one stoppable wait from before its first request to its end (round 5c, D7). A stop asked while it
+       * connects (a Ctrl-C then) detaches as one later does; the job goes on. It was asked before the wait was
+       * stoppable, and lost: the wait went on to the job's end (a terminal's Ctrl-C ended the program, 130, unsaid) */
+        tc w;
+        guard g;
+        char want[200];
+        int rc;
+        snprintf(want, sizeof want, "detached: job %s goes on", jid2);
+        tc_init(&w, "jobs wait, stopped while it connects", conf_dir, 0);
+        w.stop_in_connect = 1;
+        memset(&g, 0, sizeof g);
+        g.ctx = w.ctx;
+        g.ms = 20000;
+        pthread_create(&th, NULL, stop_unless_done, &g);
+        t0 = now_s();
+        rc = run(&w, "jobs wait %s", jid2);
+        g.done = 1;
+        pthread_join(th, NULL);
+        CHECK(&w, w.connects == 1 && w.connect_in_detach == 1, "it connects within the stoppable wait (%d, %d)", w.connects,
+              w.connect_in_detach);
+        CHECK(&w, rc == 130 && has(&w.err, want) && now_s() - t0 < 15, "stopped while it connects: detached (%d, %.1f s)", rc,
+              now_s() - t0);
+        CHECK(&w, w.detach_starts == 1 && w.detach_depth == 0, "one stoppable wait (%d, %d)", w.detach_starts, w.detach_depth);
+        CHECK(&w, run(&w, "jobs show %s", jid2) == 0 && !has(&w.out, "cancelled"), "the job goes on");
+        tc_free(&w);
+    }
     CHECK(&t, run(&t, "jobs cancel %s", jid2) == 0, "cancelled");
     CHECK(&t, run(&t, "jobs wait %s", jid2) == 1, "the second job ends cancelled");
     { /* jobs output --out stopped while it downloads: the next one goes on from FILE.part (round 4a, item 7) */
@@ -1318,6 +1395,102 @@ static void test_connect_refused(void) {
     tc_free(&u);
 }
 
+/* a failure before any command ran (the command line, client.conf, the session), a line that cannot be split, a preset
+ * that is not there, a server that cannot be reached: each in nmzc_failure_get as a command's is, its first message as
+ * written after "error: " (round 5c, D5: these said it on standard error only, and nmzc_failure_get had nothing) */
+static int start_with(tc *u, const char *const *args) {
+    char *argv[16];
+    int argc = 0, shell = 0;
+    argv[argc++] = "client_test";
+    while (*args && argc < 15) argv[argc++] = (char *)*args++;
+    argv[argc] = NULL;
+    return nmzc_start(u->ctx, argc, argv, &shell);
+}
+
+static void early_check(tc *u, int rc, int want_rc, const char *want, int line) {
+    nmzc_failure f;
+    char said[600];
+    nmzc_failure_get(u->ctx, &f);
+    snprintf(said, sizeof said, "error: %s", f.message);
+    /* (the message as standard error said it; --json says it in the run's object instead) */
+    check_at(u, rc == want_rc && f.failed && !f.reached && f.message[0] && (!want || strstr(f.message, want)) &&
+                    (has(&u->err, said) || !u->err.n),
+             line, "rc %d (want %d), failed %d, message '%s' (want '%s')", rc, want_rc, f.failed, f.message, want ? want : "");
+}
+#define EARLY(u, rc, want_rc, want) early_check((u), (rc), (want_rc), (want), __LINE__)
+
+static void test_early_failures(void) {
+    tc u;
+    char dir[1100];
+    nmzc_failure f;
+    char **args = NULL;
+    int count = 0, rc;
+    snprintf(dir, sizeof dir, "%s/early", g_dir);
+    mkdir(dir, 0700);
+    {
+        static const char *const a[] = {"-m", NULL};
+        tc_init(&u, "early: an option without its value", dir, 0);
+        EARLY(&u, start_with(&u, a), 2, "-m needs a file name");
+        tc_free(&u);
+    }
+    {
+        static const char *const a[] = {"--json", "-m", NULL};
+        tc_init(&u, "early: --json", dir, 0);
+        EARLY(&u, start_with(&u, a), 2, "-m needs a file name"); /* (in the run's object, not on standard error) */
+        tc_free(&u);
+    }
+    {
+        static const char *const a[] = {"version", NULL};
+        tc_init(&u, "early: client.conf", dir, 0);
+        write_file(u.conf, "compress = maybe\n");
+        EARLY(&u, start_with(&u, a), 2, "client.conf: compress is yes or no, not 'maybe'");
+        tc_free(&u);
+    }
+    {
+        static const char *const a[] = {"--profile", "nosuch", "version", NULL};
+        tc_init(&u, "early: no such profile", dir, 0);
+        write_file(u.conf, "[a]\nmode = local\n");
+        EARLY(&u, start_with(&u, a), 2, "nosuch");
+        tc_free(&u);
+    }
+    {
+        static const char *const a[] = {"--device", "abacus", "version", NULL};
+        tc_init(&u, "early: --device", dir, 0);
+        write_file(u.conf, "");
+        EARLY(&u, start_with(&u, a), 2, "abacus");
+        tc_free(&u);
+    }
+    {
+        static const char *const a[] = {NULL};
+        tc_init(&u, "early: the session twice, a line, a preset", dir, 0);
+        CHECK(&u, start_with(&u, a) == 0, "a session");
+        nmzc_failure_get(u.ctx, &f);
+        CHECK(&u, !f.failed, "no failure after a start that worked");
+        EARLY(&u, start_with(&u, a), 2, "the session has started already");
+        buf_clear(&u.err);
+        EARLY(&u, run(&u, "predict \"1 1"), 1, NULL);
+        CHECK(&u, run(&u, "version") == 0 && (nmzc_failure_get(u.ctx, &f), !f.failed), "a command that works clears it");
+        EARLY(&u, nmzc_preset_args(u.ctx, "no-such-preset", &args, &count, NULL, 0) == -1 ? 1 : 0, 1,
+              "no preset named 'no-such-preset'");
+        nmzc_preset_args_free(args, count);
+        EARLY(&u, nmzc_preset_args(u.ctx, "not a name", &args, &count, NULL, 0) == -1 ? 1 : 0, 1, "is not a preset name");
+        nmzc_preset_args_free(args, count);
+        nmzc_finish(u.ctx, 0);
+        tc_free(&u);
+    }
+    {
+        static const char *const a[] = {"--host", "127.0.0.1:1", "--token", "early-test-token", NULL};
+        tc_init(&u, "early: a server that cannot be reached", dir, 0);
+        CHECK(&u, start_with(&u, a) == 0, "a session on 127.0.0.1:1");
+        rc = nmzc_has(u.ctx, "events");
+        nmzc_failure_get(u.ctx, &f);
+        CHECK(&u, rc == -1 && f.failed && !f.reached && strstr(f.message, "127.0.0.1:1"), "nmzc_has: -1, and why: '%s'",
+              f.message);
+        nmzc_finish(u.ctx, 0);
+        tc_free(&u);
+    }
+}
+
 /* a download's writes: whether its head was there at the first */
 typedef struct dl_seen {
     struct nmzp_val **head;
@@ -1426,6 +1599,13 @@ static void test_for_programs(void) {
     rc = nmzc_plan(t.ctx, NULL, "ct-plan", NULL, batch, sizeof batch, &jobs);
     CHECK(&t, rc == 0 && jobs && jobs->n == 0 && !batch[0], "no plan (%d)", rc);
     nmzp_val_free(jobs);
+    /* a plan in a project given for it, with the session's own project unset: that is put back as it was (2.0.0: it
+     * was the "" text, then freed) */
+    rc = nmzc_plan(t.ctx, "ct-plan-project", "ct-plan", NULL, batch, sizeof batch, &jobs);
+    CHECK(&t, jobs || rc != 0, "a plan in a given project (%d)", rc);
+    nmzp_val_free(jobs);
+    jobs = NULL;
+    CHECK(&t, run(&t, "models") == 0, "the session's project afterwards");
     CHECK(&t, run(&t, "new 2 4 1 --name ct-plan --seed 1") == 0, "a model");
     {
         char data[1200];
@@ -2003,6 +2183,267 @@ static void test_sizes_server(void) {
     server_stop(&s);
 }
 
+/* A (round 5c): names, tags, labels and counts past the old limits. (Several --tag go through nmzc_start, not a shell
+ * line: a shell line with --tag, --detach or --queue-batch before other words frees a word twice, a bug of before
+ * this round that is not this round's to fix.) A server with no-fixed-limits takes them whole;
+ * one before it (round 4a's) has each refused by the client before it is sent, saying the limit and that the server
+ * needs a newer NeuroMZ. */
+static char *repeat_char(char c, int n) {
+    char *s = malloc((size_t)n + 1);
+    if (s) {
+        memset(s, c, (size_t)n);
+        s[n] = '\0';
+    }
+    return s;
+}
+
+/* protocol buffers by hand: a varint, a length-delimited field */
+static size_t pb_varint(unsigned char *o, uint64_t v) {
+    size_t n = 0;
+    do {
+        o[n] = (unsigned char)(v & 0x7F);
+        v >>= 7;
+        if (v) o[n] |= 0x80;
+        n++;
+    } while (v);
+    return n;
+}
+static size_t pb_ld(unsigned char *o, int field, const unsigned char *p, size_t n) {
+    size_t k = pb_varint(o, (uint64_t)field << 3 | 2);
+    k += pb_varint(o + k, n);
+    memcpy(o + k, p, n);
+    return k + n;
+}
+static size_t pb_entry(unsigned char *o, const char *key, const char *val) { /* StringStringEntryProto */
+    unsigned char e[256];
+    size_t n = pb_ld(e, 1, (const unsigned char *)key, strlen(key));
+    n += pb_ld(e + n, 2, (const unsigned char *)val, strlen(val));
+    return pb_ld(o, 13, e, n);
+}
+
+/* DIR/model.onnx with n initializers of one float each, each in its own data file beside it (dNN.bin), and a
+ * config.json: an import of n + 2 files (nmz_import_files lists them; the weights fit no architecture) */
+static void write_many_file_onnx(const char *dir, int n) {
+    unsigned char *graph = malloc((size_t)n * 512 + 64), *model = malloc((size_t)n * 512 + 128), t[512];
+    size_t gn = 0, mn = 0, pn = strlen(dir) + 64;
+    char *path = malloc(pn), loc[32], name[32];
+    int k;
+    FILE *f;
+    if (!graph || !model || !path) goto out;
+    for (k = 0; k < n; k++) {
+        size_t tn = 0;
+        float one = 1.0f;
+        snprintf(loc, sizeof loc, "d%02d.bin", k);
+        snprintf(name, sizeof name, "w%02d", k);
+        tn += pb_varint(t + tn, 1 << 3 | 0); /* dims: [1] */
+        tn += pb_varint(t + tn, 1);
+        tn += pb_varint(t + tn, 2 << 3 | 0); /* data_type: FLOAT */
+        tn += pb_varint(t + tn, 1);
+        tn += pb_ld(t + tn, 8, (const unsigned char *)name, strlen(name));
+        tn += pb_entry(t + tn, "location", loc);
+        tn += pb_entry(t + tn, "offset", "0");
+        tn += pb_entry(t + tn, "length", "4");
+        tn += pb_varint(t + tn, 14 << 3 | 0); /* data_location: EXTERNAL */
+        tn += pb_varint(t + tn, 1);
+        gn += pb_ld(graph + gn, 5, t, tn);
+        snprintf(path, pn, "%s/%s", dir, loc);
+        if ((f = fopen(path, "wb")) != NULL) {
+            fwrite(&one, 4, 1, f);
+            fclose(f);
+        }
+    }
+    mn = pb_ld(model, 7, graph, gn);
+    snprintf(path, pn, "%s/model.onnx", dir);
+    if ((f = fopen(path, "wb")) != NULL) {
+        fwrite(model, 1, mn, f);
+        fclose(f);
+    }
+    snprintf(path, pn, "%s/config.json", dir);
+    write_file(path, "{\"model_type\": \"gpt2\"}\n");
+out:
+    free(path);
+    free(graph);
+    free(model);
+}
+
+/* `--project P models list` in a session of its own: with no-fixed-limits P goes whole and the server answers for it
+ * (no such project); without, the client refuses it before sending */
+static void project_check(const char *dir, int port, const char *tok, const char *project, int nfl) {
+    tc u;
+    char conf[2400];
+    nmzc_failure f;
+    int rc;
+    const char *argv[] = {"client_test", "--project", project, "models", "list", NULL};
+    int shell = 0;
+    tc_init(&u, "names, server: a long project", dir, 0);
+    snprintf(conf, sizeof conf, "default = srv\n[srv]\nhost = 127.0.0.1:%d\ntoken = %s\nsave = server\ncompress = no\n", port,
+             tok);
+    write_file(u.conf, conf);
+    chmod(u.conf, 0600);
+    rc = nmzc_start(u.ctx, 5, (char **)argv, &shell);
+    nmzc_failure_get(u.ctx, &f);
+    if (nfl)
+        CHECK(&u, rc != 0 && f.reached && strstr(f.message, project) && !strstr(f.message, "newer NeuroMZ"),
+              "a project of %d characters goes whole: the server answers for it (%s)", (int)strlen(project), f.message);
+    else
+        CHECK(&u, rc != 0 && !strcmp(f.name, "bad_request") && strstr(f.message, "the project '") &&
+                      strstr(f.message, "' has 100 characters, more than the server at 127.0.0.1:") &&
+                      strstr(f.message, "it needs a newer NeuroMZ server (2.3 or later)"),
+              "a project of 100: refused before it is sent: %s (%s)", f.message, f.name);
+    tc_free(&u);
+}
+
+/* one command as nmzc_start runs it (its argv the test's own: a shell line with several job options frees a word
+ * twice, the bug above); u is the caller's to free; the exit code */
+static int oneshot(tc *u, const char *dir, int port, const char *tok, int argc, const char *const *argv) {
+    char conf[2400];
+    int shell = 0;
+    tc_init(u, "names, server: one command", dir, 0);
+    snprintf(conf, sizeof conf, "default = srv\n[srv]\nhost = 127.0.0.1:%d\ntoken = %s\nsave = server\ncompress = no\n", port,
+             tok);
+    write_file(u->conf, conf);
+    chmod(u->conf, 0600);
+    return nmzc_start(u->ctx, argc, (char **)argv, &shell);
+}
+
+static void test_names_server(void) {
+    server s;
+    tc t;
+    char dir[1100], tok_path[1200], conf[2400], many[1200], *vals = NULL;
+    const char *tok = "client-test-names-token-0123456789abcdef";
+    char *m100 = repeat_char('m', 100), *t30 = repeat_char('t', 30), *l30 = repeat_char('l', 30), *a100 = repeat_char('a', 100);
+    char *p100 = repeat_char('p', 100), *m300 = repeat_char('n', 300);
+    int nfl, k;
+    size_t vn = 0;
+    memset(&s, 0, sizeof s);
+    snprintf(dir, sizeof dir, "%s/names-srv", g_dir);
+    mkdir(dir, 0700);
+    path_in(tok_path, sizeof tok_path, dir, "tokens.conf");
+    snprintf(conf, sizeof conf, "admin admin %s\n", tok);
+    write_file(tok_path, conf);
+    if (!m100 || !t30 || !l30 || !a100 || !p100 || !m300 || server_start(&s, "names-srv", NULL, NULL)) {
+        CHECK(NULL, 0, "the test server did not start (see %s/server.out)", s.dir);
+        goto out;
+    }
+    snprintf(many, sizeof many, "%s/many-files", dir);
+    mkdir(many, 0700);
+    write_many_file_onnx(many, 20);
+    tc_init(&t, "names, server", dir, 0);
+    snprintf(conf, sizeof conf, "default = srv\n[srv]\nhost = 127.0.0.1:%d\ntoken = %s\nsave = server\ncompress = no\n",
+             s.port, tok);
+    write_file(t.conf, conf);
+    chmod(t.conf, 0600);
+    {
+        char *argv[] = {"client_test", NULL};
+        int shell = 0;
+        CHECK(&t, nmzc_start(t.ctx, 1, argv, &shell) == 0, "a session on the server");
+    }
+    nfl = nmzc_has(t.ctx, "no-fixed-limits");
+    printf("(the server %s no-fixed-limits)\n", nfl == 1 ? "has" : "lacks");
+    CHECK(&t, run(&t, "new 2 4 1 --name nm-xor --seed 1") == 0, "a model of a short name");
+    vals = malloc(70 * (strlen(g_xor) + 16) + 1);
+    if (vals) {
+        vals[0] = '\0';
+        for (k = 0; k < 70; k++) vn += (size_t)sprintf(vals + vn, " --val-file %s", g_xor);
+    }
+    if (nfl == 1) {
+        CHECK(&t, run(&t, "new 2 4 1 --name %s --seed 1", m100) == 0, "a model name of 100 characters (%s)", buf_s(&t.err));
+        CHECK(&t, run(&t, "models list") == 0 && has(&t.out, m100), "... listed whole");
+        {
+            tc u;
+            const char *const av[] = {"client_test", "-m", m100, "train", g_xor, "--epochs", "1", "--tag", t30, "--tag", "b",
+                                      "--tag", "c", "--tag", "d", "--tag", "e", "--label", l30, "--as", a100, NULL};
+            CHECK(&u, oneshot(&u, dir, s.port, tok, 21, av) == 0,
+                  "5 tags, one of 30 characters, a label of 30 and --as of 100 (%s)", buf_s(&u.err));
+            tc_free(&u);
+        }
+        CHECK(&t, run(&t, "jobs list --tag %s", t30) == 0 && has(&t.out, t30), "the tag of 30 is whole in the list (%s)", buf_s(&t.out));
+        CHECK(&t, run(&t, "load %s@%s", a100, l30) == 0, "the version %s@LABEL (131 characters) loads (%s)", "A100",
+              buf_s(&t.err));
+        CHECK(&t, run(&t, "load nm-xor") == 0, "back to nm-xor");
+        CHECK(&t, vals && run(&t, "train %s --epochs 1%s", g_xor, vals) == 0 && has(&t.out, "val "),
+              "70 --val-file (past the old 64) (%s)", buf_s(&t.err));
+        CHECK(&t, run(&t, "test %s --batch 2000000", g_xor) == 0 && has(&t.out, ": 4 samples"),
+              "test --batch 2000000 (past the old 1000000) (%s)", buf_s(&t.err));
+        CHECK(&t, run(&t, "train %s --epochs 1 --checkpoint-every 200000", g_xor) == 0,
+              "--checkpoint-every 200000 (past the old 100000) (%s)", buf_s(&t.err));
+        CHECK(&t, run(&t, "new 2 4 1 --name %s", m300) != 0 && has(&t.err, "invalid_name: ") && !has(&t.err, "newer NeuroMZ"),
+              "a name of 300: the server's own refusal, its file system's limit (%s)", buf_s(&t.err));
+        project_check(dir, s.port, tok, p100, 1);
+        CHECK(&t, run(&t, "import %s --name nm-many", many) != 0 && has(&t.err, "error: server 127.0.0.1:") &&
+                      !has(&t.err, "newer NeuroMZ") && !has(&t.err, "at most 16"),
+              "an import of 22 files (past the old 16) is sent, and the server answers for its content (%s)", buf_s(&t.err));
+    } else {
+        const char *newer = "it needs a newer NeuroMZ server (2.3 or later)";
+        CHECK(&t, run(&t, "new 2 4 1 --name %s", m100) != 0 && has(&t.err, "bad_request: the model name '") &&
+                      has(&t.err, "' has 100 characters, more than the server at 127.0.0.1:") &&
+                      has(&t.err, "takes (a name of at most 64 characters): ") && has(&t.err, newer),
+              "a model name of 100: refused before it is sent: %s", buf_s(&t.err));
+        CHECK(&t, run(&t, "models list") == 0 && !has(&t.out, m100), "... and nothing was made");
+        {
+            tc u;
+            const char *const av[] = {"client_test", "-m", "nm-xor", "train", g_xor, "--epochs", "1", "--tag", "a", "--tag", "b",
+                                      "--tag", "c", "--tag", "d", "--tag", "e", NULL};
+            CHECK(&u, oneshot(&u, dir, s.port, tok, 17, av) != 0 &&
+                          has(&u.err, "bad_request: --tag: 5 tags, more than the server") &&
+                          has(&u.err, "(at most 4 tags on a job)") && has(&u.err, newer),
+                  "5 tags: refused: %s", buf_s(&u.err));
+            tc_free(&u);
+        }
+        CHECK(&t, run(&t, "train %s --epochs 1 --tag %s", g_xor, t30) != 0 &&
+                      has(&t.err, "' has 30 characters, more than the server") && has(&t.err, "(a tag of at most 24 characters)"),
+              "a tag of 30: refused: %s", buf_s(&t.err));
+        CHECK(&t, run(&t, "train %s --epochs 1 --label %s", g_xor, l30) != 0 &&
+                      has(&t.err, "(a version's label of at most 24 characters)"),
+              "a label of 30: refused: %s", buf_s(&t.err));
+        CHECK(&t, run(&t, "train %s --epochs 1 --as %s", g_xor, a100) != 0 &&
+                      has(&t.err, "bad_request: --as '") && has(&t.err, "(a name of at most 64 characters)"),
+              "--as of 100: refused: %s", buf_s(&t.err));
+        CHECK(&t, vals && run(&t, "train %s --epochs 1%s", g_xor, vals) != 0 &&
+                      has(&t.err, "bad_request: --val-file: 70 files, more than the server") &&
+                      has(&t.err, "(at most 64 validation files on a job)"),
+              "70 --val-file: refused: %s", buf_s(&t.err));
+        CHECK(&t, run(&t, "test %s --batch 2000000", g_xor) != 0 &&
+                      has(&t.err, "bad_request: --batch 2000000, more than the server") &&
+                      has(&t.err, "(a test pass of at most 1000000 rows)"),
+              "test --batch 2000000: refused: %s", buf_s(&t.err));
+        CHECK(&t, run(&t, "train %s --epochs 1 --checkpoint-every 200000", g_xor) != 0 &&
+                      has(&t.err, "(a checkpoint every 100000 epochs at most)"),
+              "--checkpoint-every 200000: refused: %s", buf_s(&t.err));
+        CHECK(&t, run(&t, "import %s --name nm-many", many) != 0 &&
+                      has(&t.err, "bad_request: import: 22 files, more than the server") &&
+                      has(&t.err, "(at most 16 files in one import)") && has(&t.err, newer),
+              "an import of 22 files: refused before anything is sent: %s", buf_s(&t.err));
+        project_check(dir, s.port, tok, p100, 0);
+        CHECK(&t, run(&t, "user create %s --no-password", a100) != 0 && has(&t.err, "bad_request: the user name '") &&
+                      has(&t.err, "(a name of at most 64 characters)") && has(&t.err, newer),
+              "user create of a name of 100: refused before it is sent: %s", buf_s(&t.err));
+        CHECK(&t, run(&t, "models rename nm-xor %s", a100) != 0 && has(&t.err, "bad_request: the model name '") &&
+                      has(&t.err, newer),
+              "models rename to a name of 100: refused: %s", buf_s(&t.err));
+        CHECK(&t, run(&t, "models list") == 0 && has(&t.out, "nm-xor"), "... and nm-xor is as it was");
+        {
+            tc u;
+            const char *const av[] = {"client_test", "-m", "nm-xor", "train", g_xor, "--epochs", "1", "--label",
+                                      "llllllllllllllllllllllll", "--tag", "a", "--tag", "b", "--tag", "c", "--tag",
+                                      "dddddddddddddddddddddddd", NULL};
+            CHECK(&u, oneshot(&u, dir, s.port, tok, 17, av) == 0,
+                  "at the old limits (4 tags, one of 24, a label of 24): sent, and taken (%s)", buf_s(&u.err));
+            tc_free(&u);
+        }
+    }
+    tc_free(&t);
+out:
+    server_stop(&s);
+    free(vals);
+    free(m100);
+    free(t30);
+    free(l30);
+    free(a100);
+    free(p100);
+    free(m300);
+}
+
 static void test_generate_step(void) {
     tc u;
     char vocab[1200];
@@ -2065,6 +2506,7 @@ int main(int argc, char **argv) {
     test_download_stop();
     test_two_settings();
     test_connect_refused();
+    test_early_failures();
     test_for_programs();
     test_presets_devices();
     test_no_run_object();
@@ -2073,6 +2515,7 @@ int main(int argc, char **argv) {
     test_wide_layouts();
     if (g_server) {
         test_sizes_server(); /* (with --server PATH of round 4a's server: the refusals; of this one: read whole) */
+        test_names_server(); /* (the same for the fixed limits of names and counts, round 5c) */
         test_server_tokens();
         test_server_users();
     } else

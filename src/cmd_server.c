@@ -316,6 +316,7 @@ static int c_user(nmzci_state *st, int argc, char **argv) {
         int no_pw = take(&argc, argv, "--no-password", 0) != NULL;
         char *pw = NULL;
         if (argc < 3) return nmzci_fail("usage: user create NAME [--admin] [--password-stdin | --no-password]%s", "");
+        if (nmzci_old_name(st, "the user name", argv[2])) return 1; /* (a server before no-fixed-limits: at most 64) */
         if (!no_pw && !(pw = new_password(argv[2], from_stdin))) return 1;
         begin(&r, "users.create");
         nmzp_mw_kstr(&r.w, "name", argv[2]);
@@ -391,17 +392,20 @@ static int c_project(nmzci_state *st, int argc, char **argv) {
         if (argc < 3) return nmzci_fail("usage: project use NAME (or - for the user's own)%s", "");
         if (!strcmp(argv[2], "-")) {
             if (nmzci_remote_remember_project(st, NULL)) return 1;
-            st->remote.project[0] = '\0';
+            free(st->remote.project);
+            st->remote.project = NULL;
             nmzci_printf("Requests use the user's default project on %s from now on (profile %s).\n", nmzci_remote_where(st),
                    st->remote.profile[0] ? st->remote.profile : "-");
             return 0;
         }
         if (!nmzp_name_valid(argv[2])) return nmzci_fail("'%s' is not a valid project name", argv[2]);
-        snprintf(st->remote.project, sizeof st->remote.project, "%s", argv[2]);
+        if (nmzci_old_name(st, "the project name", argv[2])) return 1; /* (a server before no-fixed-limits: at most 64) */
+        if (nmzci_set_str(&st->remote.project, argv[2])) return nmzci_fail("out of memory%s", "");
         begin(&r, "projects.describe");
         nmzp_mw_kstr(&r.w, "name", argv[2]);
         if (nmzci_remote_call(st, &r, &rp)) {
-            st->remote.project[0] = '\0';
+            free(st->remote.project);
+            st->remote.project = NULL;
             return fail_reply(st, &rp);
         }
         nmzci_reply_free(&rp);
@@ -436,6 +440,7 @@ static int c_project(nmzci_state *st, int argc, char **argv) {
     if (!strcmp(sub, "create")) {
         const char *owner = take(&argc, argv, "--owner", 1);
         if (argc < 3) return nmzci_fail("usage: project create NAME [--owner USER]%s", "");
+        if (nmzci_old_name(st, "the project name", argv[2])) return 1; /* (a server before no-fixed-limits: at most 64) */
         begin(&r, "projects.create");
         nmzp_mw_kstr(&r.w, "name", argv[2]);
         if (owner) nmzp_mw_kstr(&r.w, "owner", owner);
@@ -463,7 +468,7 @@ static int c_grant(nmzci_state *st, int argc, char **argv, int revoke) {
     req r;
     reply rp;
     const char *proj = take(&argc, argv, "--project", 1);
-    if (!proj) proj = st->remote.project[0] ? st->remote.project : NULL;
+    if (!proj) proj = NMZCI_S(st->remote.project)[0] ? NMZCI_S(st->remote.project) : NULL;
     if (argc < (revoke ? 2 : 3)) return nmzci_fail(revoke ? "usage: revoke USER [--project P]%s" : "usage: grant USER reader|trainer|owner [--project P]%s", "");
     if (!proj) {
         nmzp_client *c = nmzci_remote_client(st);
@@ -511,7 +516,7 @@ static int show_settings(nmzci_state *st, const char *user, const char *proj, in
     const nmzp_val *set;
     size_t i;
     begin(&r, "settings.show");
-    target(&r, user, proj ? proj : user || sys ? NULL : st->remote.project[0] ? st->remote.project : NULL, sys);
+    target(&r, user, proj ? proj : user || sys ? NULL : NMZCI_S(st->remote.project)[0] ? NMZCI_S(st->remote.project) : NULL, sys);
     if (nmzci_remote_call(st, &r, &rp)) return fail_reply(st, &rp);
     nmzci_printf("Settings of %s %s on %s (each value as strict as the level above allows: system -> user -> project):\n",
            str_or(rp.v, "level", "?"), str_or(rp.v, "target", ""), nmzci_remote_where(st));
@@ -538,7 +543,7 @@ static int set_setting(nmzci_state *st, const char *user, const char *proj, int 
     char *end;
     long long v; /* (a setting in bytes goes past 2^31: a long is 32-bit on Windows) */
     begin(&r, "settings.set");
-    target(&r, user, proj ? proj : user || sys ? NULL : st->remote.project[0] ? st->remote.project : NULL, sys);
+    target(&r, user, proj ? proj : user || sys ? NULL : NMZCI_S(st->remote.project)[0] ? NMZCI_S(st->remote.project) : NULL, sys);
     nmzp_mw_kstr(&r.w, "key", key);
     if (!strcmp(value, "inherit")) nmzp_mw_knil(&r.w, "value");
     else if (!strcmp(value, "unlimited")) nmzp_mw_kint(&r.w, "value", 0);
@@ -1361,6 +1366,7 @@ static int c_store(nmzci_state *st, int argc, char **argv, int models) {
         int over = take(&argc, argv, "--overwrite", 0) != NULL;
         if (argc != 4) return nmzci_fail("usage: models copy SRC DST [--overwrite] (SRC may be a version, NAME@LABEL)%s", "");
         if (!has_cap(st, "model-copy", "models copy")) return 1;
+        if (nmzci_old_name(st, "the model name", argv[3])) return 1; /* (a server before no-fixed-limits: at most 64) */
         begin(&r, "models.copy");
         nmzp_mw_kstr(&r.w, "name", argv[2]);
         nmzp_mw_kstr(&r.w, "new_name", argv[3]);
@@ -1376,7 +1382,7 @@ static int c_store(nmzci_state *st, int argc, char **argv, int models) {
     if (models && !strcmp(sub, "grow")) { /* Transformer blocks added, the outputs unchanged: a new version, or --as NEW */
         const char *name, *as;
         int64_t add;
-        if (grow_args(&argc, argv, st->remote.model, &name, &add, &as)) return 1;
+        if (grow_args(&argc, argv, NMZCI_S(st->remote.model), &name, &add, &as)) return 1;
         if (!has_cap(st, "model-grow", "models grow")) return 1;
         begin(&r, "models.grow");
         nmzp_mw_kstr(&r.w, "name", name);
@@ -1392,7 +1398,7 @@ static int c_store(nmzci_state *st, int argc, char **argv, int models) {
         else nmzci_printf("Model %s: %" PRId64 " block%s added, version %lld on %s\n", name, add, add == 1 ? "" : "s",
                     int_or(nmzp_get(rp.v, "model"), "version", 0), nmzci_remote_where(st));
         nmzci_remote_print_summary(rp.v);
-        if (!as && !strcmp(st->remote.model, name)) st->remote.fetched = 0; /* the session's model is the new version */
+        if (!as && !strcmp(NMZCI_S(st->remote.model), name)) st->remote.fetched = 0; /* the session's model is the new version */
         nmzci_json_str("model", as ? as : name);
         nmzci_reply_free(&rp);
         return 0;
@@ -1402,6 +1408,7 @@ static int c_store(nmzci_state *st, int argc, char **argv, int models) {
         size_t k, nv = 0, len = strlen(argv[argc > 2 ? 2 : 0]);
         if (argc != 4) return nmzci_fail("usage: models rename OLD NEW%s", "");
         if (!has_cap(st, "model-rename", "models rename")) return 1;
+        if (nmzci_old_name(st, "the model name", argv[3])) return 1; /* (a server before no-fixed-limits: at most 64) */
         begin(&r, "models.rename");
         nmzp_mw_kstr(&r.w, "name", argv[2]);
         nmzp_mw_kstr(&r.w, "new_name", argv[3]);
@@ -1419,10 +1426,12 @@ static int c_store(nmzci_state *st, int argc, char **argv, int models) {
         }
         nmzci_printf("; stored on the server\n");
         /* the session's model goes with it: OLD as NEW, OLD@LABEL as NEW@LABEL */
-        if (!strncmp(st->remote.model, argv[2], len) && (!st->remote.model[len] || st->remote.model[len] == '@')) {
-            char now[sizeof st->remote.model];
-            snprintf(now, sizeof now, "%s%s", argv[3], st->remote.model + len);
-            snprintf(st->remote.model, sizeof st->remote.model, "%s", now);
+        if (!strncmp(NMZCI_S(st->remote.model), argv[2], len) && (!NMZCI_S(st->remote.model)[len] || NMZCI_S(st->remote.model)[len] == '@')) {
+            char *now = nmzci_aprintf("%s%s", argv[3], NMZCI_S(st->remote.model) + len); /* (whole) */
+            if (now) {
+                free(st->remote.model);
+                st->remote.model = now;
+            }
             st->remote.fetched = 0;
         }
         nmzci_json_str("model", argv[3]);
@@ -1476,7 +1485,10 @@ static int c_store(nmzci_state *st, int argc, char **argv, int models) {
             } else if (!from) {
                 nmzci_json_str(NULL, argv[i]);
             }
-            if (models && !from && !strcmp(argv[i], st->remote.model)) st->remote.model[0] = '\0';
+            if (models && !from && !strcmp(argv[i], NMZCI_S(st->remote.model))) {
+                free(st->remote.model);
+                st->remote.model = NULL;
+            }
             nmzci_reply_free(&rp);
         }
         nmzci_json_end_arr();
@@ -1504,6 +1516,7 @@ static int c_store(nmzci_state *st, int argc, char **argv, int models) {
         if (argc != 3 || !from || !file)
             return nmzci_fail("usage: datasets derive NEW --from OLD --columns-file FILE.csv (--targets-file is the same)%s", "");
         if (!has_cap(st, "datasets-derive", "datasets derive")) return 1;
+        if (nmzci_old_name(st, "the dataset name", argv[2])) return 1; /* (a server before no-fixed-limits: at most 64) */
         if (!(data = nmzci_read_file(file, &n))) return nmzci_fail("cannot read %s", file);
         begin(&r, "datasets.derive");
         nmzp_mw_kstr(&r.w, "name", argv[2]);
@@ -1600,7 +1613,7 @@ static int show_server(nmzci_state *st) {
     long long usage = -1;
     if (nmzci_full()) return show_server_full(st);
     begin(&r, "server.info");
-    if (st->remote.project[0]) nmzp_mw_kstr(&r.w, "project", st->remote.project);
+    if (NMZCI_S(st->remote.project)[0]) nmzp_mw_kstr(&r.w, "project", NMZCI_S(st->remote.project));
     if (nmzci_remote_call(st, &r, &rp)) return fail_reply(st, &rp);
     u = nmzp_get(rp.v, "user");
     nmzp_get_bool(u, "admin", &admin);
@@ -1652,7 +1665,7 @@ static int show_server_full(nmzci_state *st) {
     const nmzp_val *lim, *au, *caps, *set;
     size_t i;
     begin(&r, "server.info");
-    if (st->remote.project[0]) nmzp_mw_kstr(&r.w, "project", st->remote.project);
+    if (NMZCI_S(st->remote.project)[0]) nmzp_mw_kstr(&r.w, "project", NMZCI_S(st->remote.project));
     if (nmzci_remote_call(st, &r, &rp)) return fail_reply(st, &rp);
     { /* the builds: an older server names none */
         /* (the builds whole: they were b[96] and lb[96]) */
@@ -1783,7 +1796,7 @@ static int show_server_full(nmzci_state *st) {
 static int c_status(nmzci_state *st, int argc, char **argv) {
     reply rp;
     nmzci_pages all;
-    const char *model = argc > 1 ? argv[1] : st->remote.model;
+    const char *model = argc > 1 ? argv[1] : NMZCI_S(st->remote.model);
     const nmzp_val **mine;
     long long n = 0, i;
     int stage = 0;

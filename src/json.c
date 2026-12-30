@@ -451,18 +451,18 @@ char *nmzci_json_run_object(const nmzci_state *st, int rc, int timings) {
         sb_puts(&b, ", \"profile\": ");
         if (st->remote.profile[0]) sb_str(&b, st->remote.profile, strlen(st->remote.profile));
         else sb_puts(&b, "null");
-        if (st->remote.project[0]) {
+        if (NMZCI_S(st->remote.project)[0]) {
             sb_puts(&b, ", \"project\": ");
-            sb_str(&b, st->remote.project, strlen(st->remote.project));
+            sb_str(&b, NMZCI_S(st->remote.project), strlen(NMZCI_S(st->remote.project)));
         }
         sb_puts(&b, "}");
     } else {
         sb_puts(&b, "null");
     }
     sb_puts(&b, ", \"model\": ");
-    if (st && st->remote.active && st->remote.model[0]) {
+    if (st && st->remote.active && NMZCI_S(st->remote.model)[0]) {
         sb_puts(&b, "{\"name\": ");
-        sb_str(&b, st->remote.model, strlen(st->remote.model));
+        sb_str(&b, NMZCI_S(st->remote.model), strlen(NMZCI_S(st->remote.model)));
         if (st->remote.from_file && st->remote.from_file[0]) {
             char *abs = nmzci_abspath(st->remote.from_file);
             sb_puts(&b, ", \"file\": ");
