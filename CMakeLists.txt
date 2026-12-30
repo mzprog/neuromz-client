@@ -22,11 +22,11 @@ endif()
 
 set(NMZC_TOP_LEVEL ${PROJECT_IS_TOP_LEVEL})
 if(NMZC_TOP_LEVEL)
-  set(NMZ_LIBRARY_REF "decf02f066d1d9d9641df4def064460d000ab203" CACHE STRING
+  set(NMZ_LIBRARY_REF "7ea3b78bf3f1f5efef594071d5b36012091e5b64" CACHE STRING
       "Commit of the NeuroMZ library fetched from GitHub (a full SHA on its 2.3.0-dev; a branch or tag to try one)")
   set(NMZ_LIBRARY_REPO "https://github.com/mzprog/neuromz.git" CACHE STRING "Git URL of the NeuroMZ library")
   set(NMZ_LOCAL_PATH "" CACHE PATH "A local checkout of the library instead (e.g. ../neuromz)")
-  set(NMZP_REF "99ae205f13f4bd73eedcbce1741a1c9aa91bed92" CACHE STRING
+  set(NMZP_REF "72188029a32bde0a840570636cc63fe858643ba3" CACHE STRING
       "Commit of neuromz-protocol fetched from GitHub (a full SHA on its 2.3.0-dev; a branch or tag to try one)")
   set(NMZP_REPO "https://github.com/mzprog/neuromz-protocol.git" CACHE STRING "Git URL of neuromz-protocol")
   set(NMZP_LOCAL_PATH "" CACHE PATH "A local checkout of neuromz-protocol instead (e.g. ../neuromz-protocol)")
@@ -128,6 +128,9 @@ target_link_libraries(neuromz_client PUBLIC neuromz::neuromz nmzp::nmzp PRIVATE 
 target_compile_definitions(neuromz_client PRIVATE NMZC_VERSION="${NMZC_VERSION_STRING}" NMZC_BUILDING)
 if(WIN32)
   target_link_libraries(neuromz_client PUBLIC shell32)
+else()
+  find_package(Threads REQUIRED) # (a context's lock: two threads may call into one context)
+  target_link_libraries(neuromz_client PUBLIC Threads::Threads)
 endif()
 # the layer's build id (nmzc_build()): the git short SHA of this source and the build date
 find_package(Git QUIET)

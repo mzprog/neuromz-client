@@ -9,6 +9,7 @@
 #include "ctx.h"
 #include "nmzp.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 static const char *requested(const nmzci_state *st) { return st->device[0] ? st->device : "auto"; }
@@ -35,19 +36,24 @@ int nmzci_device_apply(nmzci_state *st) {
 
 static double mib(size_t bytes) { return (double)bytes / 1048576.0; }
 
-void nmzci_device_describe(const nmzci_state *st, char *value, size_t nv, const char **tag, char *why, size_t nw) {
+char *nmzci_device_describe(const nmzci_state *st, char *value, size_t nv, const char **tag) {
     nmz_device_info di;
+    const char *note, *dev;
+    char *why;
     memset(&di, 0, sizeof di);
     nmz_backend_info(&di);
-    snprintf(value, nv, "%s", di.backend);
+    snprintf(value, nv, "%s", di.backend); /* (a backend's name: "cpu", "cuda") */
     *tag = st->device_set ? "[yours]" : "[auto]";
+    note = di.note ? di.note : "";
+    dev = di.device ? di.device : "";
     if (di.mem_total) /* a device */
-        snprintf(why, nw, "%s, %.0f MiB%s", di.device, mib(di.mem_total),
-                 st->device_set ? "" : ": a usable GPU was found (--device cpu for the CPU)");
+        why = nmzci_aprintf("%s, %.0f MiB%s", dev, mib(di.mem_total),
+                            st->device_set ? "" : ": a usable GPU was found (--device cpu for the CPU)");
     else if (st->device_set)
-        snprintf(why, nw, "%s", di.device);
+        why = nmzci_strdup(dev);
     else /* auto fell back: the library's note says why ("auto: no usable CUDA device (…), using the CPU") */
-        snprintf(why, nw, "%s", strncmp(di.note, "auto: ", 6) ? di.note : di.note + 6);
+        why = nmzci_strdup(strncmp(note, "auto: ", 6) ? note : note + 6);
+    return why; /* (whole: it was cut to the caller's 320 bytes) */
 }
 
 void nmzci_device_memory_report(void) {
@@ -74,7 +80,7 @@ static void backend_line(const char *name) {
 
 int nmzci_show_device(nmzci_state *st) {
     nmz_device_info di;
-    char value[16], why[320];
+    char value[16], *why = NULL;
     const char *tag;
     if (nmzci_device_apply(st)) {
         nmzci_printf("Device: %s, not usable (above)\n", requested(st));
@@ -82,15 +88,17 @@ int nmzci_show_device(nmzci_state *st) {
         nmzci_json_bool("ready", 0);
         if (!nmzci_full()) return 0;
     } else if (!nmzci_full()) { /* the device and whether it is ready; the rest with --full */
-        nmzci_device_describe(st, value, sizeof value, &tag, why, sizeof why);
-        nmzci_printf("Device: %s, ready (%s%s)\n", value, st->device_set ? "" : "auto: ", why);
+        why = nmzci_device_describe(st, value, sizeof value, &tag);
+        nmzci_printf("Device: %s, ready (%s%s)\n", value, st->device_set ? "" : "auto: ", NMZCI_S(why));
+        free(why);
         nmzci_json_str("device", value);
         nmzci_json_bool("ready", 1);
         nmzci_json_str("requested", requested(st));
         return 0;
     } else {
-        nmzci_device_describe(st, value, sizeof value, &tag, why, sizeof why);
-        nmzci_printf("Device: %s %s %s\n", value, tag, why);
+        why = nmzci_device_describe(st, value, sizeof value, &tag);
+        nmzci_printf("Device: %s %s %s\n", value, tag, NMZCI_S(why));
+        free(why);
         nmzci_json_str("device", value);
         nmzci_json_bool("ready", 1);
         nmzci_json_str("requested", requested(st));
@@ -151,13 +159,14 @@ void nmzc_devices_get(nmzc_ctx *ctx, nmzc_devices *out) {
     nmz_device_info di;
     size_t i;
     memset(out, 0, sizeof *out);
+    out->chosen = out->cpu_isa = out->cudnn = out->cudnn_reason = "";
     for (i = 0; i < sizeof names / sizeof names[0]; i++) { /* as backend_line */
         nmzc_device *d = &out->all[out->count++];
         memset(&di, 0, sizeof di);
-        snprintf(d->name, sizeof d->name, "%s", names[i]);
+        d->name = names[i];
         d->ready = nmz_backend_query(names[i], &di) == NMZ_OK;
-        snprintf(d->device, sizeof d->device, "%s", d->ready ? di.device : "");
-        snprintf(d->note, sizeof d->note, "%s", d->ready ? "" : di.note);
+        d->device = d->ready && di.device ? di.device : ""; /* (the library's, whole, to the program's end: they were cut) */
+        d->note = !d->ready && di.note ? di.note : "";
         d->cc_major = di.cc_major;
         d->cc_minor = di.cc_minor;
         d->total_mb = mb_of(di.mem_total);
@@ -165,16 +174,16 @@ void nmzc_devices_get(nmzc_ctx *ctx, nmzc_devices *out) {
     }
     memset(&di, 0, sizeof di);
     if (nmz_backend_select("auto") == NMZ_OK && nmz_backend_info(&di) == NMZ_OK)
-        snprintf(out->chosen, sizeof out->chosen, "%s", di.backend);
+        out->chosen = di.backend ? di.backend : "";
     out->fast_kernels = nmz_cpu_kernels_get() == NMZ_CPU_FAST;
-    snprintf(out->cpu_isa, sizeof out->cpu_isa, "%s", out->fast_kernels ? nmz_cpu_fast_isa() : "reference");
+    out->cpu_isa = out->fast_kernels ? nmz_cpu_fast_isa() : "reference";
     out->threads = nmz_threads();
     memset(&di, 0, sizeof di);
     if (nmz_backend_query("cuda", &di) == NMZ_OK) { /* as `show device --full`'s GPU driver line */
         out->has_gpu = 1;
         out->cudnn_driver = nmz_gpu_driver_get() == NMZ_GPU_CUDNN;
-        snprintf(out->cudnn, sizeof out->cudnn, "%s", di.cudnn);
-        snprintf(out->cudnn_reason, sizeof out->cudnn_reason, "%s", di.cudnn_reason);
+        out->cudnn = di.cudnn ? di.cudnn : "";
+        out->cudnn_reason = di.cudnn_reason ? di.cudnn_reason : "";
         out->used_mb = mb_of(di.mem_used);
         out->peak_mb = mb_of(di.mem_peak);
         out->limit_mb = mb_of(di.mem_limit);

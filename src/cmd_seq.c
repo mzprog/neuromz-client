@@ -249,9 +249,23 @@ typedef struct cmp_model {
     nmz_net *net;
     nmz_survival sv;
     double loss;
-    char desc[96];
-    char letter;
+    char desc[96];   /* (made from a layer type and two numbers: they fit) */
+    char letter[16]; /* A..Z, then AA, AB, ... as a spreadsheet's columns (an int's number of models: 7 letters) */
 } cmp_model;
+
+/* model i's letters: A..Z, AA..AZ, BA, ... (it was one letter, A..F: compare took at most 6 models) */
+static void model_letters(int64_t i, char *out, size_t n) {
+    char rev[16];
+    size_t k = 0, j;
+    int64_t v = i + 1;
+    while (v > 0 && k < sizeof rev) {
+        v--;
+        rev[k++] = (char)('A' + v % 26);
+        v /= 26;
+    }
+    for (j = 0; j < k && j + 1 < n; j++) out[j] = rev[k - 1 - j];
+    out[j < n ? j : n - 1] = '\0';
+}
 
 /* a comparison's numbers for one model: here (the library's nmz_net_survival), or computed by the server */
 static int survival_of(cmp_model *m, const int *ids, int64_t T, int layer_n) {
@@ -330,7 +344,7 @@ static const char *base_name(const char *p) {
 typedef struct series {
     const cmp_model *m;
     const double *v; /* norms (or the product of gates) per step */
-    char label[24];
+    char label[32]; /* (a model's letters, a space and a path's name: "lstm c", "prod z") */
     int is_prod;
 } series;
 
@@ -368,17 +382,20 @@ static int64_t steps_until(const series *s, int64_t T, double frac) {
 }
 
 int cmd_compare(nmzci_state *st, int argc, char **argv) {
-    cmp_model ms[6];
-    series se[18];
+    cmp_model *ms = NULL; /* (as many as named: it was ms[6], and more than 6 refused) */
+    series *se = NULL;    /* (3 a model at most: h, c, the gates' product) */
     text_src ts;
-    int nm = 0, ns = 0, i, rc = 1, *ids0 = NULL, full = nmzci_full(), cw;
-    int64_t k, T = 0, n0 = 0;
+    int nm = 0, i, rc = 1, *ids0 = NULL, full = nmzci_full(), cw; /* (nm: at most argc's) */
+    int64_t k, T = 0, n0 = 0, ns = 0; /* (ns: up to 3 a model) */
     int64_t layer_n = 1;
     double lo = 1e-6;
     int remote = st->remote.active; /* the models are a server's: their names */
-    memset(ms, 0, sizeof ms);
-    memset(se, 0, sizeof se);
     memset(&ts, 0, sizeof ts);
+    if (!(ms = calloc((size_t)(argc > 1 ? argc : 1), sizeof *ms)) ||
+        !(se = calloc((size_t)(argc > 1 ? argc : 1) * 3, sizeof *se))) {
+        nmzci_fail("out of memory for the models%s", NULL);
+        goto out;
+    }
     for (i = 1; i < argc; i++) {
         int r = text_src_option(argc, argv, &i, &ts);
         if (r < 0) goto out;
@@ -392,13 +409,10 @@ int cmd_compare(nmzci_state *st, int argc, char **argv) {
         } else if (nmzci_is_option(argv[i])) {
             nmzci_fail("unknown option '%s' for compare (see `help compare`)", argv[i]);
             goto out;
-        } else if (nm < 6) {
-            ms[nm].path = argv[i];
-            ms[nm].letter = (char)('A' + nm);
-            nm++;
         } else {
-            nmzci_fail("compare takes at most 6 models%s", NULL);
-            goto out;
+            ms[nm].path = argv[i];
+            model_letters(nm, ms[nm].letter, sizeof ms[nm].letter);
+            nm++;
         }
     }
     if (nm < 1) {
@@ -457,21 +471,21 @@ int cmd_compare(nmzci_state *st, int argc, char **argv) {
         s->m = &ms[i];
         s->v = ms[i].sv.h;
         if (!strcmp(ms[i].sv.kind, "gpt"))
-            snprintf(s->label, sizeof s->label, "%c gpt x", ms[i].letter);
+            snprintf(s->label, sizeof s->label, "%s gpt x", ms[i].letter);
         else
-            snprintf(s->label, sizeof s->label, "%c %s h", ms[i].letter, ms[i].sv.kind);
+            snprintf(s->label, sizeof s->label, "%s %s h", ms[i].letter, ms[i].sv.kind);
         if (ms[i].sv.c) {
             s = &se[ns++];
             s->m = &ms[i];
             s->v = ms[i].sv.c;
-            snprintf(s->label, sizeof s->label, "%c lstm c", ms[i].letter);
+            snprintf(s->label, sizeof s->label, "%s lstm c", ms[i].letter);
         }
         if (ms[i].sv.gate_prod) {
             s = &se[ns++];
             s->m = &ms[i];
             s->v = ms[i].sv.gate_prod;
             s->is_prod = 1;
-            snprintf(s->label, sizeof s->label, "%c %s", ms[i].letter,
+            snprintf(s->label, sizeof s->label, "%s %s", ms[i].letter,
                      ms[i].sv.c ? nmzci_sym("Π f", "prod f") : nmzci_sym("Π z", "prod z"));
         }
     }
@@ -489,7 +503,7 @@ int cmd_compare(nmzci_state *st, int argc, char **argv) {
         nmzci_printf("\n\nmodels (recurrent layer %" PRId64 " of each):\n", layer_n);
     nmzci_json_begin_arr("models");
     for (i = 0; i < nm; i++) {
-        nmzci_printf("  %c  %-20s %-36s loss of the last prediction %.3f\n", ms[i].letter, base_name(ms[i].path), ms[i].desc,
+        nmzci_printf("  %s  %-20s %-36s loss of the last prediction %.3f\n", ms[i].letter, base_name(ms[i].path), ms[i].desc,
                ms[i].loss);
         nmzci_json_begin_obj(NULL);
         nmzci_json_str("file", ms[i].path);
@@ -519,8 +533,7 @@ int cmd_compare(nmzci_state *st, int argc, char **argv) {
     }
     nmzci_printf("\n");
     for (k = 0; k < T; k++) {
-        int64_t t = T - 1 - k;
-        int j;
+        int64_t t = T - 1 - k, j;
         if (!full && k > 12 && k != T - 1 && k % (T > 100 ? 16 : 8) != 0) continue;
         nmzci_printf("  %4" PRId64 "  ", k);
         put_unit_cell(ms[0].net, ids0[t], cw);
@@ -574,7 +587,7 @@ int cmd_compare(nmzci_state *st, int argc, char **argv) {
         }
         for (i = 0; i < nm; i++)
             if (ms[i].sv.n_keep)
-                nmzci_printf("  %c: %" PRId64 " of %" PRId64 " %ss keep at least half along the %s path over all %" PRId64
+                nmzci_printf("  %s: %" PRId64 " of %" PRId64 " %ss keep at least half along the %s path over all %" PRId64
                              " steps (%s >= 0.5)\n",
                        ms[i].letter, ms[i].sv.n_keep[0], ms[i].sv.units, ms[i].sv.c ? "cell" : "unit",
                        ms[i].sv.c ? "cell-state" : "direct", T - 1,
@@ -595,10 +608,12 @@ int cmd_compare(nmzci_state *st, int argc, char **argv) {
         }
     rc = 0;
 out:
-    for (i = 0; i < 6; i++) {
+    for (i = 0; ms && i < nm; i++) {
         nmz_survival_free(&ms[i].sv);
         nmz_net_free(ms[i].net);
     }
+    free(ms);
+    free(se);
     free(ids0);
     free(ts.owned);
     return rc;
@@ -729,7 +744,8 @@ int nmzci_show_params(nmzci_state *st) {
         for (j = 0; j < nmz_layer_param_count(l); j++) {
             const nmz_tensor *t = nmz_layer_param_value(l, j);
             const char *name = nmz_layer_param_name(l, j), *comp = component(l, name);
-            char shape[48];
+            char shape[NMZ_MAX_RANK * 21 + 1]; /* (each dimension an int64's 20 characters and its x: it was shape[48],
+                                                 * so a shape of large 64-bit dimensions was cut) */
             int d, w = 0;
             for (d = 0; d < t->rank; d++)
                 w += snprintf(shape + w, sizeof shape - (size_t)w, d ? "x%" PRId64 : "%" PRId64, t->shape[d]);

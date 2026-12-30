@@ -134,9 +134,10 @@ int nmzci_r_test(nmzci_state *st, int argc, char **argv) {
             return 0;
         }
         {
-            char dv[80];
-            snprintf(dv, sizeof dv, "device %s", dev ? dev : "?");
-            nmzci_printf("Tested on %s: %lld sample%s%s\n  loss %.6g   ", spec, n, CLI_S(n), nmzci_remote_on(st, dv), loss);
+            char *dv = nmzci_aprintf("device %s", dev ? dev : "?"); /* (whole: it was dv[80]) */
+            nmzci_printf("Tested on %s: %lld sample%s%s\n  loss %.6g   ", spec, n, CLI_S(n), nmzci_remote_on(st, dv ? dv : "device ?"),
+                         loss);
+            free(dv);
         }
         nmzci_json_int("samples", n);
         nmzci_json_num("loss", loss);
@@ -524,6 +525,12 @@ static int r_generate_diffusion(nmzci_state *st, int argc, char **argv, const re
     reply rp;
     if (nmzci_gen_diffuse_args(argc, argv, &text, &out, &o, &count) || nmzci_need_cap(st, "diffusion", "generate of a diffusion model"))
         return 1;
+    if (count > 1024) { /* a server without no-fixed-limits: count 1..1024 (PROTOCOL 1.2) */
+        char *what = nmzci_aprintf("--count %" PRId64, count);
+        int bad = nmzci_old_limit(st, what ? what : "--count", count, 1024, "1024 images at most");
+        free(what);
+        if (bad) return 1;
+    }
     begin(&r, "models.generate");
     nmzp_mw_kstr(&r.w, "name", NMZCI_S(st->remote.model));
     if (*text) nmzp_mw_kstr(&r.w, "prime", text);

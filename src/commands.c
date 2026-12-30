@@ -6,6 +6,7 @@
 #include "remote.h"
 #include "nmzp.h"
 
+#include <float.h>
 #include <limits.h>
 #include <math.h>
 #include <stdlib.h>
@@ -63,6 +64,7 @@ static void sample_free(sample_args *a) {
     free(a->x);
     free(a->t);
     a->x = a->t = NULL;
+    nmz_train_opts_free(&a->o); /* (the steps a --lr-steps gave it: the library's 2.3.0 lists) */
 }
 
 /* x1 .. xn | --sample N [--data SPEC]   [--target T.. | CLASS]  [--out F] [--at F,Y,X] [train opts] (--full: global) */
@@ -71,7 +73,8 @@ static int parse_sample(nmzci_state *st, int argc, char **argv, sample_args *a, 
     int64_t n_in = nmz_net_input_size(st->net), n_out = nmz_net_target_size(st->net);
     int i = 1, header = -1;
     memset(a, 0, sizeof *a);
-    a->o = *nmz_net_train_config(st->net);
+    if (nmz_train_opts_copy(&a->o, nmz_net_train_config(st->net)) != NMZ_OK) /* (its own steps: sample_free frees) */
+        return lib_fail("trace");
     a->data = "mnist:test";
     a->x = malloc(sizeof(float) * (size_t)n_in);
     a->t = calloc((size_t)n_out, sizeof(float));
@@ -382,7 +385,8 @@ static int parse_seq_args(nmzci_state *st, int argc, char **argv, seq_args *a) {
     memset(a, 0, sizeof *a); /* first: the callers free a->ids, a->tgt and a->image even when this fails */
     if (nmz_net_diffusion(st->net, NULL)) /* its rows (a noisy image, a step) are made as it trains */
         return fail("a diffusion model has no trace of a text: use train, test and generate%s", "");
-    a->o = *nmz_net_train_config(st->net);
+    if (nmz_train_opts_copy(&a->o, nmz_net_train_config(st->net)) != NMZ_OK) /* (its own steps: the callers free) */
+        return lib_fail("trace");
     a->unit = -1;
     a->layer = -1;
     a->pos = -1;
@@ -708,6 +712,7 @@ out:
     free(a.ids);
     free(a.tgt);
     free(a.image);
+    nmz_train_opts_free(&a.o);
     return rc;
 }
 
@@ -804,6 +809,7 @@ static int cmd_gradcheck(nmzci_state *st, int argc, char **argv) {
         free(sa.ids);
         free(sa.tgt);
         free(sa.image);
+        nmz_train_opts_free(&sa.o);
         if (!ok) goto out;
     } else {
         if (parse_sample(st, argc, argv, &a, 0, 1)) goto out;
@@ -815,7 +821,7 @@ static int cmd_gradcheck(nmzci_state *st, int argc, char **argv) {
     }
     nmzci_printf("Numerical gradient check: %zu gradients compared with (L(w+e) - L(w-e)) / 2e, e = 0.001\n", r.checked);
     nmzci_printf("  max |backprop - numeric| = %.3g\n", r.max_abs_err);
-    nmzci_printf("  largest mismatch: %s of %s %d, index %zu: backprop %.6g vs numeric %.6g\n", r.worst_param,
+    nmzci_printf("  largest mismatch: %s of %s %d, index %zu: backprop %.6g vs numeric %.6g\n", NMZCI_S(r.worst_param),
            r.worst_layer < 0 ? "input" : "layer", r.worst_layer < 0 ? 0 : r.worst_layer, r.worst_index,
            r.worst_analytic, r.worst_numeric);
     if (r.kinks)
@@ -927,7 +933,7 @@ static int cmd_clear(nmzci_state *st, int argc, char **argv) {
 
 /* set device D: the session's device, checked now (no network needed) */
 static int set_device(nmzci_state *st, const char *d) {
-    char old[sizeof st->device], value[16], why[320];
+    char old[sizeof st->device], value[16], *why;
     const char *tag;
     int old_set = st->device_set;
     snprintf(old, sizeof old, "%s", st->device);
@@ -938,8 +944,9 @@ static int set_device(nmzci_state *st, const char *d) {
         st->device_ready = 0;
         return 1;
     }
-    nmzci_device_describe(st, value, sizeof value, &tag, why, sizeof why);
-    nmzci_printf("Device: %s %s %s\n", value, tag, why);
+    why = nmzci_device_describe(st, value, sizeof value, &tag);
+    nmzci_printf("Device: %s %s %s\n", value, tag, NMZCI_S(why));
+    free(why);
     nmzci_json_str("device", value);
     return 0;
 }
@@ -964,7 +971,8 @@ int nmzci_gen_setting(int argc, char **argv, int *i, nmzci_gen_set *gs) {
         gs->has_length = 1;
     } else if (!strcmp(a, "temperature")) {
         if (!strcmp(v, "none")) d = 0;
-        else if (!nmzci_parse_double(v, &d) || !(d > 0) || d > 1000)
+        else if (!nmzci_parse_double(v, &d) || !(d > 0) || d > FLT_MAX) /* (a float's, as the library's: it was at most
+                                                                           * 1000, which `generate --temperature` never had) */
             return nmzci_fail("set temperature needs a number > 0 (0.7 is the default), or none; got '%s'", v), -1;
         gs->temperature = d;
         gs->has_temperature = 1;
@@ -1065,18 +1073,13 @@ int nmzci_set_pairs(int argc, char **argv) {
     return 0;
 }
 
-/* a training setting's value, whole (malloc'd; NULL = no memory): the library's text fills the room it is given, so
- * one that fills it is asked again with twice the room */
+/* a training setting's value, whole (malloc'd; NULL = no memory), in the size the library gives (2.3.0) */
 static char *train_setting(const nmz_net *net, int i) {
-    size_t n = 256;
-    for (;;) {
-        char *v = malloc(n);
-        if (!v) return NULL;
-        if (nmz_net_train_setting(net, i, v, n) != NMZ_OK) v[0] = '\0';
-        if (strlen(v) + 1 < n || n > SIZE_MAX / 2) return v;
-        free(v);
-        n *= 2;
-    }
+    size_t n = nmz_net_train_setting_size(net, i);
+    char *v = malloc(n ? n : 1);
+    if (!v) return NULL;
+    if (!n || nmz_net_train_setting(net, i, v, n) != NMZ_OK) v[0] = '\0';
+    return v;
 }
 
 /* the loss as a spec, whole (malloc'd; NULL = no memory) */
@@ -1136,8 +1139,13 @@ static int cmd_set(nmzci_state *st, int argc, char **argv) {
     }
     if (!others) return 0;
     if (!need_net(st)) return 1;
-    old = *nmz_net_train_config(st->net);
-    if (!(old_loss = loss_spec(st->net))) return fail("out of memory%s", "");
+    /* (a copy with its own steps: a setting the net takes gives back its old steps, which a copy by value would
+     * read; since the library's 2.3.0) */
+    if (nmz_train_opts_copy(&old, nmz_net_train_config(st->net)) != NMZ_OK) return lib_fail("set");
+    if (!(old_loss = loss_spec(st->net))) {
+        nmz_train_opts_free(&old);
+        return fail("out of memory%s", "");
+    }
     nmzp_buf_init(&changed);
     for (i = 1; i < argc; i += 2) {
         const char *a = argv[i], *v = argv[i + 1];
@@ -1202,9 +1210,10 @@ static int cmd_set(nmzci_state *st, int argc, char **argv) {
     rc = 0;
     goto done;
 undo: /* as it was */
-    *nmz_net_train_config(st->net) = old;
+    (void)nmz_net_set_train_config(st->net, &old); /* (its steps copied into the net's: it was *config = old) */
     if (loss_set) nmz_net_set_loss_spec(st->net, old_loss);
 done:
+    nmz_train_opts_free(&old);
     free(old_loss);
     nmzp_buf_free(&changed);
     return rc;
@@ -1933,11 +1942,30 @@ static int computes(const char *name) {
 
 static int run_command(nmzci_state *st, int argc, char **argv);
 
-/* one command: its flags (--verbose --full --explain), and with --json its step of the run's object */
+static int run_one(nmzci_state *st, int argc, char **argv);
+
+/* one command: its flags (--verbose --full --explain), and with --json its step of the run's object. The words
+ * are the caller's and stay as they are: what reads its options out of them (the flags, the job options, trace's
+ * --no-weights, ...) works on a list of its own, the words' pointers, here (it was the caller's list, shifted:
+ * the caller freed some words twice, round 5d) */
 int nmzci_run(nmzci_state *st, int argc, char **argv) {
+    char **own;
+    int rc;
+    if (argc < 1) return 0;
+    if (!(own = malloc(((size_t)argc + 2) * sizeof *own))) { /* (+2: `CMD --help` becomes `help CMD`) */
+        nmzci_eprintf("error: out of memory\n");
+        return 1;
+    }
+    memcpy(own, argv, (size_t)argc * sizeof *own);
+    own[argc] = own[argc + 1] = NULL;
+    rc = run_one(st, argc, own);
+    free(own);
+    return rc;
+}
+
+static int run_one(nmzci_state *st, int argc, char **argv) {
     char *out = NULL, *err = NULL;
     int rc, json = nmzci_json_enabled();
-    if (argc < 1) return 0;
     if (CX->run_depth > 0) return run_command(st, argc, argv);
     CX->run_depth++;
     nmzci_json_reset(); /* every command's result: its fields, kept in text mode too (nmzc_result) */

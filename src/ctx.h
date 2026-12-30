@@ -24,7 +24,7 @@ typedef struct nmzci_failure {
     int failed, reached, code;
     char *message, *server_message; /* NULL = "" */
     char name[64]; /* an error's name (§11's words, 20 bytes at most) */
-    char job[32];  /* a job id (nmzp_error.job) */
+    char *job;     /* a job id (nmzp_error_job; whole, malloc'd, NULL = "": it was job[32]) */
     int64_t retry_after_s;
 } nmzci_failure;
 
@@ -36,7 +36,18 @@ struct nmzc_ctx {
     char **owned_argv; /* nmzc_start's: ~ expanded */
     int owned_argc;
     char **start_rest;
+    char **start_argv; /* nmzc_start's words: its own list of them (the caller's is not changed) */
     int started; /* nmzc_start ran (nmzc_run starts a session of its own without it) */
+    /* Two threads may call into one context (round 5d): every call that enters it (NMZC_ENTER) holds its lock until it
+     * leaves, so such calls run one after the other (a thread that holds it may take it again: a callback may call
+     * in). When the last of them leaves, the link and the session are written into view (under view_lock), for a
+     * thread that asks while another one's call runs (nmzc_link_get, nmzc_session_get, nmzc_failure_get: they do not
+     * wait for it). The view's texts are its own, replaced at each publish; a caller is given copies of its own. */
+    nmzci_lock *lock, *view_lock;
+    int lock_depth, dying;
+    nmzc_link view_link;
+    nmzc_session view_session;
+    nmzc_failure view_failure;
     int cpu_kernels, gpu_driver; /* this context's: in force on its thread while it runs (-1: the process's) */
     char *cuda_module;           /* this context's cuda_module (NULL: none), where the library looks while it runs */
 
@@ -81,7 +92,9 @@ struct nmzc_ctx {
     char *conf[NMZCI_CONF_N]; /* client.conf's preferences as it has them (malloc'd, NULL = not set) */
     int conf_warned;
     /* the settings of client.conf that are numbers, in force (ctx.c: start) */
-    int checkpoint_minutes, transfer_retries, hashes_kept, poll_ms, detach_wait_s, history;
+    int64_t checkpoint_minutes, transfer_retries, hashes_kept, poll_ms, detach_wait_s, history; /* (ints before round 5d) */
+    int64_t page_size; /* client.conf's page_size (round 5d: it was 1000, fixed) */
+    int64_t generate_attempts; /* client.conf's generate_attempts (round 5d: it was 50, fixed) */
     int conf_has_text;                    /* nmzc_profile_read_text: client.conf is this text (NULL: no file), */
     const char *conf_text, *conf_text_path; /* at that path */
     char server_buf[400];                  /* (room for the host and a profile's name) */

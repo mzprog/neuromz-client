@@ -4,7 +4,13 @@
  * gets back what the command printed (through the write callback) and its result as data (a JSON object,
  * nmzc_result). The layer never prints, never reads a terminal and keeps no state outside its contexts;
  * long work reports its progress through the event callback and stops when asked (nmzc_request_stop, or
- * the stop callback). A context is used by one thread at a time; several threads use one context each.
+ * the stop callback). Several threads use one context each; two threads may also call into one context (since
+ * 2.0.0's round 5d): a call waits until the other thread's call into it has ended, and nmzc_link_get,
+ * nmzc_session_get and nmzc_failure_get do not wait: while another thread's call runs they tell the link, the session
+ * and the failure as the last call that ended left them. What they and nmzc_result give is the caller's own copy (free
+ * it: nmzc_link_free, nmzc_session_free, nmzc_failure_free, free), so nothing of the context's is read after its lock
+ * is given back. A callback may call into its own context again (not into one that another thread is in while that
+ * thread waits for it).
  *
  * The commands, their options and their text are those of the `neuromz` program (its `help`); the result
  * objects are those of its --json output (neuromz-cli's docs/JSON.md). */
@@ -165,7 +171,9 @@ NMZC_API void nmzc_destroy(nmzc_ctx *ctx);
  * must stay valid until nmzc_finish. */
 NMZC_API int nmzc_start(nmzc_ctx *ctx, int argc, char **argv, int *shell);
 
-/* One command: argv[0] is its name ("train", "jobs", ...). 0 = it succeeded. */
+/* One command: argv[0] is its name ("train", "jobs", ...). 0 = it succeeded. The words stay the caller's, as they
+ * were (before 2.0.0's round 5d some options were taken out of the caller's list itself, and a caller that freed the
+ * list by its count freed some words twice); the same for nmzc_start's. */
 NMZC_API int nmzc_run(nmzc_ctx *ctx, int argc, char **argv);
 
 /* A line of the shell: split into words as the shell does (`help quoting`, ~ expanded) and run.
@@ -194,22 +202,26 @@ NMZC_API void nmzc_set_password(nmzc_ctx *ctx, const char *password);
 /* why the last command failed, in parts (a caller shows a server's own words, a hint of its own, a time to wait) */
 typedef struct nmzc_failure {
     int failed;          /* it did */
-    const char *message; /* its first error message, without "error: " ("" = none) */
+    char *message;       /* its first error message, without "error: " ("" = none) */
     int reached;         /* a server answered: it refused or failed the request */
     int code;            /* then its error code (NMZP_E_*), */
-    char name[64];       /* its name ("conflict"), */
-    const char *server_message; /* and what it wrote. Both texts are whole, never NULL, and the context's: they stay
-                                 * until its next command or call that can fail (they were message[1200] and
-                                 * server_message[1024], cut to fit, before 2.0.0's round 5a) */
-    char job[32];        /* the job the error is about ("" = none) */
+    char name[64];       /* its name ("conflict": one of the protocol's §11 words, the longest 20 bytes), */
+    char *server_message; /* and what it wrote (whole: they were message[1200] and server_message[1024], cut to fit,
+                           * before 2.0.0's round 5a) */
+    char *job;           /* the job the error is about ("" = none; whole: it was job[32] before 2.0.0's round 5d) */
     int64_t retry_after_s; /* a login locked after too many failures: the seconds to wait (0 = none; a long before
                             * 2.0.0's round 5c) */
 } nmzc_failure;
+/* From any thread. Its texts are whole, never NULL, and the caller's: free them with nmzc_failure_free (since 2.0.0's
+ * round 5d: they were the context's, freed by its next call, and read without its lock). While another thread's call
+ * runs it does not wait: the failure of the last call that ended. */
 NMZC_API void nmzc_failure_get(const nmzc_ctx *ctx, nmzc_failure *f);
+NMZC_API void nmzc_failure_free(nmzc_failure *f);
 
-/* the last command's result: its JSON object ({"step", "ok", ..., "error"}), valid until the next command;
- * "" before any */
-NMZC_API const char *nmzc_result(const nmzc_ctx *ctx);
+/* the last command's result: its JSON object ({"step", "ok", ..., "error"}); "" before any. Malloc'd: the caller frees
+ * it (NULL: no memory; since 2.0.0's round 5d: it was the context's text, valid until the next command). It waits for
+ * another thread's call into the context to end. */
+NMZC_API char *nmzc_result(const nmzc_ctx *ctx);
 /* the run's whole object so far (as --json writes it at the end): malloc'd, the caller frees it */
 NMZC_API char *nmzc_run_json(nmzc_ctx *ctx, int rc);
 /* what a program writes under --json or --jsonl when Ctrl-C ends it: malloc'd, ended by a newline. lines = 0
@@ -222,27 +234,32 @@ NMZC_API char *nmzc_stopped_json(nmzc_ctx *ctx, int lines, const char *message);
 /* what nmzc_start's arguments ask for: 0 text, 1 --json, 2 --jsonl (before it runs a command) */
 NMZC_API int nmzc_args_json(int argc, char **argv);
 /* the last command's output while the output is JSON (--json, --jsonl), where it is not written:
- * stream NMZC_OUT or NMZC_ERR; "" otherwise */
-NMZC_API const char *nmzc_result_text(const nmzc_ctx *ctx, int stream);
+ * stream NMZC_OUT or NMZC_ERR; "" otherwise. Malloc'd, as nmzc_result's (since 2.0.0's round 5d) */
+NMZC_API char *nmzc_result_text(const nmzc_ctx *ctx, int stream);
 
 /* the session as it stands */
 typedef struct nmzc_session {
     int remote;          /* commands go to a server */
-    const char *host;    /* its host and port, the current model there ("" = none) */
+    char *host;          /* its host and port, the current model there ("" = none) */
     int port;
-    const char *model;
-    const char *file;    /* local: the current model's file (NULL = none) */
+    char *model;
+    char *file;          /* local: the current model's file (NULL = none) */
     int has_model;       /* local: a model is loaded */
     int unsaved;         /* local: changed since it was saved */
     int json;            /* 0 text, 1 --json, 2 --jsonl */
     int interactive;     /* the shell reads a terminal */
     int echo;            /* --echo: a piped shell shows each line it runs */
-    const char *marker;  /* --marker TEXT (NULL = none) */
+    char *marker;        /* --marker TEXT (NULL = none) */
     int quit;            /* `exit` or `quit` ran */
-    const char *server_line; /* remote: "server HOST:PORT (PROFILE)", as a run names its server */
-    int history;         /* client.conf's history: the lines a shell's line editor keeps (default 200; 2.0.0's round 5a) */
+    char *server_line;   /* remote: "server HOST:PORT (PROFILE)", as a run names its server (NULL: local) */
+    int64_t history;     /* client.conf's history: the lines a shell's line editor keeps (default 200; 2.0.0's round 5a; an int
+                          * before round 5d) */
 } nmzc_session;
+/* From any thread. Its texts are the caller's: free them with nmzc_session_free (since 2.0.0's round 5d: they were the
+ * context's own, changed by the next command). A thread that asks while another one's call runs is told the session
+ * as the last call left it (it does not wait). */
 NMZC_API void nmzc_session_get(const nmzc_ctx *ctx, nmzc_session *s);
+NMZC_API void nmzc_session_free(nmzc_session *s);
 
 /* the files a pattern matches, as the commands read FILE arguments (*, ?, [...]), sorted bytewise; dirs: folders
  * too (a shell's completion). 0 = ok (also with none); free the list with nmzc_free_words */
@@ -288,32 +305,39 @@ NMZC_API void nmzc_disconnect(nmzc_ctx *ctx);
 typedef struct nmzc_link {
     int connected;      /* there is one */
     int greeted;        /* a server answered its last attempt: its program, its version and the login taken: */
-    const char *server, *server_version, *auth; /* ("" = not yet) */
+    char *server, *server_version, *auth; /* ("" = not yet; never NULL) */
     int needs_password; /* a password login has no password: none was given, saved, printed by its command or set */
 } nmzc_link;
+/* From any thread (since 2.0.0's round 5d: it read the connection while another thread's request changed it): while
+ * another thread's call runs, the link as the last call that ended left it (it does not wait). Its texts are the
+ * caller's: free them with nmzc_link_free. */
 NMZC_API void nmzc_link_get(const nmzc_ctx *ctx, nmzc_link *l);
+NMZC_API void nmzc_link_free(nmzc_link *l);
 
 /* ---------------------------------------------------------- the devices
  * What `show device --full` tells, with the context's own settings (its profile's cpu_kernels and gpu_driver). */
+/* Its texts are whole, never NULL, and readable to the end of the program (the library's own, which it keeps; since
+ * 2.3.0: they were name[16], device[128], note[256], chosen[16], cpu_isa[64], cudnn[32] and cudnn_reason[192], cut to
+ * fit), so the struct may be kept and copied after the context is gone. */
 typedef struct nmzc_device {
-    char name[16];       /* "cpu", "cuda" */
+    const char *name;    /* "cpu", "cuda" */
     int ready;
-    char device[128];    /* what it is ("host CPU", the GPU's name) */
-    char note[256];      /* not ready: why */
+    const char *device;  /* what it is ("host CPU", the GPU's name) */
+    const char *note;    /* not ready: why */
     int cc_major, cc_minor;
     double total_mb, free_mb; /* a GPU's memory (0 for the CPU) */
 } nmzc_device;
 typedef struct nmzc_devices {
-    nmzc_device all[2];  /* cpu, cuda: as `show device --full` lists them */
+    nmzc_device all[2];  /* cpu, cuda: as `show device --full` lists them (the library's two backends) */
     size_t count;
-    char chosen[16];     /* what --device auto selects; "": none can be */
+    const char *chosen;  /* what --device auto selects; "": none can be */
     int fast_kernels;    /* the CPU kernels: fast (else the reference loops), */
-    char cpu_isa[64];    /* their instructions, */
+    const char *cpu_isa; /* their instructions, */
     int threads;         /* and the threads */
     int has_gpu;         /* the GPU driver, where there is a GPU: */
     int cudnn_driver;    /* cudnn (else native), */
-    char cudnn[32];      /* cuDNN's version ("": not available, */
-    char cudnn_reason[192]; /* for this reason) */
+    const char *cudnn;   /* cuDNN's version ("": not available, */
+    const char *cudnn_reason; /* for this reason) */
     double used_mb, peak_mb, limit_mb; /* what this program holds on the GPU, at most, and may hold */
 } nmzc_devices;
 NMZC_API void nmzc_devices_get(nmzc_ctx *ctx, nmzc_devices *out);
@@ -323,15 +347,19 @@ NMZC_API void nmzc_devices_get(nmzc_ctx *ctx, nmzc_devices *out);
  * are written there if they never were, and an unedited copy follows a newer program. Each says what went wrong
  * (nmzc_failure_get) as the command says it. */
 typedef struct nmzc_preset {
-    char name[80];
-    char summary[300]; /* the first line of its comments; "" */
+    char *name;        /* whole (malloc'd: it was name[80]) */
+    char *summary;     /* the first line of its comments; "" (whole, malloc'd: it was summary[300], cut there) */
     int newer_shipped; /* an edited copy of a shipped one, while the program ships another version */
 } nmzc_preset;
-/* All of them, by name: *out to free(). 0 = ok; -1 = failed. */
+/* All of them, by name: *out to free with nmzc_preset_list_free (since 2.0.0's round 5d: it was free()). 0 = ok;
+ * -1 = failed. A preset's name is of any length (at most 64 characters before round 5d): the file system's own limit
+ * on a file's name is the one there is. */
 NMZC_API int nmzc_preset_list(nmzc_ctx *ctx, nmzc_preset **out, size_t *count);
-/* Its arguments of `new` (*args, nmzc_preset_args_free) and its summary. 0 = ok; -1 = there is none (said in
- * nmzc_failure_get since 2.0.0's round 5c). */
-NMZC_API int nmzc_preset_args(nmzc_ctx *ctx, const char *name, char ***args, int *count, char *summary, size_t n);
+NMZC_API void nmzc_preset_list_free(nmzc_preset *all, size_t count);
+/* Its arguments of `new` (*args, nmzc_preset_args_free) and its summary (*summary, if summary is not NULL: malloc'd,
+ * whole, the caller frees it; NULL when there is no preset. Since 2.0.0's round 5d: it was written into a buffer of
+ * n bytes). 0 = ok; -1 = there is none (said in nmzc_failure_get since 2.0.0's round 5c). */
+NMZC_API int nmzc_preset_args(nmzc_ctx *ctx, const char *name, char ***args, int *count, char **summary);
 NMZC_API void nmzc_preset_args_free(char **args, int count);
 /* `preset save NAME ARGS...`, `preset delete NAME`, `preset restore [NAME]` (NULL or "": all; *count written).
  * 0 = ok; -1 = failed. */
@@ -342,11 +370,12 @@ NMZC_API int nmzc_preset_restore(nmzc_ctx *ctx, const char *name, int *count);
 NMZC_API const char *nmzc_shipped_preset(size_t i);
 
 /* The jobs of a model's plan, as `jobs wait MODEL` finds them, in a project (NULL or "": the session's): with batch_in "" (or NULL) the plan of the model's oldest
- * job that has not ended, else its newest plan; with a batch, that one. Its batch into batch ("": the model's jobs that
- * have not ended, in no plan, are taken). *jobs: an array of the job maps, by stage (else the oldest first), to free
+ * job that has not ended, else its newest plan; with a batch, that one. Its batch into *batch ("": the model's jobs that
+ * have not ended, in no plan, are taken; malloc'd and whole, NULL when it failed: the caller frees it. Since 2.0.0's
+ * round 5d: it was written into a buffer of n bytes). *jobs: an array of the job maps, by stage (else the oldest first), to free
  * with nmzp_val_free; empty: there is no such job. 0 = ok; else as nmzc_ask. */
-NMZC_API int nmzc_plan(nmzc_ctx *ctx, const char *project, const char *model, const char *batch_in, char *batch,
-                       size_t n, struct nmzp_val **jobs);
+NMZC_API int nmzc_plan(nmzc_ctx *ctx, const char *project, const char *model, const char *batch_in, char **batch,
+                       struct nmzp_val **jobs);
 /* Waiting jobs (their maps, as jobs.list gives them) into the order in which they start, as `jobs queue` shows them. */
 NMZC_API void nmzc_queue_order(const struct nmzp_val **jobs, size_t n);
 
@@ -354,9 +383,10 @@ NMZC_API void nmzc_queue_order(const struct nmzp_val **jobs, size_t n);
 
 /* client.conf's lines, read as the commands read them (one after the other, each whole: before 2.0.0's round 5a a
  * line of more than 1023 bytes came in pieces). Set text, the file's whole text (NUL-terminated), in a zeroed
- * nmzc_conf_line; each nmzc_conf_line_next reads the next line and says what it is. A line that does not fit in
- * `line` is held in memory of its own, freed by the next call, at the end (NMZC_CONF_END), or by nmzc_conf_line_free
- * for a reader that stops before the end. */
+ * nmzc_conf_line; each nmzc_conf_line_next reads the next line and says what it is. The line and the profile's name
+ * are held in the reader's own memory, freed at the end (NMZC_CONF_END), or by nmzc_conf_line_free for a reader that
+ * stops before the end. (Since 2.0.0's round 5d there is no fixed room: line[1024] and section[64] are gone; a
+ * profile's name was cut at 63 bytes, a longer one a bad line.) */
 enum {
     NMZC_CONF_BROKEN = -1, /* not well-formed: problem says what a command says of it */
     NMZC_CONF_END = 0,
@@ -367,55 +397,67 @@ enum {
 typedef struct nmzc_conf_line {
     const char *text;
     size_t at, next;    /* the line read last: from at to next in the text, with its end of line */
-    int number;         /* its number, from 1 */
-    char section[64];   /* the profile it is in ("" above the profiles); a SECTION line's own */
+    int64_t number;     /* its number, from 1 (an int before 2.0.0's round 5d) */
+    const char *profile; /* the profile it is in, whole ("" above the profiles; NULL before the first line); a SECTION
+                          * line's own */
     char *trimmed;      /* the line without the spaces around it (and a byte-order mark before the first) */
     char *key, *value;  /* a KEY line's, trimmed, the value without its " # comment"; a SECTION line's value: its name */
     size_t value_at;    /* a KEY line's value: where it begins in the text */
     const char *problem; /* a BROKEN line's: "a bad [profile] line", "expected KEY = VALUE" ("out of memory") */
-    char line[1024];    /* the line, when it fits (else in `whole`) */
-    char *whole;        /* (a longer line's memory: the reader's own) */
+    char *whole;        /* the line, whole, as it is in the text (the reader's own memory) */
+    size_t room;        /* (its size) */
+    char *own_profile;  /* (the profile's name: the reader's own memory) */
 } nmzc_conf_line;
 NMZC_API int nmzc_conf_line_next(nmzc_conf_line *l);
 NMZC_API void nmzc_conf_line_free(nmzc_conf_line *l);
 
-/* a profile of client.conf, as a command uses it */
+/* a profile of client.conf, as a command uses it. Since 2.0.0's round 5d its texts are whole, each malloc'd (never NULL
+ * once read; "" = not set), freed by nmzc_profile_free: they were fixed arrays (name[64], host[256], token[512],
+ * user[65], password[512], password_command[512], password_env[64], project[65], cudnn_path[1024], ...), and a profile
+ * with a longer text could not be used. A program that sets one (for nmzc_profile_password) gives it malloc'd text. */
 typedef struct nmzc_profile {
-    char name[64]; /* "" = none: this computer, without a profile (no file, no default profile) */
+    char *name;    /* "" = none: this computer, without a profile (no file, no default profile) */
     int local;     /* this computer; else the server: */
-    char host[256];
+    char *host;    /* (a DNS name: at most 253 bytes) */
     int port;
-    char token[512], user[65], password[512], password_command[512], password_env[64];
-    char project[65];      /* --project aside: NEUROMZ_PROJECT, `project use` (client.state), the profile's */
-    char project_from[48]; /* "NEUROMZ_PROJECT", "project use", "profile"; "" = none */
-    char save[8];
+    char *token, *user, *password, *password_command, *password_env;
+    char *project;            /* --project aside: NEUROMZ_PROJECT, `project use` (client.state), the profile's */
+    const char *project_from; /* "NEUROMZ_PROJECT", "project use", "profile"; "" = none (the layer's own words) */
+    const char *save;         /* "server", "client"; "" = not set (the layer's own words) */
     /* the preferences in force with it: its own, else those above the profiles ("" = not set) */
-    char cpu_kernels[16], gpu_driver[16], cudnn_path[1024], cuda_module[1024], compress[8], compress_level[8];
-    char reply_timeout_ms[24];
-    /* (2.0.0's round 5a) the settings that were fixed numbers: as in force with it, their defaults when not set */
-    int checkpoint_minutes; /* a local training run's checkpoints, every N minutes (0: none; default 30) */
-    int transfer_retries;   /* an upload, download or import whose connection broke is tried again N times (3) */
-    int hashes_kept;        /* client.hashes: the files whose SHA-256 is remembered (500) */
-    int poll_ms;            /* a followed job's status asked every N ms for its progress line (1000) */
-    int detach_wait_s;      /* --detach: how long a queued job with nothing ahead of it is waited for (5) */
-    int history;            /* the lines the shell's line editor keeps (200) */
+    char *cpu_kernels, *gpu_driver, *cudnn_path, *cuda_module, *compress, *compress_level, *reply_timeout_ms;
+    /* (2.0.0's round 5a) the settings that were fixed numbers: as in force with it, their defaults when not set (64-bit
+     * since round 5d: they were ints) */
+    int64_t checkpoint_minutes; /* a local training run's checkpoints, every N minutes (0: none; default 30) */
+    int64_t transfer_retries;   /* an upload, download or import whose connection broke is tried again N times (3) */
+    int64_t hashes_kept;        /* client.hashes: the files whose SHA-256 is remembered (500) */
+    int64_t poll_ms;            /* a followed job's status asked every N ms for its progress line (1000) */
+    int64_t detach_wait_s;      /* --detach: how long a queued job with nothing ahead of it is waited for (5) */
+    int64_t history;            /* the lines the shell's line editor keeps (200) */
+    int64_t page_size;          /* (round 5d) a listing's page: the most items asked of the server at once (1000) */
+    int64_t generate_attempts;  /* (round 5d) generate of items, locally: the texts tried an item at most (50) */
 } nmzc_profile;
 /* Read a profile as a command reads it for --profile NAME (NULL or "": the default one), with its project, and its
  * preferences checked as a command checks them; the session does not change. 0 = it can be used; -1 = it cannot:
- * message is why, as a command says it (without "error: "), and *line the line of client.conf it is about (0: none).
- * A text longer than its field holds is not cut: the profile cannot be used, and message says which. */
-NMZC_API int nmzc_profile_read(nmzc_ctx *ctx, const char *name, nmzc_profile *p, char *message, size_t n, int *line);
+ * *message (if message is not NULL) is why, as a command says it (without "error: "; malloc'd, whole, the caller frees
+ * it; NULL when it can be used), and *line the line of client.conf it is about (0: none). p is filled either way (free
+ * it with nmzc_profile_free). (Since 2.0.0's round 5d: message was a buffer of n bytes, line an int.) */
+NMZC_API int nmzc_profile_read(nmzc_ctx *ctx, const char *name, nmzc_profile *p, char **message, int64_t *line);
 /* the same with the text of client.conf at path as it would be (NULL: there is no file) */
 NMZC_API int nmzc_profile_read_text(nmzc_ctx *ctx, const char *path, const char *text, const char *name, nmzc_profile *p,
-                                    char *message, size_t n, int *line);
-/* The password of a profile's user into p->password, as a command gets it before it asks: the one saved there, what
- * its password_command prints, its password_env variable (else NEUROMZ_PASSWORD). 0 = it is there; 1 = there is none:
- * the user must be asked; -1 = its command failed. message says why not, as a command says it. */
-NMZC_API int nmzc_profile_password(nmzc_ctx *ctx, nmzc_profile *p, char *message, size_t n);
+                                    char **message, int64_t *line);
+/* its texts freed (the profile as {0} again) */
+NMZC_API void nmzc_profile_free(nmzc_profile *p);
+/* The password of a profile's user into p->password (malloc'd, whole), as a command gets it before it asks: the one
+ * saved there, what its password_command prints, its password_env variable (else NEUROMZ_PASSWORD). 0 = it is there;
+ * 1 = there is none: the user must be asked; -1 = its command failed. *message (if message is not NULL) says why not,
+ * as a command says it (malloc'd, whole; NULL when the password is there). */
+NMZC_API int nmzc_profile_password(nmzc_ctx *ctx, nmzc_profile *p, char **message);
 
 /* the default place of client.conf (NEUROMZ_CLIENT_CONFIG decides first): %APPDATA%\neuromz\client.conf,
- * $XDG_CONFIG_HOME/neuromz/client.conf or ~/.config/neuromz/client.conf */
-NMZC_API void nmzc_client_config_path(nmzc_ctx *ctx, char *out, size_t n);
+ * $XDG_CONFIG_HOME/neuromz/client.conf or ~/.config/neuromz/client.conf; malloc'd, whole (NULL: out of memory). Since
+ * 2.0.0's round 5d (it was written into a buffer of n bytes, cut to fit) */
+NMZC_API char *nmzc_client_config_path(nmzc_ctx *ctx);
 
 #ifdef __cplusplus
 }

@@ -36,11 +36,12 @@
 typedef struct nmzci_remote {
     int refused; /* the program's connect callback refused the connection (said once) */
     int active;
-    char profile[64];  /* "" = from --host */
-    char host[256];
+    char *profile;     /* NULL or "" = from --host (whole, malloc'd since 2.0.0's round 5d: it was profile[64]) */
+    char host[256];    /* a DNS name (at most 253 bytes) or an address (nmzp_parse_hostport refuses a longer one) */
     int port;
-    char token[512];   /* (the protocol client's room: a server's token is "nmz_" and 48 hex digits) */
-    char user[65];     /* a password login: the user ("" = the token) */
+    char *token;       /* NULL or "" = none; a password login: user (whole, malloc'd since 2.0.0's round 5d: they were
+                        * token[512] and user[65]; a server before no-fixed-limits takes a user of at most 64) */
+    char *user;
     /* The texts below are whole, malloc'd (NULL = none; they were fixed arrays that cut them before 2.0.0's round
      * 5a), freed by nmzci_remote_free */
     char *password;           /* read when first needed, kept for reconnecting, never written (wiped when freed) */
@@ -49,8 +50,9 @@ typedef struct nmzci_remote {
     char *password_command;   /* or a command that prints it (a password manager) */
     char *project;     /* the project requests act in (NULL or "" = the server's default for the user; whole, malloc'd:
                         * it was project[65] before 2.0.0's round 5c) */
-    char project_from[48]; /* where project came from: "--project", "NEUROMZ_PROJECT", "project use", "profile" */
-    char save[8];      /* server | client */
+    const char *project_from; /* where project came from: "--project", "NEUROMZ_PROJECT", "project use", "profile" (the
+                               * program's words; NULL = none) */
+    const char *save;  /* "server" | "client" (the program's words; NULL = not set) */
     char *keep_alive;  /* --keep-alive DURATION: the GPU stays loaded after each request (whole, malloc'd; NULL = none) */
     char *model;       /* the current model on the server (NULL or "" = none; whole, malloc'd: it was model[80]) */
     char *from_file;   /* the local file it was uploaded from (-m FILE, load FILE), NULL = none */
@@ -60,7 +62,7 @@ typedef struct nmzci_remote {
     char *info_model;    /* the model it describes (malloc'd; NULL = none) */
     int detach;          /* --detach: a job is submitted, its id printed, and the command returns */
     char *queue_batch;    /* --queue-batch B: the job joins batch B (whole, malloc'd; NULL = none) */
-    char last_job[32];    /* the job a detached command submitted last (train --stages) */
+    char *last_job;       /* the job a detached command submitted last (train --stages; whole, malloc'd: last_job[32]) */
     int stage_unsaid;     /* train --stages on an older server: a stage's job is not in the step (the run says them) */
     char *tags;           /* --tag T (repeatable): the job's tags, comma-separated (whole, malloc'd; NULL = none; at
                            * most 4, PROTOCOL §12.4: a 5th is refused) */
@@ -69,7 +71,8 @@ typedef struct nmzci_remote {
     int quiet;           /* --quiet: no provenance lines */
     char *server_build; /* "neuromz-server 2.0.0-dev, build SHA DATE", asked once when a note names it (whole,
                          * malloc'd; NULL = not asked yet) */
-    char gpu_driver[16];   /* --gpu-driver or the profile's gpu_driver: sent with every request that computes */
+    char *gpu_driver;      /* --gpu-driver or the profile's gpu_driver: sent with every request that computes (NULL: none;
+                            * malloc'd, it was gpu_driver[16]) */
     int compress;          /* dataset uploads compressed (zstd) when the server takes them: 1 (default), 0 */
     int compress_level;    /* zstd's level, 1..19 (client.conf compress_level; default NMZP_ZSTD_LEVEL) */
     int reply_timeout_ms;  /* how long an answer is waited for (client.conf reply_timeout_ms; default
@@ -141,6 +144,8 @@ int nmzci_parse_double(const char *s, double *out);
 int nmzci_is_option(const char *s);
 const char *nmzci_opt_value(int argc, char **argv, int *i);
 char *nmzci_strdup(const char *s);
+char *nmzci_strndup(const char *s, size_t n); /* its first n bytes (there are as many) */
+char *nmzci_train_text(const nmz_train_opts *o); /* nmz_train_describe's text, whole (malloc'd; NULL = no memory) */
 void nmzci_wipe_free(char **p); /* a secret: its bytes zeroed, freed, *p = NULL */
 #define NMZCI_S(s) ((s) ? (s) : "") /* a text that may be NULL, as "" */
 void nmzci_set_path(nmzci_state *st, const char *path);
@@ -192,7 +197,7 @@ int nmzci_groups_arg(const char *spec, char **out);
 int nmzci_checkpoint_arg(const char *v, int64_t *epochs, int64_t *minutes);
 char *nmzci_checkpoint_path(const char *model); /* beside the model's file, else here (malloc'd; NULL = no memory) */
 #define CLI_CHECKPOINT_MINUTES 30 /* a local run's checkpoints, as a server's default (checkpoint_minutes) */
-void nmzci_sleep_ms(int ms);
+void nmzci_sleep_ms(int64_t ms);
 const char *nmzci_build_id(void); /* this program's build: "SHA DATE" (nmzc_options.program_build) */
 const char *nmzci_program_name(void);    /* "neuromz-cli" (nmzc_options.program) */
 const char *nmzci_program_version(void); /* "2.3.0" (nmzc_options.program_version) */
@@ -215,6 +220,8 @@ enum {
     NMZCI_CONF_POLL_MS,            /* a job's status asked every N ms while its progress line shows it (jobs wait) */
     NMZCI_CONF_DETACH_WAIT_S,      /* --detach: N seconds for a queued job with nothing ahead of it to start */
     NMZCI_CONF_HISTORY,            /* the shell's line editor: the lines it keeps (the program's: nmzc_session) */
+    NMZCI_CONF_PAGE_SIZE,          /* a listing's page: the most items a request asks the server for (2.0.0's round 5d) */
+    NMZCI_CONF_GENERATE_ATTEMPTS,  /* generate of items: the texts tried for each distinct one at most (round 5d) */
     NMZCI_CONF_N
 };
 const char *nmzci_conf(int key);      /* its text as client.conf has it, "" = not set */
@@ -228,6 +235,8 @@ const char *nmzci_conf_key(int key);  /* its name in client.conf */
 #define NMZCI_POLL_MS 1000
 #define NMZCI_DETACH_WAIT_S 5
 #define NMZCI_HISTORY 200
+#define NMZCI_PAGE_SIZE 1000 /* (round 5d: it was the fixed page every listing asked; 1000 is every 1.2 server's limit) */
+#define NMZCI_GENERATE_ATTEMPTS 50 /* (round 5d: it was fixed; a server's own is its [limits] generate_attempts) */
 #define nmzci_conf_cpu_kernels() nmzci_conf(NMZCI_CONF_CPU_KERNELS)
 #define nmzci_conf_gpu_driver() nmzci_conf(NMZCI_CONF_GPU_DRIVER)
 #define nmzci_conf_compress() nmzci_conf(NMZCI_CONF_COMPRESS)
@@ -360,6 +369,13 @@ char *nmzci_env_process_text(const char *name);
 const char *nmzci_getenv(const char *name); /* NULL: not set */
 
 /* platform.c — the only file that talks to the operating system */
+/* a lock that the thread holding it may take again (a context's: ctx.c); nmzci_lock_try: 1 = taken */
+typedef struct nmzci_lock nmzci_lock;
+nmzci_lock *nmzci_lock_new(void); /* NULL: out of memory */
+void nmzci_lock_free(nmzci_lock *k);
+void nmzci_lock_take(nmzci_lock *k);
+int nmzci_lock_try(nmzci_lock *k);
+void nmzci_lock_give(nmzci_lock *k);
 double nmzci_now(void);       /* seconds, monotonic where available */
 /* NEUROMZ_TIMING=1: where a call's time goes, one line per step on stderr
  * ("timing: 0.0123 s (+0.0040) what"). Off: nothing is measured. */
@@ -448,7 +464,7 @@ int nmzci_device_set(nmzci_state *st, const char *name, int by_user); /* 0 ok, 1
 int nmzci_device_apply(nmzci_state *st);
 /* the selected device for a settings line: value "cuda", tag "[auto]" or
  * "[yours]", and why (device name and memory, or why auto took the CPU) */
-void nmzci_device_describe(const nmzci_state *st, char *value, size_t nv, const char **tag, char *why, size_t nw);
+char *nmzci_device_describe(const nmzci_state *st, char *value, size_t nv, const char **tag); /* why: malloc'd, whole */
 void nmzci_device_memory_report(void); /* on a GPU: "GPU memory: ... at most" */
 int nmzci_show_device(nmzci_state *st);
 
@@ -504,7 +520,7 @@ typedef struct nmzci_prog {
 void nmzci_prog_init(nmzci_prog *p, int max_epochs, int every, int has_val, int ce, int quiet);
 void nmzci_prog_batch(nmzci_prog *p, int64_t epoch, int64_t batch, int64_t n_batches);
 /* the passes after an epoch's mini-batches: WHAT (evaluating, validating) done of total samples, or saving (total 0) */
-void nmzci_prog_phase(nmzci_prog *p, int64_t epoch, const char *what, long long done, long long total);
+void nmzci_prog_phase(nmzci_prog *p, int64_t epoch, const char *what, int64_t done, int64_t total);
 /* work that is not by epochs (a ranking's passes): what it is at, and the part F of it done (never back) */
 void nmzci_prog_part(nmzci_prog *p, const char *what, double f);
 void nmzci_prog_epoch(nmzci_prog *p, const nmz_epoch_info *info);

@@ -39,14 +39,27 @@ static void apply_settings(const nmzc_ctx *ctx) {
     nmz_cuda_module_set(ctx && ctx->cuda_module ? ctx->cuda_module : "");
 }
 
+static void publish(nmzc_ctx *ctx);
+static void views_free(nmzc_ctx *ctx);
+
 nmzc_ctx *nmzci_enter(nmzc_ctx *ctx) {
     nmzc_ctx *before = t_cur;
+    if (ctx && ctx->lock) { /* (a call of another thread on ctx: this one waits for it to end) */
+        nmzci_lock_take(ctx->lock);
+        ctx->lock_depth++;
+    }
     t_cur = ctx;
     apply_settings(ctx);
     return before;
 }
 
 void nmzci_leave(nmzc_ctx *before) {
+    nmzc_ctx *ctx = t_cur;
+    if (ctx && ctx->lock) {
+        if (ctx->lock_depth == 1 && !ctx->dying) publish(ctx); /* (the last call leaves: what it changed is seen) */
+        ctx->lock_depth--;
+        nmzci_lock_give(ctx->lock);
+    }
     t_cur = before;
     apply_settings(before);
 }
@@ -361,6 +374,14 @@ nmzc_ctx *nmzc_create(const nmzc_callbacks *cb, const nmzc_options *o) {
     nmzc_ctx *c = calloc(1, sizeof *c);
     nmzc_ctx *before;
     if (!c) return NULL;
+    c->lock = nmzci_lock_new();
+    c->view_lock = nmzci_lock_new();
+    if (!c->lock || !c->view_lock) {
+        nmzci_lock_free(c->lock);
+        nmzci_lock_free(c->view_lock);
+        free(c);
+        return NULL;
+    }
     if (cb) c->cb = *cb;
     if (o) {
         c->program = dup_str(o->program);
@@ -382,6 +403,8 @@ nmzc_ctx *nmzc_create(const nmzc_callbacks *cb, const nmzc_options *o) {
     c->poll_ms = NMZCI_POLL_MS;
     c->detach_wait_s = NMZCI_DETACH_WAIT_S;
     c->history = NMZCI_HISTORY;
+    c->page_size = NMZCI_PAGE_SIZE;
+    c->generate_attempts = NMZCI_GENERATE_ATTEMPTS;
     before = nmzci_enter(c);
     nmzci_json_reset();
     nmzci_timing_init(); /* NEUROMZ_TIMING=1 */
@@ -445,7 +468,11 @@ void nmzc_destroy(nmzc_ctx *ctx) {
     free(ctx->on_text);
     free(ctx->where_buf);
     nmzc_set_password(ctx, NULL);
+    ctx->dying = 1; /* (nothing left to show: the caller has no other thread in it now) */
     NMZC_LEAVE();
+    nmzci_lock_free(ctx->lock);
+    nmzci_lock_free(ctx->view_lock);
+    views_free(ctx);
     free(ctx);
 }
 
@@ -483,10 +510,10 @@ static void early_said(nmzc_ctx *c, const char *otherwise) {
     }
 }
 
-static int start(nmzc_ctx *c, int argc, char **argv, int *shell) {
+static int start(nmzc_ctx *c, int argc, char **args, int *shell) {
     nmzci_state *st = &c->st;
     const char *model = NULL;
-    char **rest, **home;
+    char **rest, **home, **argv; /* argv: the words, a list of the context's (the caller's stays as it is) */
     const char *profile = NULL, *host = NULL, *token = NULL, *user = NULL, *project = NULL, *keep_alive = NULL;
     const char *kernels = NULL, *gpu_driver = NULL, *device = NULL;
     int n_rest = 0, i, rc = 0, quiet = 0, ended = 0, verbose = 0, full = 0, explain = 0, version = 0, help = 0;
@@ -495,13 +522,17 @@ static int start(nmzc_ctx *c, int argc, char **argv, int *shell) {
     nmzci_timing("main");
     rest = calloc((size_t)argc + 2, sizeof *rest);
     home = calloc((size_t)argc + 1, sizeof *home);
-    if (!rest || !home) {
+    argv = calloc((size_t)argc + 1, sizeof *argv);
+    if (!rest || !home || !argv) {
         free(rest);
         free(home);
+        free(argv);
         nmzci_failure_message(c, "out of memory", 13);
         return 2;
     }
+    if (argc > 0) memcpy(argv, args, (size_t)argc * sizeof *argv);
     c->start_rest = rest;
+    c->start_argv = argv;
     c->owned_argv = home;
     c->owned_argc = argc;
     for (i = 1; i < argc; i++) /* ~/x.csv and @~/list.txt that the shell left (quoted; Windows): as in the shell */
@@ -609,7 +640,7 @@ static int start(nmzc_ctx *c, int argc, char **argv, int *shell) {
         if (want) {
             CX->gpu_driver = (int)d;
             nmz_gpu_driver_set_thread(CX->gpu_driver);
-            snprintf(st->remote.gpu_driver, sizeof st->remote.gpu_driver, "%s", want);
+            if (nmzci_set_str(&st->remote.gpu_driver, want)) return early_fail("out of memory%s", "");
         }
         if (nmzci_conf_cudnn_path()[0]) nmz_cudnn_path_set(nmzci_conf_cudnn_path());
         if (nmzci_set_str(&CX->cuda_module, nmzci_conf_cuda_module())) return early_fail("out of memory%s", "");
@@ -633,7 +664,8 @@ static int start(nmzc_ctx *c, int argc, char **argv, int *shell) {
             return early_fail("client.conf: reply_timeout_ms is a whole number of milliseconds, 1 or more, not '%s'", to);
         st->remote.reply_timeout_ms = (int)ms;
     }
-    { /* checkpoint_minutes, transfer_retries, hashes_kept, poll_ms, detach_wait_s, history */
+    { /* checkpoint_minutes, transfer_retries, hashes_kept, poll_ms, detach_wait_s, history, page_size,
+       * generate_attempts */
         char *why = NULL;
         if (nmzci_conf_numbers(&why)) {
             rc = early_fail("%s", why ? why : "out of memory");
@@ -670,8 +702,10 @@ static int start(nmzc_ctx *c, int argc, char **argv, int *shell) {
 static void start_free(nmzc_ctx *c) {
     if (c->owned_argv) nmzci_free_tokens(c->owned_argv, c->owned_argc);
     free(c->start_rest);
+    free(c->start_argv);
     c->owned_argv = NULL;
     c->start_rest = NULL;
+    c->start_argv = NULL;
     c->owned_argc = 0;
     c->started = 0;
 }
@@ -764,11 +798,31 @@ int nmzc_finish(nmzc_ctx *ctx, int rc) {
 
 /* ------------------------------------------------------------ results */
 
-const char *nmzc_result(const nmzc_ctx *ctx) { return ctx && ctx->last_step ? ctx->last_step : ""; }
+/* (round 5d: copies, under the context's lock, so a thread's next command cannot free them while they are read; they
+ * were the context's own texts, read without the lock) */
+char *nmzc_result(const nmzc_ctx *cctx) {
+    nmzc_ctx *ctx = (nmzc_ctx *)cctx;
+    char *s;
+    if (!ctx) return nmzci_strdup("");
+    {
+        NMZC_ENTER(ctx); /* (it waits for another thread's call) */
+        s = nmzci_strdup(ctx->last_step ? ctx->last_step : "");
+        NMZC_LEAVE();
+    }
+    return s;
+}
 
-const char *nmzc_result_text(const nmzc_ctx *ctx, int stream) {
-    const char *t = !ctx ? NULL : stream == NMZC_OUT ? ctx->last_out : stream == NMZC_ERR ? ctx->last_err : NULL;
-    return t ? t : "";
+char *nmzc_result_text(const nmzc_ctx *cctx, int stream) {
+    nmzc_ctx *ctx = (nmzc_ctx *)cctx;
+    char *s;
+    if (!ctx) return nmzci_strdup("");
+    {
+        NMZC_ENTER(ctx);
+        const char *t = stream == NMZC_OUT ? ctx->last_out : stream == NMZC_ERR ? ctx->last_err : NULL;
+        s = nmzci_strdup(t ? t : "");
+        NMZC_LEAVE();
+    }
+    return s;
 }
 
 char *nmzc_run_json(nmzc_ctx *ctx, int rc) {
@@ -797,27 +851,205 @@ char *nmzc_stopped_json(nmzc_ctx *ctx, int lines, const char *message) {
     return s;
 }
 
-void nmzc_session_get(const nmzc_ctx *ctx, nmzc_session *s) {
+/* ------------------------------------------------------------ the link, the session and the failure, from any thread
+ * (round 5d): each a copy of the caller's (nmzc_link_free, nmzc_session_free, nmzc_failure_free), made under the
+ * context's lock; while another thread's call runs, a copy of what the last call that ended left (the view) */
+
+static char k_none[1]; /* a text that could not be copied (no memory): "", never freed */
+
+/* a copy of t (NULL stays NULL; without memory, k_none) */
+static char *dupt(const char *t) {
+    size_t n;
+    char *d;
+    if (!t) return NULL;
+    n = strlen(t);
+    if (!(d = malloc(n + 1))) return k_none;
+    memcpy(d, t, n + 1);
+    return d;
+}
+
+static void freet(char **t) {
+    if (*t && *t != k_none) free(*t);
+    *t = NULL;
+}
+
+/* the link as it stands (the caller entered the context) */
+static void link_now(nmzc_ctx *ctx, nmzc_link *l) {
+    const nmzp_client *c = (const nmzp_client *)ctx->st.remote.client;
+    memset(l, 0, sizeof *l);
+    l->needs_password = ctx->st.remote.no_login && NMZCI_S(ctx->st.remote.user)[0] && !ctx->st.remote.refused;
+    if (c) {
+        l->connected = c->connected;
+        l->greeted = c->server[0] != '\0';
+    }
+    l->server = dupt(c ? c->server : "");
+    l->server_version = dupt(c ? c->server_version : "");
+    l->auth = dupt(c ? c->auth_used : "");
+}
+
+static void link_copy(nmzc_link *to, const nmzc_link *from) {
+    *to = *from;
+    to->server = dupt(from->server ? from->server : "");
+    to->server_version = dupt(from->server_version ? from->server_version : "");
+    to->auth = dupt(from->auth ? from->auth : "");
+}
+
+void nmzc_link_free(nmzc_link *l) {
+    if (!l) return;
+    freet(&l->server);
+    freet(&l->server_version);
+    freet(&l->auth);
+}
+
+/* the session as it stands (the caller entered the context) */
+static void session_now(nmzc_ctx *ctx, nmzc_session *s) {
     const nmzci_state *st = &ctx->st;
     memset(s, 0, sizeof *s);
     s->remote = st->remote.active;
-    s->host = st->remote.host;
+    s->host = dupt(st->remote.host);
     s->port = st->remote.port;
-    s->model = NMZCI_S(st->remote.model);
-    s->file = st->path;
+    s->model = dupt(NMZCI_S(st->remote.model));
+    s->file = dupt(st->path);
     s->has_model = st->net != NULL;
     s->unsaved = st->dirty;
     s->json = ctx->json_on;
     s->interactive = st->interactive;
     s->echo = st->echo;
-    s->marker = st->marker;
+    s->marker = dupt(st->marker);
     s->quit = st->quit;
     s->history = ctx->started ? ctx->history : NMZCI_HISTORY;
-    if (st->remote.active) {
-        NMZC_ENTER((nmzc_ctx *)ctx);
-        s->server_line = nmzci_remote_server(st);
+    s->server_line = st->remote.active ? dupt(nmzci_remote_server(st)) : NULL;
+}
+
+static void session_copy(nmzc_session *to, const nmzc_session *from) {
+    *to = *from;
+    to->host = dupt(from->host ? from->host : "");
+    to->model = dupt(from->model ? from->model : "");
+    to->file = dupt(from->file);
+    to->marker = dupt(from->marker);
+    to->server_line = dupt(from->server_line);
+}
+
+void nmzc_session_free(nmzc_session *s) {
+    if (!s) return;
+    freet(&s->host);
+    freet(&s->model);
+    freet(&s->file);
+    freet(&s->marker);
+    freet(&s->server_line);
+}
+
+/* the failure as it stands (the caller entered the context) */
+static void failure_now(const nmzc_ctx *ctx, nmzc_failure *f) {
+    memset(f, 0, sizeof *f);
+    f->failed = ctx->failure.failed;
+    f->reached = ctx->failure.reached;
+    f->code = ctx->failure.code;
+    f->retry_after_s = ctx->failure.retry_after_s;
+    snprintf(f->name, sizeof f->name, "%s", ctx->failure.name);
+    f->message = dupt(NMZCI_S(ctx->failure.message));
+    f->server_message = dupt(NMZCI_S(ctx->failure.server_message));
+    f->job = dupt(NMZCI_S(ctx->failure.job));
+}
+
+static void failure_copy(nmzc_failure *to, const nmzc_failure *from) {
+    *to = *from;
+    to->message = dupt(from->message ? from->message : "");
+    to->server_message = dupt(from->server_message ? from->server_message : "");
+    to->job = dupt(from->job ? from->job : "");
+}
+
+void nmzc_failure_free(nmzc_failure *f) {
+    if (!f) return;
+    freet(&f->message);
+    freet(&f->server_message);
+    freet(&f->job);
+}
+
+/* what the last call left, for the threads that ask while another call runs (the old view freed: nothing piles up) */
+static void publish(nmzc_ctx *ctx) {
+    nmzc_link l, old_l;
+    nmzc_session s, old_s;
+    nmzc_failure f, old_f;
+    if (!ctx->view_lock) return;
+    link_now(ctx, &l);
+    session_now(ctx, &s);
+    failure_now(ctx, &f);
+    nmzci_lock_take(ctx->view_lock);
+    old_l = ctx->view_link;
+    old_s = ctx->view_session;
+    old_f = ctx->view_failure;
+    ctx->view_link = l;
+    ctx->view_session = s;
+    ctx->view_failure = f;
+    nmzci_lock_give(ctx->view_lock);
+    nmzc_link_free(&old_l);
+    nmzc_session_free(&old_s);
+    nmzc_failure_free(&old_f);
+}
+
+static void views_free(nmzc_ctx *ctx) {
+    nmzc_link_free(&ctx->view_link);
+    nmzc_session_free(&ctx->view_session);
+    nmzc_failure_free(&ctx->view_failure);
+}
+
+/* 1: the caller holds the context's lock now (no other thread's call runs: give it back after), 0: another's runs */
+static int lock_now(nmzc_ctx *ctx) { return !ctx->lock || nmzci_lock_try(ctx->lock); }
+
+void nmzc_link_get(const nmzc_ctx *cctx, nmzc_link *l) {
+    nmzc_ctx *ctx = (nmzc_ctx *)cctx;
+    if (!lock_now(ctx)) { /* another thread's call runs: the link as the last call left it */
+        nmzci_lock_take(ctx->view_lock);
+        link_copy(l, &ctx->view_link);
+        nmzci_lock_give(ctx->view_lock);
+        return;
+    }
+    {
+        NMZC_ENTER(ctx);
+        link_now(ctx, l);
         NMZC_LEAVE();
     }
+    if (ctx->lock) nmzci_lock_give(ctx->lock);
+}
+
+void nmzc_session_get(const nmzc_ctx *cctx, nmzc_session *s) {
+    nmzc_ctx *ctx = (nmzc_ctx *)cctx;
+    if (!lock_now(ctx)) {
+        nmzci_lock_take(ctx->view_lock);
+        session_copy(s, &ctx->view_session);
+        nmzci_lock_give(ctx->view_lock);
+        return;
+    }
+    {
+        NMZC_ENTER(ctx);
+        session_now(ctx, s);
+        NMZC_LEAVE();
+    }
+    if (ctx->lock) nmzci_lock_give(ctx->lock);
+}
+
+void nmzc_failure_get(const nmzc_ctx *cctx, nmzc_failure *f) {
+    nmzc_ctx *ctx = (nmzc_ctx *)cctx;
+    if (!ctx) {
+        memset(f, 0, sizeof *f);
+        f->message = dupt("");
+        f->server_message = dupt("");
+        f->job = dupt("");
+        return;
+    }
+    if (!lock_now(ctx)) { /* another thread's call runs: the failure the last call that ended left */
+        nmzci_lock_take(ctx->view_lock);
+        failure_copy(f, &ctx->view_failure);
+        nmzci_lock_give(ctx->view_lock);
+        return;
+    }
+    {
+        NMZC_ENTER(ctx);
+        failure_now(ctx, f);
+        NMZC_LEAVE();
+    }
+    if (ctx->lock) nmzci_lock_give(ctx->lock);
 }
 
 int nmzc_glob(const char *pattern, int dirs, char ***out, int *n) {
@@ -829,18 +1061,18 @@ int nmzc_is_dir(const char *path) { return nmzci_is_dir(path); }
 const char *nmzc_format_duration(double seconds, char *buf, size_t len) { return nmzci_fmt_duration(seconds, buf, len); }
 long long nmzc_parse_duration(const char *s) { return nmzci_parse_duration(s); }
 
-void nmzc_client_config_path(nmzc_ctx *ctx, char *out, size_t n) {
+char *nmzc_client_config_path(nmzc_ctx *ctx) {
     NMZC_ENTER(ctx);
-    char *p = nmzci_config_path();
-    if (n) snprintf(out, n, "%s", p ? p : ""); /* (the caller's room) */
-    free(p);
+    char *p = nmzci_config_path(); /* (whole: it was cut to the caller's room) */
     NMZC_LEAVE();
+    return p;
 }
 
 /* ------------------------------------------------------------ the caller's password, failures */
 
 void nmzc_set_password(nmzc_ctx *ctx, const char *password) {
     if (!ctx) return;
+    if (ctx->lock) nmzci_lock_take(ctx->lock); /* (a call of another thread may be reading it) */
     if (ctx->password) { /* (wiped: it was typed) */
         volatile char *p = ctx->password;
         while (*p) *p++ = 0;
@@ -848,6 +1080,7 @@ void nmzc_set_password(nmzc_ctx *ctx, const char *password) {
         ctx->password = NULL;
     }
     if (password && *password) ctx->password = dup_str(password);
+    if (ctx->lock) nmzci_lock_give(ctx->lock);
 }
 
 const char *nmzci_given_password(void) { return CX->password ? CX->password : ""; }
@@ -868,13 +1101,15 @@ void nmzci_note_failure(int code, const char *name, const char *message, const c
     snprintf(f->name, sizeof f->name, "%s", name ? name : "");
     free(f->server_message);
     f->server_message = m; /* (without memory: none) */
-    snprintf(f->job, sizeof f->job, "%s", job ? job : "");
+    free(f->job);
+    f->job = job && *job ? dup_str(job) : NULL; /* (without memory: none) */
     f->retry_after_s = retry_after_s;
 }
 
 void nmzci_failure_clear(nmzc_ctx *c) {
     free(c->failure.message);
     free(c->failure.server_message);
+    free(c->failure.job);
     memset(&c->failure, 0, sizeof c->failure);
 }
 
@@ -889,19 +1124,6 @@ void nmzci_failure_message(nmzc_ctx *c, const char *message, size_t n) {
     c->failure.message = m ? m : dup_str("out of memory");
 }
 
-void nmzc_failure_get(const nmzc_ctx *ctx, nmzc_failure *f) {
-    memset(f, 0, sizeof *f);
-    f->message = f->server_message = "";
-    if (!ctx) return;
-    f->failed = ctx->failure.failed;
-    f->reached = ctx->failure.reached;
-    f->code = ctx->failure.code;
-    f->retry_after_s = ctx->failure.retry_after_s;
-    if (ctx->failure.message) f->message = ctx->failure.message;
-    if (ctx->failure.server_message) f->server_message = ctx->failure.server_message;
-    snprintf(f->name, sizeof f->name, "%s", ctx->failure.name);
-    snprintf(f->job, sizeof f->job, "%s", ctx->failure.job);
-}
 
 /* ------------------------------------------------------------ files on their way, a chat's turns */
 

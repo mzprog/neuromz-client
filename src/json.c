@@ -449,7 +449,7 @@ char *nmzci_json_run_object(const nmzci_state *st, int rc, int timings) {
             sb_str(&b, hp, strlen(hp));
         }
         sb_puts(&b, ", \"profile\": ");
-        if (st->remote.profile[0]) sb_str(&b, st->remote.profile, strlen(st->remote.profile));
+        if (NMZCI_S(st->remote.profile)[0]) sb_str(&b, st->remote.profile, strlen(st->remote.profile));
         else sb_puts(&b, "null");
         if (NMZCI_S(st->remote.project)[0]) {
             sb_puts(&b, ", \"project\": ");

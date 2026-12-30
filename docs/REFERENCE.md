@@ -68,11 +68,11 @@ wrong, 130 stopped while following a server's job (the job goes on).
 
 | | |
 |---|---|
-| `const char *nmzc_result(ctx)` | the last command's result, the JSON object of the program's `--json` step (`{"step": "train", "ok": true, ...}`, `error`, `notes`); in text mode too. Valid until the next command |
-| `const char *nmzc_result_text(ctx, stream)` | under `--json`/`--jsonl`, the last command's text, which is kept and not written |
-| `void nmzc_failure_get(ctx, &f)` | why the last command failed, in parts: `failed`, `message` (its first error, without `error: `), and when a server answered (`reached`) its `code`, `name`, `server_message`, the `job` it is about and `retry_after_s` (a locked login; an `int64_t` since round 5c, it was a `long`). `message` and `server_message` are whole texts of the context's (never NULL), valid until its next command |
+| `char *nmzc_result(ctx)` | the last command's result, the JSON object of the program's `--json` step (`{"step": "train", "ok": true, ...}`, `error`, `notes`); in text mode too. Malloc'd, the caller's to free (since round 5d: it was the context's text, valid until the next command); it waits for another thread's call |
+| `char *nmzc_result_text(ctx, stream)` | under `--json`/`--jsonl`, the last command's text, which is kept and not written; malloc'd, as `nmzc_result`'s |
+| `void nmzc_failure_get(ctx, &f)` | why the last command failed, in parts: `failed`, `message` (its first error, without `error: `), and when a server answered (`reached`) its `code`, `name`, `server_message`, the `job` it is about and `retry_after_s` (a locked login; an `int64_t` since round 5c, it was a `long`). `message`, `server_message` and `job` are whole (never NULL) and the caller's copies since round 5d: `nmzc_failure_free(&f)` frees them (they were the context's, valid until its next command; `job` was `job[32]`). It does not wait for another thread's call: then the failure of the last call that ended |
 | `char *nmzc_run_json(ctx, rc)` | the run's whole object so far, as `--json` writes it at the end (malloc'd) |
-| `void nmzc_session_get(ctx, &s)` | the session: `remote`, `host`, `port`, `model` (on the server), `file`, `has_model`, `unsaved` (local), `json`, `interactive`, `echo`, `marker`, `quit`, `server_line` |
+| `void nmzc_session_get(ctx, &s)` | the session: `remote`, `host`, `port`, `model` (on the server), `file`, `has_model`, `unsaved` (local), `json`, `interactive`, `echo`, `marker`, `quit`, `server_line`; its texts are the caller's copies since round 5d: `nmzc_session_free(&s)` frees them |
 
 ## Events (`nmzc_event`)
 
@@ -114,7 +114,7 @@ a job waits for its turn.
 
 | | |
 |---|---|
-| `nmzc_client_config_path(ctx, out, n)` | the `client.conf` the context reads (`NEUROMZ_CLIENT_CONFIG` first) |
+| `char *nmzc_client_config_path(ctx)` | the `client.conf` the context reads (`NEUROMZ_CLIENT_CONFIG` first): malloc'd, whole (round 5d: it was written into the caller's buffer, cut to fit) |
 | `nmzc_glob(pattern, dirs, &list, &n)` | files a pattern matches, as FILE arguments are read (`dirs`: folders too) |
 | `nmzc_is_dir(path)` | 1 for a folder |
 | `nmzc_format_duration(s, buf, n)`, `nmzc_parse_duration(text)` | durations as the commands print and read them |
@@ -126,22 +126,30 @@ what went wrong in `nmzc_failure_get`, as a command says it, and writes nothing.
 
 | | |
 |---|---|
-| `nmzc_profile_read(ctx, name, &p, message, n, &line)` | a profile as `--profile NAME` reads it (NULL: the default), with its mistake and its line |
-| `nmzc_profile_read_text(ctx, path, text, name, ...)`, `nmzc_profile_password(ctx, &p, ...)` | the same of a text not yet saved; a profile's password, from where the commands take it |
-| `nmzc_conf_line_next(&l)` | `client.conf`'s next line, whole, as the commands read it: a key, a section, other, or a broken one with its problem; `nmzc_conf_line_free(&l)` for a reader that stops before the end |
+| `nmzc_profile_read(ctx, name, &p, &message, &line)` | a profile as `--profile NAME` reads it (NULL: the default), with its mistake (`*message`, malloc'd) and its line (`int64_t`); its texts are whole and malloc'd (`nmzc_profile_free`). Round 5d: the profile's fields were fixed arrays (a profile with a longer text could not be used), `message` a buffer |
+| `nmzc_profile_read_text(ctx, path, text, name, ...)`, `nmzc_profile_password(ctx, &p, &message)`, `nmzc_profile_free(&p)` | the same of a text not yet saved; a profile's password, whole, from where the commands take it; its texts freed |
+| `nmzc_conf_line_next(&l)` | `client.conf`'s next line, whole, as the commands read it: a key, a section, other, or a broken one with its problem; `nmzc_conf_line_free(&l)` for a reader that stops before the end. Round 5d: `l.profile` (the profile's name, whole) replaces `section[64]`, and the line is always in the reader's memory (`line[1024]` is gone) |
 | `nmzc_ask(ctx, request, n, &answer)` | a request on the session's connection (connected, greeted and signed in as a command is); 1 = the server refused it (`nmzc_failure`'s `code` and `server_message`, its own words) |
 | `nmzc_ask_download(ctx, request, n, &head, write, user)` | the same of a download: `*head` (the first map) is there before the first `write`; free it, also after a failure |
-| `nmzc_has(ctx, capability)`, `nmzc_disconnect(ctx)`, `nmzc_link_get(ctx, &l)` | a capability of the server (-1: it cannot be reached, and since round 5c `nmzc_failure_get` says why); the connection closed (the next request makes it anew); the connection's state. A server with `no-fixed-limits` (2.3 from round 5c) takes names, tags and counts of any length and number; to one without it a program's own requests keep to the protocol's old limits (names of 64 characters, a label of 24, 4 tags of 24, 64 validations, 16 import files), as the commands do |
+| `nmzc_has(ctx, capability)`, `nmzc_disconnect(ctx)`, `nmzc_link_get(ctx, &l)` and `nmzc_link_free(&l)` (its texts: the caller's copies, since round 5d) | a capability of the server (-1: it cannot be reached, and since round 5c `nmzc_failure_get` says why); the connection closed (the next request makes it anew); the connection's state. A server with `no-fixed-limits` (2.3 from round 5c) takes names, tags and counts of any length and number; to one without it a program's own requests keep to the protocol's old limits (names of 64 characters, a label of 24, 4 tags of 24, 64 validations, 16 import files), as the commands do |
 | `nmzc_size_fits(ctx, what, v)` | before a request of `nmzc_ask` that carries a size of data (a dimension, a count of rows or elements, an index): 1 = it may go (within 32 bits, or the server reads sizes whole: `wide-sizes`); 0 = not to this server, and `nmzc_failure` says why as a command would (`payload_too_large`, the protocol's message, `what` naming the size); -1 = no server. Within 32 bits it is 1 without connecting (2.3.0) |
-| `nmzc_plan(ctx, project, model, batch_in, batch, n, &jobs)` | the jobs of a model's plan, as `train` and `jobs` choose it (NULL project: the session's), in the plan's order |
+| `nmzc_plan(ctx, project, model, batch_in, &batch, &jobs)` (round 5d: `*batch` malloc'd, whole; it was a buffer of n bytes) | the jobs of a model's plan, as `train` and `jobs` choose it (NULL project: the session's), in the plan's order |
 | `nmzc_queue_order(jobs, n)` | jobs in the queue's order, as `jobs queue` sorts them (an `order` that is NaN counts as 0) |
-| `nmzc_preset_list`, `nmzc_preset_args`, `nmzc_preset_save`, `nmzc_preset_delete`, `nmzc_preset_restore`, `nmzc_shipped_preset` | the presets, as the `preset` command keeps them (the shipped ones written first); `nmzc_preset_args`'s -1 (no such preset, not a preset name) is in `nmzc_failure_get` since round 5c |
-| `nmzc_devices_get(ctx, &d)` | what `show device --full` tells, with the context's own settings |
+| `nmzc_preset_list`, `nmzc_preset_args`, `nmzc_preset_save`, `nmzc_preset_delete`, `nmzc_preset_restore`, `nmzc_shipped_preset` | the presets, as the `preset` command keeps them (the shipped ones written first); `nmzc_preset_args`'s -1 (no such preset, not a preset name) is in `nmzc_failure_get` since round 5c. Round 5d: a preset's `name` and `summary` are whole and malloc'd (`nmzc_preset_list_free`), `nmzc_preset_args` gives the summary as `char **` (malloc'd), and a preset's name is of any length (it was at most 64 characters) |
+| `nmzc_devices_get(ctx, &d)` | what `show device --full` tells, with the context's own settings (its texts whole and the library's, readable to the program's end, since 2.3.0) |
 
 The commands that read a server's list (`projects list`, `jobs queue`, `status`, `jobs wait`, `batch list`,
 `show progress-status`, `user list`) read every page it sends, with no cap.
 
 ## Threads
 
-One context per thread; a context is never used by two threads at once. Callbacks run on the thread
-that called into the context. `nmzc_request_stop` may come from anywhere.
+Two threads may call into one context (round 5d: NeuroMZ Lab does): a call waits while another
+thread's call runs in it, so calls into a context run one at a time. `nmzc_link_get` and
+`nmzc_session_get` do not wait: while another thread's call runs they give the connection and the
+session as the last call left them, and `nmzc_failure_get` the failure of the last call that ended.
+What these three and `nmzc_result`/`nmzc_result_text` give is the caller's own copy, made under the
+context's lock (`nmzc_link_free`, `nmzc_session_free`, `nmzc_failure_free`, `free`), so nothing of the
+context's is read after the lock is given back, and nothing piles up in a context kept for a whole run.
+Callbacks run on the thread that called into the context, and may call into it again.
+`nmzc_request_stop` may come from anywhere. (Before round 5d these read the context without its lock,
+and could read texts another thread's request was freeing.)

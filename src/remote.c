@@ -52,7 +52,7 @@
 /* ------------------------------------------------------------ commands */
 
 static void gpu_driver_arg(nmzci_state *st, nmzp_mw *w) {
-    if (st->remote.gpu_driver[0]) { /* --gpu-driver / gpu_driver: a server with gpu-driver takes it */
+    if (NMZCI_S(st->remote.gpu_driver)[0]) { /* --gpu-driver / gpu_driver: a server with gpu-driver takes it */
         nmzp_client *c = nmzci_remote_client(st);
         if (c && nmzp_client_has(c, "gpu-driver")) nmzp_mw_kstr(w, "gpu_driver", st->remote.gpu_driver);
         else if (!CX->gpu_driver_noted++)
@@ -95,8 +95,8 @@ static int r_new(nmzci_state *st, int argc, char **argv) {
     req r;
     reply rp;
     const char *ds = NULL;
-    char own[80] = ""; /* (own: a name the client makes, of at most 64 characters, as before) */
-    const char *name = own;    /* --name's whole, or own */
+    char *own = NULL;  /* (a name the client makes: whole, malloc'd; it was own[80], cut at 64 characters) */
+    const char *name = ""; /* --name's whole, or own */
     int i, rc = 1, overwrite = 0, named = 0;
     for (i = 1; i < argc; i++)
         if (!strcmp(argv[i], "--diffusion") && nmzci_need_cap(st, "diffusion", "new --diffusion")) return 1;
@@ -123,9 +123,12 @@ static int r_new(nmzci_state *st, int argc, char **argv) {
     }
     nmzp_mw_end_arr(&r.w);
     if (!name[0]) {
+        if (!(own = st->output ? nmzci_name_from_file(st, st->output) : malloc(32))) {
+            nmzci_fail("out of memory%s", "");
+            goto out;
+        }
+        if (!st->output) nmzci_random_name(own, 32, "model");
         name = own;
-        if (st->output) nmzci_name_from_file(st->output, own, sizeof own);
-        else nmzci_random_name(own, sizeof own, "model");
     }
     if (!nmzp_name_valid(name)) {
         nmzci_fail("'%s' is not a valid model name (letters, digits, . _ -)", name);
@@ -135,7 +138,7 @@ static int r_new(nmzci_state *st, int argc, char **argv) {
     nmzp_mw_kstr(&r.w, "name", name);
     if (overwrite) nmzp_mw_kbool(&r.w, "overwrite", 1);
     if (named) nmzp_mw_kstr(&r.w, "save", "server"); /* a model with a name is the server's from the start */
-    else if (st->remote.save[0]) nmzp_mw_kstr(&r.w, "save", st->remote.save);
+    else if (st->remote.save) nmzp_mw_kstr(&r.w, "save", st->remote.save);
     if (nmzci_remote_call(st, &r, &rp) == 0) {
         const nmzp_val *ex = nmzp_get(rp.v, "explanation"), *m = nmzp_get(rp.v, "model");
         size_t k;
@@ -156,9 +159,11 @@ static int r_new(nmzci_state *st, int argc, char **argv) {
         rc = nmzci_server_error(st, &rp);
     }
     nmzci_reply_free(&rp);
+    free(own);
     return rc;
 out:
     nmzp_buf_free(&r.b);
+    free(own);
     return rc;
 }
 
@@ -175,13 +180,21 @@ static void keep_info(nmzci_state *st, reply *rp) {
 
 /* load FILE uploads it as the model named after it; a server that holds that exact content under that name
  * already (its upload_sha256, capability model-dedupe) keeps it: no upload, no new version */
+static int load_file_as(nmzci_state *st, const char *file, const char *name, char *hex);
 static int r_load_file(nmzci_state *st, const char *file) {
-    char name[80], hex[65];
+    char *name, hex[65];
+    int rc;
+    if (!(name = nmzci_name_from_file(st, file))) return nmzci_fail("out of memory%s", ""); /* (whole: it was name[80]) */
+    rc = load_file_as(st, file, name, hex);
+    free(name);
+    return rc;
+}
+
+static int load_file_as(nmzci_state *st, const char *file, const char *name, char *hex) {
     req r;
     reply rp;
     long long version = 0;
     nmzp_client *c;
-    nmzci_name_from_file(file, name, sizeof name);
     if (nmzci_remote_file_sha256(file, hex)) return nmzci_fail_file(NULL, file);
     if (nmzci_fetch_caps(st)) return 1;
     c = nmzci_remote_client(st);
@@ -217,7 +230,7 @@ static int r_load_file(nmzci_state *st, const char *file) {
         if (!in) return nmzci_fail_file(NULL, file);
         begin(&r, "models.upload");
         nmzp_mw_kstr(&r.w, "name", name);
-        nmzp_mw_kstr(&r.w, "save", st->remote.save[0] ? st->remote.save : "server");
+        nmzp_mw_kstr(&r.w, "save", st->remote.save ? st->remote.save : "server");
         nmzp_mw_kbool(&r.w, "overwrite", 1);
         nmzci_transfer_begin(NMZC_TRANSFER_SENDING, file, n, 0);
         nmzci_upload_file(st, &r, in, n, &rp);
@@ -453,6 +466,10 @@ void nmzci_follow_free(follow *s) {
     free(s->err_msg);
     s->err_msg = NULL;
     nmzci_out_metrics_free(&s->kept);
+    free(s->out);
+    free(s->model);
+    free(s->dataset);
+    s->out = s->model = s->dataset = NULL;
     free(s->ev_auc);
     s->ev_auc = s->ev_acc = NULL;
     s->ev_cap = 0;
@@ -471,15 +488,15 @@ static int on_event(void *user, const char *event, long long seq, const nmzp_val
         const nmzp_val *res = nmzp_get(j, "result"), *err = nmzp_get(j, "error");
         tell_job_state(s->job, j);
         snprintf(s->state, sizeof s->state, "%s", nmzp_get_str(j, "state") ? nmzp_get_str(j, "state") : "?");
-        snprintf(s->out, sizeof s->out, "%s", nmzp_get_str(j, "output_model") ? nmzp_get_str(j, "output_model") : "");
+        (void)nmzci_set_str(&s->out, nmzp_get_str(j, "output_model")); /* (whole; without memory: none) */
         snprintf(s->err_name, sizeof s->err_name, "%s", nmzp_get_str(err, "name") ? nmzp_get_str(err, "name") : "");
         if (nmzci_set_str(&s->err_msg, nmzp_get_str(err, "message"))) { /* (without memory: none) */
             free(s->err_msg);
             s->err_msg = NULL;
         }
         snprintf(s->type, sizeof s->type, "%s", nmzp_get_str(j, "type") ? nmzp_get_str(j, "type") : "train");
-        snprintf(s->model, sizeof s->model, "%s", nmzp_get_str(j, "model") ? nmzp_get_str(j, "model") : "?");
-        snprintf(s->dataset, sizeof s->dataset, "%s", nmzp_get_str(j, "dataset") ? nmzp_get_str(j, "dataset") : "?");
+        (void)nmzci_set_str(&s->model, nmzp_get_str(j, "model") ? nmzp_get_str(j, "model") : "?");
+        (void)nmzci_set_str(&s->dataset, nmzp_get_str(j, "dataset") ? nmzp_get_str(j, "dataset") : "?");
         if (!s->max_epochs) {
             long long me = 0;
             if (nmzp_get_int(nmzp_get(j, "progress"), "epochs", &me)) s->max_epochs = (int)me;
@@ -734,7 +751,7 @@ void nmzci_remote_show_heading(nmzci_state *st) {
         const nmzp_val *it;
         size_t i;
         begin(&r, "models.list");
-        nmzp_mw_kint(&r.w, "limit", 1000);
+        nmzp_mw_kint(&r.w, "limit", nmzci_page_size(st)); /* (client.conf's page_size, 1000: it was fixed) */
         if (cursor) nmzp_mw_kstr(&r.w, "cursor", cursor);
         if (nmzci_remote_call(st, &r, &rp)) {
             nmzci_reply_free(&rp);
@@ -983,7 +1000,7 @@ static int print_detached(nmzci_state *st, const char *jid, const char *what, in
     char *state = NULL, *why = NULL, *err = NULL; /* (the server's words, whole; state NULL: "queued") */
     double t0 = nmzci_now();
     nmzci_prog line;
-    snprintf(st->remote.last_job, sizeof st->remote.last_job, "%s", jid); /* for train --stages */
+    nmzci_set_str(&st->remote.last_job, jid); /* for train --stages (without memory: none, and the stages say so) */
     nmzci_prog_init(&line, 0, 1, 0, 0, 0);
     detach_begin(st, jid);
     for (;;) {
@@ -1100,13 +1117,14 @@ static int follow_job(nmzci_state *st, const char *jid, follow *s) {
 }
 
 /* jobs.predict: every row's predictions as a job, the rows downloaded into path ("-" = stdout) */
+static int predict_job_rest(nmzci_state *st, const char *jid, int with_targets, const char *path, follow *s);
+
 int nmzci_predict_job(nmzci_state *st, const char *ds, const nmzci_data_opts *d, int with_targets, int64_t limit,
                        const char *path, follow *s) {
     req r;
     reply rp;
-    char jid[32] = "";
-    nmzp_buf data;
-    FILE *f;
+    char *jid; /* (the server's id, whole: it was jid[32]) */
+    int done;
     memset(s, 0, sizeof *s); /* (the caller frees it, whatever happens) */
     if (nmzci_need_cap(st, "predict-jobs", with_targets ? "test --out" : "predict --data")) return 1;
     begin(&r, "jobs.predict");
@@ -1127,9 +1145,21 @@ int nmzci_predict_job(nmzci_state *st, const char *ds, const nmzci_data_opts *d,
         nmzci_reply_free(&rp);
         return rc;
     }
-    snprintf(jid, sizeof jid, "%s", nmzp_get_str(rp.v, "id") ? nmzp_get_str(rp.v, "id") : "");
-    tell_job_state(jid, rp.v); /* (the first: a subscription tells only what changes) */
+    jid = nmzci_strdup(nmzp_get_str(rp.v, "id") ? nmzp_get_str(rp.v, "id") : "");
+    if (jid) tell_job_state(jid, rp.v); /* (the first: a subscription tells only what changes) */
     nmzci_reply_free(&rp);
+    if (!jid) return nmzci_fail("out of memory%s", "");
+    done = predict_job_rest(st, jid, with_targets, path, s);
+    s->job = NULL; /* (it was jid's) */
+    free(jid);
+    return done;
+}
+
+static int predict_job_rest(nmzci_state *st, const char *jid, int with_targets, const char *path, follow *s) {
+    req r;
+    reply rp;
+    nmzp_buf data;
+    FILE *f;
     s->quiet = 1;
     s->loss = s->acc = s->vloss = NAN;
     if (st->remote.detach) {
@@ -1236,10 +1266,14 @@ static void train_sizes(nmzci_state *st, req *r, int argc, char **argv, int i) {
     nmz_train_opts o = nmz_train_defaults();
     unsigned mask = 0;
     int j = i;
-    if (nmz_train_option(argc, argv, &j, &o, &mask) <= 0) return; /* (not one; a wrong value: the server says so) */
+    if (nmz_train_option(argc, argv, &j, &o, &mask) <= 0) { /* (not one; a wrong value: the server says so) */
+        nmz_train_opts_free(&o);
+        return;
+    }
     nmzci_req_size(st, r, argv[i], o.batch_size); /* (the defaults are small: only the option's own value counts) */
     nmzci_req_size(st, r, argv[i], o.seq_len);
     nmzci_req_size(st, r, argv[i], o.warmup_steps);
+    nmz_train_opts_free(&o); /* (a --lr-steps's lists: the options own them since the library's 2.3.0) */
 }
 
 static int r_train(nmzci_state *st, int argc, char **argv) {
@@ -1248,7 +1282,7 @@ static int r_train(nmzci_state *st, int argc, char **argv) {
                                * at most 64, PROTOCOL §12.4 validations) */
     int n_vals = 0;
     const char *ds = NULL, **vds = NULL, *nfds = NULL, **names = NULL; /* (the context's: whole) */
-    char jid[32] = "", **specs = NULL, **files = NULL;
+    char *jid = NULL, **specs = NULL, **files = NULL; /* (jid: the server's id, whole: it was jid[32]) */
     int64_t limit = 0;
     int64_t every = 0;
     long long seed = -1;
@@ -1367,7 +1401,7 @@ static int r_train(nmzci_state *st, int argc, char **argv) {
     plans = !need_cap_quiet(st, "train-plans");
     split = plans && !no_split && limit <= 0; /* (--limit: the first rows, not cut) */
     if (stages && !plans) { /* an older server: one job per file, in order, queued behind each other; then followed */
-        char **av = NULL, (*ids)[32] = NULL, *stage = NULL;
+        char **av = NULL, **ids = NULL, *stage = NULL; /* ids: the stages' jobs, whole (they were ids[][32]) */
         int n = 0, j, ok = 1, detach = st->remote.detach, na;
         if (nmzci_expand_files(n_specs, specs, &files, &n_files)) goto fail;
         if (n_files < 2) { /* (any number: 64 at most before) */
@@ -1429,10 +1463,14 @@ static int r_train(nmzci_state *st, int argc, char **argv) {
                 av[na++] = "--label";
                 av[na++] = stage;
             }
-            st->remote.last_job[0] = '\0';
+            free(st->remote.last_job);
+            st->remote.last_job = NULL;
             st->remote.stage_unsaid = !(detach && k == n_files - 1); /* (detached: the last one is said, as a plan's) */
-            if (r_train(st, na, av) || !st->remote.last_job[0]) ok = 0;
-            else snprintf(ids[n++], sizeof ids[0], "%s", st->remote.last_job);
+            if (r_train(st, na, av) || !NMZCI_S(st->remote.last_job)[0]) ok = 0;
+            else { /* (taken over) */
+                ids[n++] = st->remote.last_job;
+                st->remote.last_job = NULL;
+            }
             st->remote.stage_unsaid = 0;
         }
         st->remote.detach = detach;
@@ -1445,6 +1483,7 @@ static int r_train(nmzci_state *st, int argc, char **argv) {
         if (!ok || detach) {
             if (!ok && n) nmzci_eprintf("(the stages before it were submitted: `status %s` shows them)\n", NMZCI_S(st->remote.model));
             rc = !ok;
+            for (j = 0; j < n; j++) free(ids[j]);
             free(ids);
             goto out;
         }
@@ -1454,6 +1493,7 @@ static int r_train(nmzci_state *st, int argc, char **argv) {
             rc = !pids ? nmzci_fail("out of memory%s", "") : nmzci_remote_jobs_wait(st, n, pids, 0) ? 1 : 0; /* (`jobs` is the ids already) */
             free(pids);
         }
+        for (j = 0; j < n; j++) free(ids[j]);
         free(ids);
         goto out;
     }
@@ -1587,7 +1627,7 @@ static int r_train(nmzci_state *st, int argc, char **argv) {
         nmzp_mw_end_arr(&r.w);
     }
     if (device) nmzp_mw_kstr(&r.w, "device", device);
-    if (st->remote.save[0]) nmzp_mw_kstr(&r.w, "save", st->remote.save);
+    if (st->remote.save) nmzp_mw_kstr(&r.w, "save", st->remote.save);
     if (limit > 0) {
         nmzci_req_size(st, &r, "--limit", limit);
         nmzp_mw_kint(&r.w, "limit", limit);
@@ -1626,13 +1666,16 @@ static int r_train(nmzci_state *st, int argc, char **argv) {
             free(pids);
             goto out;
         }
-        snprintf(jid, sizeof jid, "%s",
-                 n == 1 && nmzp_get_str(nmzp_at(jv, 0), "id") ? nmzp_get_str(nmzp_at(jv, 0), "id") : "");
+        jid = nmzci_strdup(n == 1 && nmzp_get_str(nmzp_at(jv, 0), "id") ? nmzp_get_str(nmzp_at(jv, 0), "id") : "");
     } else {
-        snprintf(jid, sizeof jid, "%s", nmzp_get_str(rp.v, "id") ? nmzp_get_str(rp.v, "id") : "");
-        tell_job_state(jid, rp.v); /* (the first: a subscription tells only what changes) */
+        jid = nmzci_strdup(nmzp_get_str(rp.v, "id") ? nmzp_get_str(rp.v, "id") : "");
+        if (jid) tell_job_state(jid, rp.v); /* (the first: a subscription tells only what changes) */
     }
     nmzci_reply_free(&rp);
+    if (!jid) {
+        nmzci_fail("out of memory%s", "");
+        goto out;
+    }
     if (as) { /* the copy is the current model from now on: it is the one trained */
         if (!nmzci_json_enabled()) nmzci_printf("Model %s: a copy of %s, trained by job %s\n", as, NMZCI_S(st->remote.model), jid);
         (void)nmzci_set_str(&st->remote.model, as);
@@ -1759,6 +1802,7 @@ out:
     free(specs);
     free((void *)vals);
     free((void *)vds);
+    free(jid);
     return rc;
 }
 
@@ -2094,8 +2138,11 @@ static int train_args(nmzci_state *st, req *rq, int argc, char **argv, int *n_ou
         int j = i, r = nmz_train_option(argc, argv, &j, &o, &mask), k;
         if (r < 0) {
             nmzp_mw_end_arr(w);
-            return nmzci_fail("%s", nmz_last_error());
+            nmzci_fail("%s", nmz_last_error());
+            nmz_train_opts_free(&o);
+            return 1;
         }
+        nmz_train_opts_free(&o); /* (only whether it is one counts here: its lists are given back at once) */
         if (r == 0) continue;
         train_sizes(st, rq, argc, argv, i);
         for (k = i; k <= j; k++) nmzp_mw_str(w, argv[k]);
@@ -2461,8 +2508,8 @@ static int r_import(nmzci_state *st, int argc, char **argv) {
 
 static int r_import_files(nmzci_state *st, const char *path, const char *named, int overwrite, nmz_import_file *fl, int nf,
                           const char *rel) {
-    char own[80], (*hexes)[65] = NULL; /* (own: a name the client makes, at most 64 characters) */
-    const char *name = named ? named : own; /* (--name: whole) */
+    char *own = NULL, (*hexes)[65] = NULL; /* (own: a name the client makes, whole: it was own[80], cut at 64) */
+    const char *name = named; /* (--name: whole) */
     long long *sizes = NULL, total = 0;
     req r;
     reply rp;
@@ -2490,12 +2537,18 @@ static int r_import_files(nmzci_state *st, const char *path, const char *named, 
         }
         while ((n = strlen(base)) > 1 && (base[n - 1] == '/' || base[n - 1] == '\\')) base[n - 1] = '\0';
         if (!nmzci_is_dir(path) && (dot = strrchr(base, '.')) != NULL && !strchr(dot, '/') && !strchr(dot, '\\')) *dot = '\0';
-        nmzci_name_from_file(base, own, sizeof own);
+        own = nmzci_name_from_file(st, base);
         free(base);
+        if (!own) {
+            free(fl);
+            return nmzci_fail("out of memory%s", "");
+        }
+        name = own;
     }
     if (!(hexes = calloc((size_t)(nf > 0 ? nf : 1), sizeof *hexes)) || !(sizes = calloc((size_t)(nf > 0 ? nf : 1), sizeof *sizes))) {
         free(hexes);
         free(fl);
+        free(own);
         return nmzci_fail("out of memory%s", "");
     }
     if (!overwrite) { /* a name in use: said before anything is sent */
@@ -2517,7 +2570,7 @@ static int r_import_files(nmzci_state *st, const char *path, const char *named, 
     nmzp_mw_kstr(&r.w, "name", name);
     nmzp_mw_kstr(&r.w, "import", rel);
     if (overwrite) nmzp_mw_kbool(&r.w, "overwrite", 1);
-    if (st->remote.save[0]) nmzp_mw_kstr(&r.w, "save", st->remote.save);
+    if (st->remote.save) nmzp_mw_kstr(&r.w, "save", st->remote.save);
     nmzp_mw_key(&r.w, "files");
     nmzp_mw_arr(&r.w);
     for (i = 0; i < nf; i++) {
@@ -2561,6 +2614,7 @@ done:
     free(fl);
     free(hexes);
     free(sizes);
+    free(own);
     return rc;
 }
 
@@ -2569,7 +2623,6 @@ done:
 int nmzci_remote_chat_open(nmzci_state *st, char **sid) {
     req r;
     reply rp;
-    char dev[16];
     int rc;
     if (!nmzci_need_model(st) || nmzci_need_cap(st, "chat", "chat")) return 1;
     begin(&r, "chat.open");
@@ -2581,10 +2634,11 @@ int nmzci_remote_chat_open(nmzci_state *st, char **sid) {
         return rc;
     }
     *sid = nmzp_get_str(rp.v, "session") && *nmzp_get_str(rp.v, "session") ? nmzci_strdup(nmzp_get_str(rp.v, "session")) : NULL;
-    snprintf(dev, sizeof dev, "%s", nmzp_get_str(rp.v, "device") ? nmzp_get_str(rp.v, "device") : "?");
+    if (*sid) /* (the server's device whole: it was cut at 15 bytes) */
+        nmzci_timing("chat: session %s on the server, device %s", *sid,
+                     nmzp_get_str(rp.v, "device") ? nmzp_get_str(rp.v, "device") : "?");
     nmzci_reply_free(&rp);
     if (!*sid) return nmzci_fail("chat: %s gave no session", nmzci_remote_where(st));
-    nmzci_timing("chat: session %s on the server, device %s", *sid, dev);
     return 0;
 }
 
@@ -2900,7 +2954,7 @@ static int r_importance(nmzci_state *st, int argc, char **argv) {
     long long seed = -1;
     int64_t limit = 0, sample = 0;
     const char *ds = NULL;
-    char jid[32] = "", *gbuf = NULL;
+    char *jid = NULL, *gbuf = NULL; /* (jid: the server's id, whole: it was jid[32]) */
     int i, rc = 1;
     req r;
     reply rp;
@@ -2967,8 +3021,12 @@ static int r_importance(nmzci_state *st, int argc, char **argv) {
         nmzci_reply_free(&rp);
         goto out;
     }
-    snprintf(jid, sizeof jid, "%s", nmzp_get_str(rp.v, "id") ? nmzp_get_str(rp.v, "id") : "");
+    jid = nmzci_strdup(nmzp_get_str(rp.v, "id") ? nmzp_get_str(rp.v, "id") : "");
     nmzci_reply_free(&rp);
+    if (!jid) {
+        nmzci_fail("out of memory%s", "");
+        goto out;
+    }
     if (st->remote.detach) {
         rc = print_detached(st, jid, "importance", 0);
         goto out;
@@ -2985,6 +3043,7 @@ out:
     nmzp_val_free(res);
     nmzci_follow_free(&s);
     free(gbuf);
+    free(jid);
     return rc;
 }
 
@@ -3059,14 +3118,20 @@ static int wait_model(nmzci_state *st, const char *model) {
     int m = 0, i, bad = 0;
     double sum = 0;
     int nsum = 0;
-    char batch[64] = "";
+    char *batch = NULL; /* (whole: it was batch[64]) */
     int waits = 0;
-    if (nmzci_plan_find(st, model, "", batch, sizeof batch, &it, &rp)) { /* (remote_ask.c: as a program finds it) */
+    if (nmzci_plan_find(st, model, "", &batch, &it, &rp)) { /* (remote_ask.c: as a program finds it) */
         int rc = nmzci_server_error(st, &rp);
         nmzci_reply_free(&rp);
+        free(batch);
         return rc;
     }
+    if (!batch && !(batch = nmzci_strdup(""))) {
+        nmzp_val_free(it);
+        return nmzci_fail("out of memory%s", NULL);
+    }
     if (!it->n) {
+        free(batch);
         nmzp_val_free(it);
         nmzci_printf("Model %s on %s: no job running or waiting\n", model, nmzci_remote_where(st));
         return 0;
@@ -3074,6 +3139,7 @@ static int wait_model(nmzci_state *st, const char *model) {
     sj = calloc(it->n, sizeof *sj);
     if (!sj) {
         nmzp_val_free(it);
+        free(batch);
         return nmzci_fail("out of memory%s", NULL);
     }
     for (i = 0; i < (int)it->n; i++) {
@@ -3140,6 +3206,7 @@ static int wait_model(nmzci_state *st, const char *model) {
         if (detached_by_stop()) {
             detach_end(st); /* (the wait's) */
             free(sj);
+            free(batch);
             return 130;
         }
         {
@@ -3154,6 +3221,7 @@ static int wait_model(nmzci_state *st, const char *model) {
     if (waits) detach_end(st);
     nmzci_json_end_arr();
     free(sj);
+    free(batch);
     return bad;
 }
 
@@ -3204,7 +3272,7 @@ int nmzci_remote_jobs_wait(nmzci_state *st, int n, char **ids, int count) {
         if (!strcmp(s.type, "train")) { /* the job, then train's own one-line summary */
             nmzci_train_end te;
             if (!s.has_early) s.early = s.best > 0 && s.best < s.epochs && s.max_epochs > 0 && s.epochs < s.max_epochs;
-            nmzci_printf("Job %s (train of %s on %s): ", ids[k], s.model, s.dataset);
+            nmzci_printf("Job %s (train of %s on %s): ", ids[k], NMZCI_S(s.model), NMZCI_S(s.dataset));
             memset(&te, 0, sizeof te);
             te.converged = s.converged;
             te.early = s.early;
@@ -3222,11 +3290,12 @@ int nmzci_remote_jobs_wait(nmzci_state *st, int n, char **ids, int count) {
             te.secs = s.secs >= 0 ? s.secs : nmzci_now() - s.t0;
             te.where = nmzci_remote_on(st, NULL);
             nmzci_print_train_summary(&te);
-            if (s.out[0]) nmzci_printf("  trained model: %s\n", s.out);
+            if (NMZCI_S(s.out)[0]) nmzci_printf("  trained model: %s\n", s.out);
             ok++;
         } else if (!strcmp(s.type, "predict")) {
             long long rows = 0;
-            nmzci_printf("Job %s (%s of %s on %s) succeeded%s:\n  ", ids[k], s.type, s.model, s.dataset, nmzci_remote_on(st, NULL));
+            nmzci_printf("Job %s (%s of %s on %s) succeeded%s:\n  ", ids[k], s.type, NMZCI_S(s.model), NMZCI_S(s.dataset),
+                         nmzci_remote_on(st, NULL));
             double loss = NAN, acc = NAN;
             nmzp_get_int(res, "rows", &rows);
             nmzci_printf("%lld row%s predicted; `jobs output %s --out FILE.csv` fetches %s", rows, CLI_S(rows), ids[k], rows == 1 ? "it" : "them");
@@ -3240,10 +3309,10 @@ int nmzci_remote_jobs_wait(nmzci_state *st, int n, char **ids, int count) {
         } else {
             nmz_importance imp;
             int cut = !strcmp(s.state, "cancelled");
-            nmzci_printf("Job %s (%s of %s on %s) %s%s:\n  ", ids[k], s.type, s.model, s.dataset,
+            nmzci_printf("Job %s (%s of %s on %s) %s%s:\n  ", ids[k], s.type, NMZCI_S(s.model), NMZCI_S(s.dataset),
                    cut ? "cancelled, with the groups it finished" : "succeeded", nmzci_remote_on(st, NULL));
             if (!importance_decode(res, &imp)) {
-                nmzci_print_importance(&imp, s.dataset);
+                nmzci_print_importance(&imp, NMZCI_S(s.dataset));
                 ok += !cut;
             }
             importance_clear(&imp);

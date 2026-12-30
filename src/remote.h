@@ -44,12 +44,15 @@ int nmzci_req_size(nmzci_state *st, req *r, const char *what, long long v);
 #define NMZCI_OLD_TAG_MAX 24      /* ... and each tag's characters */
 #define NMZCI_OLD_VALIDATIONS 64  /* a job's validation datasets */
 #define NMZCI_OLD_IMPORT_FILES 16 /* the files of one models.import */
+#define NMZCI_OLD_PAGE_MAX 1000   /* a list's page (§7.5) */
 /* What a request carries, against such a limit (what: "--tag 'night'", value: its count or length, old: the limit,
  * limit: the limit in words, "a tag of at most 24 characters"): 0 = it may go (within it, the server has
  * no-fixed-limits, or there is no connection: the request says why); 1 = refused, and said as the server would
- * refuse it (bad_request), with the limit and that the server needs a newer NeuroMZ: nothing is sent. The
+ * refuse it (bad_request), with the limit and the capability the server lacks (no-fixed-limits): nothing is sent. The
  * connection is made first when it is not yet, to know the server. Locally there is no limit. */
 int nmzci_old_limit(nmzci_state *st, const char *what, long long value, long long old, const char *limit);
+/* client.conf's page_size, or 1000 toward a server without no-fixed-limits (its page is 1..1000) when it is larger */
+int64_t nmzci_page_size(nmzci_state *st);
 /* the same for a name (what: "the model name", "--as"; NAME@LABEL counts whole): nmzp_name_valid's characters are
  * the caller's to check */
 int nmzci_old_name(nmzci_state *st, const char *what, const char *name);
@@ -83,7 +86,8 @@ void nmzci_pages_free(nmzci_pages *p);
  * model's oldest job that has not ended, else its newest plan; its batch into batch ("": those jobs are in no plan,
  * and the model's jobs that have not ended are taken). *out: an array of the jobs, by stage (else the oldest first),
  * to free with nmzp_val_free. 0 = ok; 1 = *fail is why not */
-int nmzci_plan_find(nmzci_state *st, const char *model, const char *batch_in, char *batch, size_t bn, nmzp_val **out,
+int nmzci_plan_find(nmzci_state *st, const char *model, const char *batch_in, char **batch, nmzp_val **out, /* *batch:
+                    * malloc'd, whole, NULL or "" = none; the caller frees it */
                     reply *fail);
 /* waiting jobs in the order they start, as `jobs queue` shows them: by their "order" */
 void nmzci_queue_sort(const nmzp_val **jobs, size_t n);
@@ -103,7 +107,8 @@ int nmzci_remote_jobs_follow(nmzci_state *st, const char *id); /* jobs show ID -
 int nmzci_remote_show_storage(nmzci_state *st, int argc, char **argv); /* show storage */
 int nmzci_remote_jobs_output(nmzci_state *st, const char *id, const char *path);
 /* datasets upload FILE: the dataset's name into out */
-int nmzci_remote_put_data(nmzci_state *st, const char *file, const char *format, int images, char *out, size_t n);
+int nmzci_remote_put_data(nmzci_state *st, const char *file, const char *format, int images, const char **out); /* *out:
+                                                                                   * the dataset's name, kept in the context */
 
 /* cmd_server.c: users, projects, settings, tokens, jobs, datasets and models, the server.
  * *handled = 0 when argv is not one of them. */

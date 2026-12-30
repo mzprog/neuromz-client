@@ -129,12 +129,14 @@ void nmzci_prog_batch(nmzci_prog *p, int64_t epoch, int64_t batch, int64_t n_bat
     prog_draw(p, 0);
 }
 
-void nmzci_prog_phase(nmzci_prog *p, int64_t epoch, const char *what, long long done, long long total) {
+void nmzci_prog_phase(nmzci_prog *p, int64_t epoch, const char *what, int64_t done, int64_t total) {
     char was[sizeof p->phase];
     if (epoch < p->epoch) return;
     snprintf(was, sizeof was, "%s", p->phase);
     prog_at(p, epoch, 1); /* the epoch's mini-batches are done */
-    if (total > 0) snprintf(p->phase, sizeof p->phase, "%s %d%%", what, (int)(100 * done / total));
+    if (total > 0) /* (100 x done in 64 bits while it fits, else as a double) */
+        snprintf(p->phase, sizeof p->phase, "%s %d%%", what,
+                 (int)(done <= INT64_MAX / 100 ? 100 * done / total : (int64_t)(100.0 * (double)done / (double)total)));
     else snprintf(p->phase, sizeof p->phase, "%s", what);
     prog_draw(p, strncmp(was, p->phase, strlen(what)) != 0); /* a new phase: drawn at once */
 }
@@ -506,8 +508,11 @@ static int train_body(nmzci_state *st, int argc, char **argv) {
     memset(&po, 0, sizeof po);
     nmzci_data_defaults(&d);
     if (!need_net(st)) return 1;
-    o = *nmz_net_train_config(st->net);
-    if (!(specs = calloc((size_t)argc + 1, sizeof *specs))) return fail("out of memory%s", NULL);
+    if (nmz_train_opts_copy(&o, nmz_net_train_config(st->net)) != NMZ_OK) return lib_fail("train"); /* (its own steps) */
+    if (!(specs = calloc((size_t)argc + 1, sizeof *specs))) {
+        nmz_train_opts_free(&o);
+        return fail("out of memory%s", NULL);
+    }
     for (i = 1; i < argc; i++) {
         int r;
         if (nmzci_is_option(argv[i])) {
@@ -738,10 +743,11 @@ static int train_body(nmzci_state *st, int argc, char **argv) {
                CLI_S(vds->n_samples),
                n_files == 1 ? spec : "the files");
     if (verbose || nmzci_explain()) { /* --explain: what the run will do (the device, the schedule it follows) */
-        char value[16], why[320];
+        char value[16], *why;
         const char *tag;
-        nmzci_device_describe(st, value, sizeof value, &tag, why, sizeof why);
-        nmzci_printf("  device: %s %s %s\n", value, tag, why);
+        why = nmzci_device_describe(st, value, sizeof value, &tag);
+        nmzci_printf("  device: %s %s %s\n", value, tag, NMZCI_S(why));
+        free(why);
         if (strcmp(value, "cpu") && nmz_net_param_count(st->net) < 5000)
             nmzci_printf("  (a network this small usually trains faster on the CPU: every GPU operation costs a launch "
                    "that its arithmetic does not repay; --device cpu)\n");
@@ -854,6 +860,7 @@ out:
     free(val_what);
     free(pr.ckpt);
     nmzci_out_metrics_free(&pr.kept);
+    nmz_train_opts_free(&o); /* (a --lr-steps's lists: the options own them since the library's 2.3.0) */
     return rc;
 }
 

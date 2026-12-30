@@ -92,20 +92,21 @@ void nmzci_print_text_line(const char *line, long long params) {
 /* a model's summary as `new` prints it: a text model in one line, others in two */
 void nmzci_print_net_summary(nmz_net *net) {
     int k, n_l = nmz_net_layer_count(net);
-    char **descs = calloc((size_t)n_l + 1, sizeof *descs), train[512], *text;
+    char **descs = calloc((size_t)n_l + 1, sizeof *descs), *train, *text; /* (train whole: it was train[512]) */
     const char **types = calloc((size_t)n_l + 1, sizeof *types);
     for (k = 0; descs && types && k < n_l; k++) {
         descs[k] = nmzci_layer_text(nmz_net_layer(net, k)); /* (whole) */
         types[k] = nmz_layer_type(nmz_net_layer(net, k));
     }
-    nmz_train_describe(nmz_net_train_config(net), train, sizeof train); /* (the library's: it says no length) */
+    train = nmzci_train_text(nmz_net_train_config(net));
     if ((text = nmzci_net_text_line(net)) != NULL && text[0]) { /* a text model: one line, whole (1,002 blocks too) */
         nmzci_print_text_line(text, (long long)nmz_net_param_count(net));
         nmzci_json_int("params", (long long)nmz_net_param_count(net));
         nmzci_json_str("loss", nmz_loss_name(nmz_net_loss_kind(net)));
     } else if (descs && types)
         nmzci_print_new_summary((const char *const *)descs, types, n_l, (long long)nmz_net_param_count(net),
-                              nmz_loss_name(nmz_net_loss_kind(net)), train);
+                              nmz_loss_name(nmz_net_loss_kind(net)), train ? train : "");
+    free(train);
     for (k = 0; descs && k < n_l; k++) free(descs[k]);
     free(descs);
     free(types);
@@ -124,11 +125,17 @@ static int device_ready(void *user) {
 static void device_line(void *user) {
     new_ctx *c = (new_ctx *)user;
     if (!nmzci_explain()) return;
-    char dv[16], dwhy[320], line[1024];
+    char dv[16], *dwhy, *line;
     const char *dtag;
-    nmzci_device_describe(c->st, dv, sizeof dv, &dtag, dwhy, sizeof dwhy);
-    nmz_model_format(line, sizeof line, "device", dv, dtag, dwhy);
-    nmzci_printf("%s\n", line);
+    size_t room;
+    dwhy = nmzci_device_describe(c->st, dv, sizeof dv, &dtag);
+    room = strlen(dv) + strlen(dtag) + strlen(NMZCI_S(dwhy)) + 64; /* (the texts whole, and the columns: it was line[1024]) */
+    if ((line = malloc(room)) != NULL) {
+        nmz_model_format(line, room, "device", dv, dtag, NMZCI_S(dwhy));
+        nmzci_printf("%s\n", line);
+    }
+    free(line);
+    free(dwhy);
 }
 
 /* -------------------------------------------------------------- presets
@@ -170,7 +177,8 @@ static char *presets_file(const char *name, const char *ext) {
 
 static int preset_name_ok(const char *s) {
     size_t i, n = strlen(s);
-    if (!n || n > 64 || s[0] == '.' || s[0] == '-') return 0;
+    if (!n || s[0] == '.' || s[0] == '-') return 0; /* (of any length since 2.0.0's round 5d: at most 64 before; the file
+                                                      * system's own limit on a file's name is the one there is) */
     for (i = 0; i < n; i++)
         if (!((s[i] >= 'a' && s[i] <= 'z') || (s[i] >= 'A' && s[i] <= 'Z') || (s[i] >= '0' && s[i] <= '9') || s[i] == '-' ||
               s[i] == '_' || s[i] == '.'))
@@ -471,7 +479,7 @@ int nmzci_preset_args(int argc, char **argv, nmzci_args *out) {
                 return rc;
             }
         if (!preset_name_ok(argv[at + 1]))
-            return nmzci_fail("'%s' is not a preset name (letters, digits, . _ -; at most 64)", argv[at + 1]);
+            return nmzci_fail("'%s' is not a preset name (letters, digits, . _ -)", argv[at + 1]);
         if (presets_ready()) return 1;
         say_newer_shipped(argv[at + 1]);
         if (!(out->own = preset_read(argv[at + 1], &out->n_own, NULL))) {
@@ -561,17 +569,21 @@ static int preset_cmd(int argc, char **argv, const char *dir, const char *path) 
     if (presets_ready()) return 1;
     if (!strcmp(sub, "list")) {
         char *pattern = nmzci_aprintf("%s%c*.preset", dir, PRESET_SEP), **files = NULL;
-        int nf = 0, i;
+        int nf = 0, i, rc_list = 0;
         if (!pattern || nmzci_glob(pattern, &files, &nf)) nf = 0;
         free(pattern);
         nmzci_printf("Presets (%s): %d\n", dir, nf);
         nmzci_json_begin_arr("presets");
         for (i = 0; i < nf; i++) {
             const char *b = strrchr(files[i], PRESET_SEP) ? strrchr(files[i], PRESET_SEP) + 1 : files[i];
-            char name[80], *line;
+            char *name = nmzci_strndup(b, strlen(b) > 7 ? strlen(b) - 7 : 0), *line; /* (whole: it was name[80]) */
             char **v;
             int n = 0;
-            snprintf(name, sizeof name, "%.*s", (int)(strlen(b) > 7 ? strlen(b) - 7 : 0), b); /* (a name: at most 64) */
+            if (!name) {
+                rc_list = nmzci_fail("out of memory%s", "");
+                free(files[i]);
+                continue;
+            }
             v = preset_read(name, &n, &summary);
             line = args_line(v, n); /* its arguments, whole */
             {
@@ -590,15 +602,16 @@ static int preset_cmd(int argc, char **argv, const char *dir, const char *path) 
             free(summary);
             summary = NULL;
             preset_free(v, n);
+            free(name);
             free(files[i]);
         }
         free(files);
         nmzci_json_end_arr();
         nmzci_printf("  (`preset show NAME`: its arguments; `new --preset NAME [more options]` builds it)\n");
-        return 0;
+        return rc_list;
     }
     if (argc < 3) return nmzci_fail(PRESET_USAGE "%s", "");
-    if (!preset_name_ok(argv[2])) return nmzci_fail("'%s' is not a preset name (letters, digits, . _ -; at most 64)", argv[2]);
+    if (!preset_name_ok(argv[2])) return nmzci_fail("'%s' is not a preset name (letters, digits, . _ -)", argv[2]);
     if (!strcmp(sub, "show")) {
         int n = 0, k;
         char **v = preset_read(argv[2], &n, &summary);
@@ -789,13 +802,18 @@ int nmzc_preset_list(nmzc_ctx *ctx, nmzc_preset **out, size_t *count) {
             nmzc_preset *p = *out ? &(*out)[*count] : NULL;
             char **v;
             int n = 0;
-            if (p) {
-                snprintf(p->name, sizeof p->name, "%.*s", (int)(strlen(b) > 7 ? strlen(b) - 7 : 0), b);
+            if (p && !(p->name = nmzci_strndup(b, strlen(b) > 7 ? strlen(b) - 7 : 0))) rc = 1; /* (whole: name[80]) */
+            if (p && p->name) {
                 v = preset_read(p->name, &n, &summary);
-                if (v) { /* (nmzc_preset's room for the summary is fixed: a longer one is cut there) */
-                    snprintf(p->summary, sizeof p->summary, "%s", NMZCI_S(summary));
+                if (v) { /* (the summary whole: it was summary[300], cut there) */
+                    p->summary = summary ? summary : nmzci_strdup("");
+                    summary = NULL;
+                    if (!p->summary) rc = 1;
                     p->newer_shipped = newer_shipped(p->name);
                     ++*count;
+                } else {
+                    free(p->name);
+                    p->name = NULL;
                 }
                 preset_free(v, n);
                 free(summary);
@@ -811,18 +829,22 @@ int nmzc_preset_list(nmzc_ctx *ctx, nmzc_preset **out, size_t *count) {
     return rc;
 }
 
-int nmzc_preset_args(nmzc_ctx *ctx, const char *name, char ***args, int *count, char *summary, size_t n) {
+int nmzc_preset_args(nmzc_ctx *ctx, const char *name, char ***args, int *count, char **summary) {
     NMZC_ENTER(ctx);
     char *own = NULL;
     int rc = 0;
     *count = 0;
+    if (summary) *summary = NULL;
     nmzci_failure_clear(ctx);
     nmzci_capture_begin(1);
     *args = preset_name_ok(name) ? preset_read(name, count, &own) : NULL;
-    if (summary && n) snprintf(summary, n, "%s", NMZCI_S(own)); /* (the caller's room) */
+    if (summary && *args) { /* (whole, the caller's: it was written into the caller's room) */
+        *summary = own ? own : nmzci_strdup("");
+        own = NULL;
+    }
     free(own);
     if (!*args && !preset_name_ok(name)) { /* (why, as `new --preset NAME` says it) */
-        rc = nmzci_fail("'%s' is not a preset name (letters, digits, . _ -; at most 64)", NMZCI_S(name));
+        rc = nmzci_fail("'%s' is not a preset name (letters, digits, . _ -)", NMZCI_S(name));
     } else if (!*args) {
         char *dir = presets_dir(), *msg = nmzci_aprintf("no preset named '%s' in %s", name, NMZCI_S(dir));
         rc = nmzci_fail("%s", msg ? msg : "out of memory");
@@ -836,6 +858,15 @@ int nmzc_preset_args(nmzc_ctx *ctx, const char *name, char ***args, int *count, 
 
 void nmzc_preset_args_free(char **args, int count) { preset_free(args, count); }
 
+void nmzc_preset_list_free(nmzc_preset *all, size_t count) {
+    size_t i;
+    for (i = 0; all && i < count; i++) {
+        free(all[i].name);
+        free(all[i].summary);
+    }
+    free(all);
+}
+
 int nmzc_preset_save(nmzc_ctx *ctx, const char *name, int argc, const char *const *argv) {
     NMZC_ENTER(ctx);
     char *path = NULL;
@@ -843,7 +874,7 @@ int nmzc_preset_save(nmzc_ctx *ctx, const char *name, int argc, const char *cons
     int k, rc = 0;
     nmzci_failure_clear(ctx);
     nmzci_capture_begin(1);
-    if (!preset_name_ok(name)) rc = nmzci_fail("'%s' is not a preset name (letters, digits, . _ -; at most 64)", name);
+    if (!preset_name_ok(name)) rc = nmzci_fail("'%s' is not a preset name (letters, digits, . _ -)", name);
     for (k = 0; !rc && k < argc; k++)
         if (!strcmp(argv[k], "--preset")) rc = nmzci_fail("a preset is made of `new`'s own arguments, not another --preset%s", "");
     if (!rc && !(path = preset_path(name))) rc = nmzci_fail("out of memory%s", "");
@@ -863,7 +894,7 @@ int nmzc_preset_delete(nmzc_ctx *ctx, const char *name) {
     nmzci_failure_clear(ctx);
     nmzci_capture_begin(1);
     rc = presets_ready();
-    if (!rc && !preset_name_ok(name)) rc = nmzci_fail("'%s' is not a preset name (letters, digits, . _ -; at most 64)", name);
+    if (!rc && !preset_name_ok(name)) rc = nmzci_fail("'%s' is not a preset name (letters, digits, . _ -)", name);
     if (!rc && !(path = preset_path(name))) rc = nmzci_fail("out of memory%s", "");
     if (!rc && nmzci_remove_file(path)) rc = nmzci_fail("no preset named '%s' (`preset list`)", name);
     free(path);

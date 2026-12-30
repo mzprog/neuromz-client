@@ -14,6 +14,7 @@
 #include "neuromz.h"
 #include "nmzp.h"
 
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <ftw.h>
@@ -21,6 +22,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -252,6 +254,7 @@ static const char *g_stop_name;
 static int g_no_run_object; /* the next context keeps no steps */
 static int g_reply_timeout_ms; /* and waits so long for an answer when client.conf sets nothing (0: the program's) */
 static int g_read_password;    /* and reads a password with read_password (whole), not read_secret (a buffer) */
+static const char *g_program, *g_program_version; /* and names the program so (NULL: client_test 1.0) */
 static void tc_init(tc *t, const char *name, const char *dir, int progress) {
     nmzc_callbacks cb;
     nmzc_options o;
@@ -270,8 +273,8 @@ static void tc_init(tc *t, const char *name, const char *dir, int progress) {
     cb.getenv = on_getenv;
     cb.connect = on_connect;
     memset(&o, 0, sizeof o);
-    o.program = "client_test";
-    o.program_version = "1.0";
+    o.program = g_program ? g_program : "client_test";
+    o.program_version = g_program_version ? g_program_version : "1.0";
     o.program_build = "test";
     o.progress = progress;
     o.stop_name = g_stop_name;
@@ -386,6 +389,51 @@ static void *stop_unless_done(void *arg) {
     return NULL;
 }
 
+/* ------------------------------------------------------------ the getters' copies (round 5d)
+ * nmzc_result, nmzc_result_text, nmzc_failure_get, nmzc_link_get and nmzc_session_get give the caller copies of its
+ * own: the checks read them through these, which keep the last KEPT_N of each and free the older ones */
+#define KEPT_N 64
+static char *g_kept_res[KEPT_N];
+static size_t g_kept_res_at;
+static nmzc_failure g_kept_f[KEPT_N];
+static size_t g_kept_f_at;
+static nmzc_link g_kept_l[KEPT_N];
+static size_t g_kept_l_at;
+static nmzc_session g_kept_s[KEPT_N];
+static size_t g_kept_s_at;
+
+static const char *kept_res(char *r) {
+    free(g_kept_res[g_kept_res_at % KEPT_N]);
+    g_kept_res[g_kept_res_at++ % KEPT_N] = r;
+    return r ? r : "";
+}
+static const char *tres(nmzc_ctx *c) { return kept_res(nmzc_result(c)); }
+static const char *tres_text(nmzc_ctx *c, int stream) { return kept_res(nmzc_result_text(c, stream)); }
+static void tfail(nmzc_ctx *c, nmzc_failure *f) {
+    nmzc_failure_get(c, f);
+    nmzc_failure_free(&g_kept_f[g_kept_f_at % KEPT_N]);
+    g_kept_f[g_kept_f_at++ % KEPT_N] = *f;
+}
+static void tlink(nmzc_ctx *c, nmzc_link *l) {
+    nmzc_link_get(c, l);
+    nmzc_link_free(&g_kept_l[g_kept_l_at % KEPT_N]);
+    g_kept_l[g_kept_l_at++ % KEPT_N] = *l;
+}
+static void tsess(nmzc_ctx *c, nmzc_session *ss) {
+    nmzc_session_get(c, ss);
+    nmzc_session_free(&g_kept_s[g_kept_s_at % KEPT_N]);
+    g_kept_s[g_kept_s_at++ % KEPT_N] = *ss;
+}
+static void kept_free_all(void) {
+    size_t i;
+    for (i = 0; i < KEPT_N; i++) {
+        free(g_kept_res[i]);
+        nmzc_failure_free(&g_kept_f[i]);
+        nmzc_link_free(&g_kept_l[i]);
+        nmzc_session_free(&g_kept_s[i]);
+    }
+}
+
 /* ------------------------------------------------------------ local */
 
 static char g_xor[1100], g_big[1100], g_model[1100];
@@ -414,19 +462,19 @@ static void test_basics(void) {
     CHECK(&t, n == 0, "split: an empty line");
     nmzc_free_words(w, n > 0 ? n : 0);
     {
-        char p[1024];
-        nmzc_client_config_path(t.ctx, p, sizeof p);
-        CHECK(&t, !strcmp(p, t.conf), "client.conf from the context's environment: %s", p);
+        char *p = nmzc_client_config_path(t.ctx);
+        CHECK(&t, p && !strcmp(p, t.conf), "client.conf from the context's environment: %s", p ? p : "(none)");
+        free(p);
     }
     /* version and help: commands, with a result object */
     CHECK(&t, run(&t, "version") == 0 && has(&t.out, " 1.0"), "version: the program's");
     CHECK(&t, run(&t, "version --full") == 0 && has(&t.out, "client_test 1.0 (build test;"), "version --full names the program");
-    CHECK(&t, strstr(nmzc_result(t.ctx), "\"step\": \"version\"") && strstr(nmzc_result(t.ctx), "\"ok\": true"),
-          "version's result: %s", nmzc_result(t.ctx));
+    CHECK(&t, strstr(tres(t.ctx), "\"step\": \"version\"") && strstr(tres(t.ctx), "\"ok\": true"),
+          "version's result: %s", tres(t.ctx));
     CHECK(&t, run(&t, "help train") == 0 && has(&t.out, "train"), "help train");
     /* reading and checking commands: errors are the command's, the result says so */
     CHECK(&t, run(&t, "nosuchcommand") != 0 && has(&t.err, "error: "), "an unknown command");
-    CHECK(&t, strstr(nmzc_result(t.ctx), "\"ok\": false") != NULL, "an unknown command's result: %s", nmzc_result(t.ctx));
+    CHECK(&t, strstr(tres(t.ctx), "\"ok\": false") != NULL, "an unknown command's result: %s", tres(t.ctx));
     CHECK(&t, run(&t, "train %s --lr -1", g_xor) != 0 && has(&t.err, "error: "), "train without a model");
     CHECK(&t, run(&t, "new 2 x 1") != 0 && has(&t.err, "'x' is not a layer"), "new with a bad layer");
     CHECK(&t, run(&t, "train \"unclosed") == 1 && has(&t.err, "error: "), "a line that cannot be split");
@@ -440,15 +488,15 @@ static void test_models_local(void) {
     char pred[512];
     tc_init(&t, "local", g_dir, 0);
     CHECK(&t, run(&t, "new 2 4 1 --seed 1") == 0 && has(&t.out, "17 parameters"), "new 2 4 1");
-    nmzc_session_get(t.ctx, &s);
+    tsess(t.ctx, &s);
     CHECK(&t, !s.remote && s.has_model && s.unsaved && !s.file, "a new model: local, unsaved");
     CHECK(&t, run(&t, "train %s --lr 0.5", g_xor) == 0 && has(&t.out, "Converged"), "train");
-    CHECK(&t, strstr(nmzc_result(t.ctx), "\"step\": \"train\"") != NULL, "train's result");
+    CHECK(&t, strstr(tres(t.ctx), "\"step\": \"train\"") != NULL, "train's result");
     CHECK(&t, run(&t, "test %s", g_xor) == 0 && has(&t.out, "accuracy 100.0%"), "test");
     CHECK(&t, run(&t, "predict 1 0") == 0 && t.out.n > 0, "predict");
     snprintf(pred, sizeof pred, "%s", buf_s(&t.out));
     CHECK(&t, run(&t, "save %s", g_model) == 0, "save");
-    nmzc_session_get(t.ctx, &s);
+    tsess(t.ctx, &s);
     CHECK(&t, s.file && !strcmp(s.file, g_model) && !s.unsaved, "saved: the session's file");
     CHECK(&t, run(&t, "show") == 0 && t.out.n > 0, "show");
     CHECK(&t, run(&t, "load %s", g_model) == 0, "load");
@@ -456,7 +504,7 @@ static void test_models_local(void) {
     t.lines = (const char *const[]){"1,0", "0,0", NULL};
     CHECK(&t, run(&t, "predict --rows -") == 0 && t.out.n > 0, "predict --rows -: the rows from read_line");
     CHECK(&t, run(&t, "exit") == 0, "exit");
-    nmzc_session_get(t.ctx, &s);
+    tsess(t.ctx, &s);
     CHECK(&t, s.quit, "exit: the session says quit");
     tc_free(&t);
 
@@ -477,12 +525,12 @@ static void test_models_local(void) {
         int shell = 0, rc = nmzc_start(u.ctx, 2, argv, &shell);
         nmzc_session s2;
         CHECK(&u, rc == 0 && shell == 1, "--json alone: a shell session");
-        nmzc_session_get(u.ctx, &s2);
+        tsess(u.ctx, &s2);
         CHECK(&u, s2.json == 1, "the session says JSON");
         CHECK(&u, run(&u, "load %s", g_model) == 0 && u.out.n == 0, "load under --json writes nothing");
-        CHECK(&u, run(&u, "predict 1 0") == 0 && u.out.n == 0 && !strcmp(nmzc_result_text(u.ctx, NMZC_OUT), pred),
+        CHECK(&u, run(&u, "predict 1 0") == 0 && u.out.n == 0 && !strcmp(tres_text(u.ctx, NMZC_OUT), pred),
               "predict under --json: its text kept (nmzc_result_text)");
-        CHECK(&u, strstr(nmzc_result(u.ctx), "\"step\": \"predict\"") != NULL, "predict's result object");
+        CHECK(&u, strstr(tres(u.ctx), "\"step\": \"predict\"") != NULL, "predict's result object");
         whole = nmzc_run_json(u.ctx, 0);
         CHECK(&u, whole && strstr(whole, "\"steps\"") && strstr(whole, "\"load\""), "nmzc_run_json: %s", whole ? whole : "");
         free(whole);
@@ -496,7 +544,7 @@ static void test_models_local(void) {
     tc_init(&u, "again", g_dir, 0);
     CHECK(&u, run(&u, "load %s", g_model) == 0, "a session without nmzc_start");
     nmzc_finish(u.ctx, 0);
-    nmzc_session_get(u.ctx, &s);
+    tsess(u.ctx, &s);
     CHECK(&u, !s.has_model, "finish ends the session");
     CHECK(&u, run(&u, "load %s", g_model) == 0 && run(&u, "predict 1 0") == 0 && !strcmp(buf_s(&u.out), pred),
           "a second session in the same context");
@@ -530,7 +578,7 @@ static void test_progress_and_stop(void) {
     t0 = now_s();
     CHECK(&t, run(&t, "train %s --epochs 100000 --lr 0.1 --target-loss 0", g_big) == 0, "a stopped training succeeds");
     CHECK(&t, now_s() - t0 < 60, "the stop callback stopped it (%.1fs)", now_s() - t0);
-    CHECK(&t, has(&t.out, "Stopped") && strstr(nmzc_result(t.ctx), "\"interrupted\": true"), "stopped: said, and in the result");
+    CHECK(&t, has(&t.out, "Stopped") && strstr(tres(t.ctx), "\"interrupted\": true"), "stopped: said, and in the result");
     CHECK(&t, t.stop_polls > 0, "the stop callback was asked");
     t.stop_after_events = 0;
     CHECK(&t, run(&t, "predict 0.1 0.2") == 0, "the model is kept after the stop");
@@ -601,15 +649,15 @@ static void test_failure_and_turns(void) {
     tc t;
     nmzc_failure f;
     tc_init(&t, "failure", g_dir, 0);
-    nmzc_failure_get(t.ctx, &f);
+    tfail(t.ctx, &f);
     CHECK(&t, !f.failed && !f.message[0], "no failure before a command");
     CHECK(&t, run(&t, "new 2 4 1 --seed 1") == 0, "new");
     CHECK(&t, run(&t, "train %s/no-such.csv --epochs 1", g_dir) != 0, "a missing file");
-    nmzc_failure_get(t.ctx, &f);
+    tfail(t.ctx, &f);
     CHECK(&t, f.failed && !f.reached && strstr(f.message, "no-such.csv") && strncmp(f.message, "error", 5),
           "its failure: %s", f.message);
     CHECK(&t, run(&t, "predict 1 0") == 0, "predict");
-    nmzc_failure_get(t.ctx, &f);
+    tfail(t.ctx, &f);
     CHECK(&t, !f.failed && !f.message[0], "a command that worked: no failure");
     /* a chat: its answers begin and end */
     CHECK(&t, run(&t, "new text 64 8:embed 8 96:out --length 4 --chat-user \"U: \" --chat-agent \"A: \" --seed 1") == 0,
@@ -825,13 +873,13 @@ static void test_server_tokens(void) {
         int shell = 0;
         CHECK(&t, nmzc_start(t.ctx, 1, argv, &shell) == 0 && shell == 1, "a session on the default profile");
     }
-    nmzc_session_get(t.ctx, &ss);
+    tsess(t.ctx, &ss);
     CHECK(&t, ss.remote && ss.port == s.port && ss.server_line && strstr(ss.server_line, "127.0.0.1"), "the session is the server's");
     CHECK(&t, run(&t, "show device") == 0 && has(&t.out, "Device: "), "show device");
     CHECK(&t, run(&t, "show server") == 0, "show server");
     /* models */
     CHECK(&t, run(&t, "new 2 4 1 --name ct-xor --seed 1") == 0 && has(&t.out, "17 parameters"), "new on the server");
-    nmzc_session_get(t.ctx, &ss);
+    tsess(t.ctx, &ss);
     CHECK(&t, !strcmp(ss.model, "ct-xor"), "the current model is the server's: %s", ss.model);
     t.job_events = 0;
     CHECK(&t, run(&t, "train %s --lr 0.5", g_xor) == 0 && has(&t.out, "Converged"), "train on the server (an upload)");
@@ -847,7 +895,7 @@ static void test_server_tokens(void) {
         write_file(tr, "x1,x2,xor\n0,0,0\n0,1,1\n1,0,1\n1,1,0\n0,0,0\n0,0,0\n");
         write_file(val, "x1,x2,xor\n0,0,0\n0,1,1\n1,0,1\n1,1,0\n1,1,0\n");
         CHECK(&t, run(&t, "train %s --val-file %s --epochs 2", tr, val) == 0, "train with a validation file");
-        r = nmzc_result(t.ctx);
+        r = tres(t.ctx);
         for (at = r; (at = strstr(at, "\"upload_bytes\": ")) != NULL; at++) n++;
         CHECK(&t, n == 1 && strstr(r, "\"upload_bytes\": 86,") && strstr(r, "\"upload_wire_bytes\": "),
               "upload_bytes once (%d), 46 + 40 bytes: %s", n, r);
@@ -887,7 +935,7 @@ static void test_server_tokens(void) {
         n = t.out.n;
         while (n > 0 && t.out.p[n - 1] == '\n') n--;
         snprintf(want, sizeof want, "\"text\": \"%.*s\"", (int)n, t.out.p);
-        CHECK(&t, strstr(nmzc_result(t.ctx), want) != NULL, "the step has the text (%s): %s", want, nmzc_result(t.ctx));
+        CHECK(&t, strstr(tres(t.ctx), want) != NULL, "the step has the text (%s): %s", want, tres(t.ctx));
         { /* stopped while it streams: the step has the text that came until then */
             const char *stop;
             t.stop_at_out = 40;
@@ -903,8 +951,8 @@ static void test_server_tokens(void) {
                 }
                 snprintf(want + w, sizeof want - w, "\"");
             }
-            CHECK(&t, n > 3 && strstr(nmzc_result(t.ctx), want) && strstr(nmzc_result(t.ctx), "\"interrupted\": true"),
-                  "its step has the text until the stop (%s): %s", want, nmzc_result(t.ctx));
+            CHECK(&t, n > 3 && strstr(tres(t.ctx), want) && strstr(tres(t.ctx), "\"interrupted\": true"),
+                  "its step has the text until the stop (%s): %s", want, tres(t.ctx));
         }
         CHECK(&t, run(&t, "models delete ct-text") == 0 && run(&t, "load ct-xor") == 0, "back to ct-xor");
     }
@@ -929,7 +977,7 @@ static void test_server_tokens(void) {
         CHECK(&t, run(&t, "datasets upload %s", other) == 1 && has(&t.err, "error: the upload of ") &&
                       has(&t.err, " was stopped"),
               "an upload stopped by the stop callback");
-        nmzc_failure_get(t.ctx, &f);
+        tfail(t.ctx, &f);
         CHECK(&t, f.failed && !f.reached && strstr(f.message, "was stopped"), "its failure: %s", f.message);
         t.stop_on_send = 0;
         CHECK(&t, run(&t, "datasets upload %s", other) == 0 && has(&t.out, "Dataset ") &&
@@ -937,7 +985,7 @@ static void test_server_tokens(void) {
               "the same upload goes on from what the server kept");
 
         CHECK(&t, run(&t, "models delete ct-none") == 1, "a model that is not there");
-        nmzc_failure_get(t.ctx, &f);
+        tfail(t.ctx, &f);
         CHECK(&t, f.failed && f.reached && f.code > 0 && !strcmp(f.name, "not_found") && f.server_message[0] &&
                       strstr(f.message, "not_found"),
               "the server's failure: %d %s: %s", f.code, f.name, f.server_message);
@@ -962,8 +1010,8 @@ static void test_server_tokens(void) {
     { /* --detach: the job object, as jobs show has it (round 4a, item 5) */
         char want[200];
         snprintf(want, sizeof want, "\"job\": {\"id\": \"%s\", \"type\": \"train\"", jid);
-        CHECK(&t, strstr(nmzc_result(t.ctx), want) && strstr(nmzc_result(t.ctx), "\"detached\": true"),
-              "train --detach's job object: %s", nmzc_result(t.ctx));
+        CHECK(&t, strstr(tres(t.ctx), want) && strstr(tres(t.ctx), "\"detached\": true"),
+              "train --detach's job object: %s", tres(t.ctx));
     }
     CHECK(&t, run(&t, "jobs list") == 0 && has(&t.out, jid), "jobs list");
     CHECK(&t, run(&t, "jobs show %s", jid) == 0, "jobs show");
@@ -1087,6 +1135,8 @@ static void test_server_tokens(void) {
     server_stop(&s);
 }
 
+static char *repeat_char(char c, int n);
+
 static void test_server_users(void) {
     server s;
     tc r, a;
@@ -1175,6 +1225,66 @@ static void test_server_users(void) {
         free(long_pw);
         free(cut);
     }
+    { /* (round 5d) a user name of 100 characters: a server with no-fixed-limits signs it in (it was cut at 64 bytes in
+       * the protocol client, and refused by the commands); an older one refuses it before the password is sent, as
+       * it would. And the program's name and version of 300 and 200 characters in the handshake (cut at 64 and 32
+       * before): every server takes them (an older one cuts them in its log) */
+        tc c, d;
+        char *u100 = repeat_char('u', 100), *conf2 = malloc(strlen(conf) + 400);
+        char *pn = repeat_char('P', 300), *pv = repeat_char('9', 200);
+        int nfl = nmzc_has(r.ctx, "no-fixed-limits");
+        if (!u100 || !conf2 || !pn || !pv) abort();
+        sprintf(conf2, "%s[long]\nhost = 127.0.0.1:%d\nuser = %s\npassword_env = CT_LONG_PW\n", conf, s.port, u100);
+        write_file(r.conf, conf2);
+        r.secret = "long password 1";
+        if (nfl == 1)
+            CHECK(&r, run(&r, "user create %s --password-stdin", u100) == 0 && has(&r.out, u100),
+                  "user create of a 100-character name (%s)", buf_s(&r.err));
+        else
+            CHECK(&r, run(&r, "user create %s --password-stdin", u100) != 0 &&
+                          has(&r.err, "' has 100 characters, more than the server at 127.0.0.1:") &&
+                          has(&r.err, "the server does not have the capability no-fixed-limits"),
+                  "an older server: user create of a 100-character name refused before it is sent (%s)", buf_s(&r.err));
+        g_program = pn;
+        g_program_version = pv;
+        tc_init(&d, "users long", dir, 0);
+        g_program = g_program_version = NULL;
+        tc_env(&d, "CT_LONG_PW", "long password 1");
+        {
+            char *argv[] = {"client_test", "--profile", "long", NULL};
+            int shell = 0;
+            CHECK(&d, nmzc_start(d.ctx, 3, argv, &shell) == 0, "the long user's session");
+        }
+        if (nfl == 1) {
+            CHECK(&d, run(&d, "show server") == 0 && has(&d.out, u100), "signed in as the 100-character user (%s)",
+                  buf_s(&d.err));
+        } else {
+            CHECK(&d, run(&d, "show server") != 0 && has(&d.err, "bad_request: the user name '") &&
+                          has(&d.err, "' has 100 characters, more than the server at 127.0.0.1:") &&
+                          has(&d.err, "takes (a name of at most 64 characters): the server does not have the capability "
+                                      "no-fixed-limits") && !has(&d.err, "unauthorized"),
+                  "an older server: the login refused before the password is sent (%s)", buf_s(&d.err));
+        }
+        tc_free(&d);
+        g_program = pn;
+        g_program_version = pv;
+        tc_init(&c, "users program names", dir, 0);
+        g_program = g_program_version = NULL;
+        tc_env(&c, "CT_ROOT_PW", "root password 1234");
+        {
+            char *argv[] = {"client_test", "--profile", "root", NULL};
+            int shell = 0;
+            CHECK(&c, nmzc_start(c.ctx, 3, argv, &shell) == 0 && run(&c, "show server") == 0 && has(&c.out, "You: root"),
+                  "a program of a 300-character name and a 200-character version signs in (%s)", buf_s(&c.err));
+        }
+        tc_free(&c);
+        if (nfl == 1) CHECK(&r, run(&r, "user delete %s", u100) == 0, "user delete of the long one");
+        write_file(r.conf, conf);
+        free(u100);
+        free(conf2);
+        free(pn);
+        free(pv);
+    }
     { /* more users than a page of users.list (1000): user list has them all (round 4a, item 2) */
         int i, made = 0, lines = 0;
         const char *at;
@@ -1183,6 +1293,38 @@ static void test_server_users(void) {
         CHECK(&r, run(&r, "user list") == 0, "user list of them all");
         for (at = buf_s(&r.out); (at = strstr(at, "\n  many")) != NULL; at++) lines++; /* (a line each) */
         CHECK(&r, lines == 1001 && has(&r.out, "many1000"), "every user listed: %d of 1001", lines);
+        { /* (round 5d) client.conf's page_size: pages of 7 (the page was 1000, fixed), every user still listed; pages of
+           * 5000: an older server's page is at most 1000, so the client asks it for 1000 (every user listed), and a
+           * newer one's is its admin's max_page (default 1000: the server's refusal, as it wrote it) */
+            int nfl = nmzc_has(r.ctx, "no-fixed-limits"), k;
+            for (k = 0; k < 2; k++) {
+                tc c;
+                int page = k ? 5000 : 7;
+                char *conf2 = malloc(strlen(conf) + 200);
+                if (!conf2) abort();
+                sprintf(conf2, "%s[rootp]\nhost = 127.0.0.1:%d\nuser = root\npassword_env = CT_ROOT_PW\npage_size = %d\n",
+                        conf, s.port, page);
+                write_file(r.conf, conf2);
+                tc_init(&c, k ? "users, pages of 5000" : "users, pages of 7", dir, 0);
+                tc_env(&c, "CT_ROOT_PW", "root password 1234");
+                {
+                    char *argv[] = {"client_test", "--profile", "rootp", NULL};
+                    int shell = 0;
+                    CHECK(&c, nmzc_start(c.ctx, 3, argv, &shell) == 0, "a session with page_size %d", page);
+                }
+                if (k && nfl == 1) {
+                    CHECK(&c, run(&c, "user list") != 0 && has(&c.err, "limit is 1 to 1000"),
+                          "page_size 5000 to a server whose page is 1000: its refusal (%s)", buf_s(&c.err));
+                } else {
+                    CHECK(&c, run(&c, "user list") == 0, "user list in pages of %d (%s)", page, buf_s(&c.err));
+                    for (lines = 0, at = buf_s(&c.out); (at = strstr(at, "\n  many")) != NULL; at++) lines++;
+                    CHECK(&c, lines == 1001, "every user listed in pages of %d: %d of 1001", page, lines);
+                }
+                tc_free(&c);
+                write_file(r.conf, conf);
+                free(conf2);
+            }
+        }
         for (i = 0, made = 0; i < 1001; i++) made += run(&r, "user delete many%04d", i) == 0;
         CHECK(&r, made == 1001, "and deleted (%d)", made);
     }
@@ -1227,17 +1369,17 @@ static void test_server_users(void) {
         tc_init(&j, "users json", dir, 0);
         tc_env(&j, "CT_ROOT_PW", "root password 1234");
         CHECK(&j, nmzc_start(j.ctx, 4, argv, &shell) == 0, "root's --json session");
-        CHECK(&j, run(&j, "show server") == 0 && strstr(nmzc_result(j.ctx), "\"protocol\": ") &&
-                      strstr(nmzc_result(j.ctx), "\"library_build\": ") && strstr(nmzc_result(j.ctx), "\"auth\": \"password\"") &&
-                      strstr(nmzc_result(j.ctx), "\"limits\": {") && strstr(nmzc_result(j.ctx), "\"model_cache\": {") &&
-                      strstr(nmzc_result(j.ctx), "\"authentication\": {") && strstr(nmzc_result(j.ctx), "\"settings\": {") &&
-                      strstr(nmzc_result(j.ctx), "\"capabilities\": ["),
-              "show server --json has what its text has: %s", nmzc_result(j.ctx));
-        CHECK(&j, run(&j, "user show alice") == 0 && strstr(nmzc_result(j.ctx), "\"user\": {\"name\": \"alice\"") &&
-                      strstr(nmzc_result(j.ctx), "\"tokens\": ") && strstr(nmzc_result(j.ctx), "\"projects\": ["),
-              "user show --json: %s", nmzc_result(j.ctx));
-        CHECK(&j, run(&j, "project show shared") == 0 && strstr(nmzc_result(j.ctx), "\"project\": {\"name\": \"shared\""),
-              "project show --json: %s", nmzc_result(j.ctx));
+        CHECK(&j, run(&j, "show server") == 0 && strstr(tres(j.ctx), "\"protocol\": ") &&
+                      strstr(tres(j.ctx), "\"library_build\": ") && strstr(tres(j.ctx), "\"auth\": \"password\"") &&
+                      strstr(tres(j.ctx), "\"limits\": {") && strstr(tres(j.ctx), "\"model_cache\": {") &&
+                      strstr(tres(j.ctx), "\"authentication\": {") && strstr(tres(j.ctx), "\"settings\": {") &&
+                      strstr(tres(j.ctx), "\"capabilities\": ["),
+              "show server --json has what its text has: %s", tres(j.ctx));
+        CHECK(&j, run(&j, "user show alice") == 0 && strstr(tres(j.ctx), "\"user\": {\"name\": \"alice\"") &&
+                      strstr(tres(j.ctx), "\"tokens\": ") && strstr(tres(j.ctx), "\"projects\": ["),
+              "user show --json: %s", tres(j.ctx));
+        CHECK(&j, run(&j, "project show shared") == 0 && strstr(tres(j.ctx), "\"project\": {\"name\": \"shared\""),
+              "project show --json: %s", tres(j.ctx));
         nmzc_finish(j.ctx, 0);
         tc_free(&j);
     }
@@ -1410,7 +1552,7 @@ static int start_with(tc *u, const char *const *args) {
 static void early_check(tc *u, int rc, int want_rc, const char *want, int line) {
     nmzc_failure f;
     char said[600];
-    nmzc_failure_get(u->ctx, &f);
+    tfail(u->ctx, &f);
     snprintf(said, sizeof said, "error: %s", f.message);
     /* (the message as standard error said it; --json says it in the run's object instead) */
     check_at(u, rc == want_rc && f.failed && !f.reached && f.message[0] && (!want || strstr(f.message, want)) &&
@@ -1464,16 +1606,16 @@ static void test_early_failures(void) {
         static const char *const a[] = {NULL};
         tc_init(&u, "early: the session twice, a line, a preset", dir, 0);
         CHECK(&u, start_with(&u, a) == 0, "a session");
-        nmzc_failure_get(u.ctx, &f);
+        tfail(u.ctx, &f);
         CHECK(&u, !f.failed, "no failure after a start that worked");
         EARLY(&u, start_with(&u, a), 2, "the session has started already");
         buf_clear(&u.err);
         EARLY(&u, run(&u, "predict \"1 1"), 1, NULL);
-        CHECK(&u, run(&u, "version") == 0 && (nmzc_failure_get(u.ctx, &f), !f.failed), "a command that works clears it");
-        EARLY(&u, nmzc_preset_args(u.ctx, "no-such-preset", &args, &count, NULL, 0) == -1 ? 1 : 0, 1,
+        CHECK(&u, run(&u, "version") == 0 && (tfail(u.ctx, &f), !f.failed), "a command that works clears it");
+        EARLY(&u, nmzc_preset_args(u.ctx, "no-such-preset", &args, &count, NULL) == -1 ? 1 : 0, 1,
               "no preset named 'no-such-preset'");
         nmzc_preset_args_free(args, count);
-        EARLY(&u, nmzc_preset_args(u.ctx, "not a name", &args, &count, NULL, 0) == -1 ? 1 : 0, 1, "is not a preset name");
+        EARLY(&u, nmzc_preset_args(u.ctx, "not a name", &args, &count, NULL) == -1 ? 1 : 0, 1, "is not a preset name");
         nmzc_preset_args_free(args, count);
         nmzc_finish(u.ctx, 0);
         tc_free(&u);
@@ -1483,7 +1625,7 @@ static void test_early_failures(void) {
         tc_init(&u, "early: a server that cannot be reached", dir, 0);
         CHECK(&u, start_with(&u, a) == 0, "a session on 127.0.0.1:1");
         rc = nmzc_has(u.ctx, "events");
-        nmzc_failure_get(u.ctx, &f);
+        tfail(u.ctx, &f);
         CHECK(&u, rc == -1 && f.failed && !f.reached && strstr(f.message, "127.0.0.1:1"), "nmzc_has: -1, and why: '%s'",
               f.message);
         nmzc_finish(u.ctx, 0);
@@ -1512,10 +1654,11 @@ static void test_for_programs(void) {
     nmzc_profile p;
     nmzc_conf_line l;
     nmzc_link link;
-    char dir[1100], tok_path[1200], conf[2400], message[1200], batch[64];
+    char dir[1100], tok_path[1200], conf[2400], *message = NULL, *batch = NULL;
     const char *tok = "client-test-program-token-0123456789";
     struct nmzp_val *answer = NULL, *jobs = NULL;
-    int line = -1, kinds[8], k = 0, rc;
+    int64_t line = -1;
+    int kinds[8], k = 0, rc;
     memset(&s, 0, sizeof s);
     snprintf(dir, sizeof dir, "%s/programs", g_dir);
     mkdir(dir, 0700);
@@ -1524,13 +1667,14 @@ static void test_for_programs(void) {
     l.text = "\xEF\xBB\xBF# a comment\ndefault = a\n[a]\nhost = h # its host\n[b\n";
     while (k < 8 && (kinds[k] = nmzc_conf_line_next(&l)) != NMZC_CONF_END && kinds[k] != NMZC_CONF_BROKEN) {
         if (kinds[k] == NMZC_CONF_KEY && !strcmp(l.key, "host"))
-            CHECK(NULL, !strcmp(l.value, "h") && !strcmp(l.section, "a") && !strncmp(l.text + l.value_at, "h", 1),
+            CHECK(NULL, !strcmp(l.value, "h") && !strcmp(l.profile, "a") && !strncmp(l.text + l.value_at, "h", 1),
                   "a key's value, its section and its place");
         k++;
     }
     CHECK(NULL, k == 4 && kinds[0] == NMZC_CONF_OTHER && kinds[1] == NMZC_CONF_KEY && kinds[2] == NMZC_CONF_SECTION &&
                     kinds[4] == NMZC_CONF_BROKEN && l.number == 5 && !strcmp(l.problem, "a bad [profile] line"),
-          "the kinds of lines (%d, line %d)", k, l.number);
+          "the kinds of lines (%d, line %lld)", k, (long long)l.number);
+    nmzc_conf_line_free(&l); /* (it stopped at the broken line: since round 5d every line is in the reader's memory) */
     path_in(tok_path, sizeof tok_path, dir, "tokens.conf");
     snprintf(conf, sizeof conf, "admin admin %s\n", tok);
     write_file(tok_path, conf);
@@ -1547,23 +1691,28 @@ static void test_for_programs(void) {
              s.port, tok, s.port);
     write_file(t.conf, conf);
     chmod(t.conf, 0600);
-    rc = nmzc_profile_read(t.ctx, NULL, &p, message, sizeof message, &line);
-    CHECK(&t, rc == 0 && !strcmp(p.name, "srv") && !p.local && p.port == s.port && !strcmp(p.cpu_kernels, "reference") &&
-                  !strcmp(p.save, "server"),
-          "the default profile (%d: %s)", rc, message);
-    rc = nmzc_profile_read(t.ctx, "pw", &p, message, sizeof message, &line);
+    rc = nmzc_profile_read(t.ctx, NULL, &p, &message, &line);
+    CHECK(&t, rc == 0 && !message && !strcmp(p.name, "srv") && !p.local && p.port == s.port &&
+                  !strcmp(p.cpu_kernels, "reference") && !strcmp(p.save, "server"),
+          "the default profile (%d: %s)", rc, message ? message : "");
+    nmzc_profile_free(&p);
+    rc = nmzc_profile_read(t.ctx, "pw", &p, &message, &line);
     CHECK(&t, rc == 0 && !strcmp(p.user, "alice") && !strcmp(p.password, "saved one"), "a saved password (%d)", rc);
-    rc = nmzc_profile_read(t.ctx, "bad", &p, message, sizeof message, &line);
-    CHECK(&t, rc == -1 && line == 13 && strstr(message, ":13: port is 1..65535"), "a mistake, and its line (%d: %s)",
-          line, message);
-    rc = nmzc_profile_read(t.ctx, "local", &p, message, sizeof message, &line);
+    nmzc_profile_free(&p);
+    rc = nmzc_profile_read(t.ctx, "bad", &p, &message, &line);
+    CHECK(&t, rc == -1 && line == 13 && message && strstr(message, ":13: port is 1..65535"),
+          "a mistake, and its line (%lld: %s)", (long long)line, message ? message : "");
+    free(message);
+    nmzc_profile_free(&p);
+    rc = nmzc_profile_read(t.ctx, "local", &p, &message, &line);
     CHECK(&t, rc == 0 && p.local && !strcmp(p.name, "local"), "this computer (%d, %s)", rc, p.name);
+    nmzc_profile_free(&p);
     {
         char *argv[] = {"client_test", NULL};
         int shell = 0;
         CHECK(&t, nmzc_start(t.ctx, 1, argv, &shell) == 0 && shell == 1, "a session on the server");
     }
-    nmzc_link_get(t.ctx, &link);
+    tlink(t.ctx, &link);
     CHECK(&t, !link.connected && !link.greeted, "not connected before a request");
     {
         nmzp_buf b;
@@ -1586,24 +1735,26 @@ static void test_for_programs(void) {
         rc = nmzc_ask(t.ctx, b.data, b.len, &answer);
         {
             nmzc_failure f;
-            nmzc_failure_get(t.ctx, &f);
+            tfail(t.ctx, &f);
             CHECK(&t, rc == 1 && !answer && f.reached && f.code == NMZP_E_NOT_FOUND && f.server_message[0],
                   "a refusal, in the server's words (%d: %s)", rc, f.server_message);
         }
         nmzp_buf_free(&b);
     }
-    nmzc_link_get(t.ctx, &link);
+    tlink(t.ctx, &link);
     CHECK(&t, link.connected && link.greeted && link.server[0] && !link.needs_password, "connected");
     CHECK(&t, nmzc_has(t.ctx, "job-queue") == 1 && nmzc_has(t.ctx, "no-such-capability") == 0, "its capabilities");
     /* a plan: none, then a job of no plan */
-    rc = nmzc_plan(t.ctx, NULL, "ct-plan", NULL, batch, sizeof batch, &jobs);
-    CHECK(&t, rc == 0 && jobs && jobs->n == 0 && !batch[0], "no plan (%d)", rc);
+    rc = nmzc_plan(t.ctx, NULL, "ct-plan", NULL, &batch, &jobs);
+    CHECK(&t, rc == 0 && jobs && jobs->n == 0 && batch && !batch[0], "no plan (%d)", rc);
     nmzp_val_free(jobs);
+    free(batch);
     /* a plan in a project given for it, with the session's own project unset: that is put back as it was (2.0.0: it
      * was the "" text, then freed) */
-    rc = nmzc_plan(t.ctx, "ct-plan-project", "ct-plan", NULL, batch, sizeof batch, &jobs);
+    rc = nmzc_plan(t.ctx, "ct-plan-project", "ct-plan", NULL, &batch, &jobs);
     CHECK(&t, jobs || rc != 0, "a plan in a given project (%d)", rc);
     nmzp_val_free(jobs);
+    free(batch);
     jobs = NULL;
     CHECK(&t, run(&t, "models") == 0, "the session's project afterwards");
     CHECK(&t, run(&t, "new 2 4 1 --name ct-plan --seed 1") == 0, "a model");
@@ -1613,9 +1764,10 @@ static void test_for_programs(void) {
         write_file(data, "a,b,y\n0,0,0\n0,1,1\n1,0,1\n1,1,0\n");
         CHECK(&t, run(&t, "train %s --epochs 2000 --batch 1 --detach", data) == 0, "a job");
     }
-    rc = nmzc_plan(t.ctx, NULL, "ct-plan", NULL, batch, sizeof batch, &jobs);
-    CHECK(&t, rc == 0 && jobs && (jobs->n == 1 || jobs->n == 0) && !batch[0], "the model's job, in no plan (%d, %zu)", rc,
+    rc = nmzc_plan(t.ctx, NULL, "ct-plan", NULL, &batch, &jobs);
+    CHECK(&t, rc == 0 && jobs && (jobs->n == 1 || jobs->n == 0) && batch && !batch[0], "the model's job, in no plan (%d, %zu)", rc,
           jobs ? jobs->n : 0);
+    free(batch);
     if (jobs && jobs->n) {
         const struct nmzp_val *q[2];
         q[0] = jobs->items[0];
@@ -1644,10 +1796,10 @@ static void test_for_programs(void) {
     }
     /* a connection made anew greets anew: the link says what this one did */
     nmzc_disconnect(t.ctx);
-    nmzc_link_get(t.ctx, &link);
+    tlink(t.ctx, &link);
     CHECK(&t, !link.connected, "disconnected");
     CHECK(&t, nmzc_has(t.ctx, "job-queue") == 1, "connected again");
-    nmzc_link_get(t.ctx, &link);
+    tlink(t.ctx, &link);
     CHECK(&t, link.connected && link.greeted && link.auth[0], "greeted again (%s)", link.auth);
     nmzc_finish(t.ctx, 0);
     tc_free(&t);
@@ -1658,7 +1810,7 @@ static void test_for_programs(void) {
  * with its own CPU kernels (round 4b, items 1 and 6); a program's own reply timeout */
 static void test_presets_devices(void) {
     tc t, u;
-    char dir[1100], **args = NULL, summary[300];
+    char dir[1100], **args = NULL, *summary = NULL;
     const char *const mine[] = {"2", "8:relu", "1", "--loss", "bce"};
     nmzc_preset *all = NULL;
     nmzc_devices d;
@@ -1674,20 +1826,61 @@ static void test_presets_devices(void) {
     rc = nmzc_preset_list(t.ctx, &all, &count);
     for (i = 0; i < count; i++) found += !strcmp(all[i].name, nmzc_shipped_preset(0));
     CHECK(&t, rc == 0 && count == shipped && found == 1, "written, and listed (%d, %zu)", rc, count);
-    free(all);
+    nmzc_preset_list_free(all, count);
     CHECK(&t, nmzc_preset_save(t.ctx, "mine", 5, mine) == 0, "saved");
-    rc = nmzc_preset_args(t.ctx, "mine", &args, &n, summary, sizeof summary);
-    CHECK(&t, rc == 0 && n == 5 && !strcmp(args[1], "8:relu") && !strcmp(args[4], "bce"), "its arguments (%d, %d)", rc, n);
+    rc = nmzc_preset_args(t.ctx, "mine", &args, &n, &summary);
+    CHECK(&t, rc == 0 && n == 5 && !strcmp(args[1], "8:relu") && !strcmp(args[4], "bce") && summary && !summary[0],
+          "its arguments (%d, %d), no summary", rc, n);
     nmzc_preset_args_free(args, n);
+    free(summary);
+    summary = NULL;
+    { /* (round 5d) a preset's name of 200 characters (at most 64 before) and a summary of 2,000 bytes (cut at 299 in
+       * nmzc_preset and nmzc_preset_args before): whole */
+        char name[201], *path, *text;
+        FILE *f;
+        size_t k;
+        memset(name, 'q', 200);
+        name[200] = '\0';
+        CHECK(&t, nmzc_preset_save(t.ctx, name, 5, mine) == 0, "a preset of a 200-character name: saved");
+        path = malloc(strlen(t.conf) + 300);
+        text = malloc(2100);
+        if (!path || !text) abort();
+        strcpy(path, t.conf);
+        *strrchr(path, '/') = '\0';
+        sprintf(path + strlen(path), "/presets/%s.preset", name);
+        memset(text, 's', 2000);
+        text[0] = '#';
+        text[1] = ' ';
+        text[2000] = '\0';
+        if ((f = fopen(path, "ab")) != NULL) {
+            fprintf(f, "%s\n", text);
+            fclose(f);
+        }
+        rc = nmzc_preset_args(t.ctx, name, &args, &n, &summary);
+        CHECK(&t, rc == 0 && n == 5 && summary && strlen(summary) == 1998, "its arguments, its 1,998-byte summary whole (%d, %zu)",
+              rc, summary ? strlen(summary) : 0);
+        nmzc_preset_args_free(args, n);
+        free(summary);
+        summary = NULL;
+        rc = nmzc_preset_list(t.ctx, &all, &count);
+        for (k = 0, found = 0; k < count; k++)
+            found += !strcmp(all[k].name, name) && strlen(all[k].summary) == 1998;
+        CHECK(&t, rc == 0 && found == 1, "listed, the name and the summary whole (%d)", found);
+        nmzc_preset_list_free(all, count);
+        all = NULL;
+        CHECK(&t, nmzc_preset_delete(t.ctx, name) == 0, "deleted");
+        free(path);
+        free(text);
+    }
     CHECK(&t, nmzc_preset_delete(t.ctx, "mine") == 0, "deleted");
     {
         nmzc_failure f;
         rc = nmzc_preset_delete(t.ctx, "mine");
-        nmzc_failure_get(t.ctx, &f);
+        tfail(t.ctx, &f);
         CHECK(&t, rc == -1 && f.failed && strstr(f.message, "no preset named 'mine' (`preset list`)"), "gone (%s)",
               f.message);
         rc = nmzc_preset_restore(t.ctx, "mine", &written);
-        nmzc_failure_get(t.ctx, &f);
+        tfail(t.ctx, &f);
         CHECK(&t, rc == -1 && strstr(f.message, "'mine' is not a preset shipped with the program"), "not shipped (%s)",
               f.message);
     }
@@ -1720,6 +1913,11 @@ static void test_presets_devices(void) {
     tc_free(&u);
     nmzc_finish(t.ctx, 0);
     tc_free(&t);
+    /* (round 5d) the texts are whole and the library's, so they outlive the context (Lab reads them after closing
+     * its reader): they were arrays of 16 to 192 bytes */
+    CHECK(NULL, !strcmp(d.all[0].name, "cpu") && !strncmp(d.all[0].device, "host CPU", 8) && d.all[1].note && d.chosen[0] &&
+                    !strcmp(d.cpu_isa, "reference") && d.cudnn && d.cudnn_reason,
+          "the devices' texts after the context (%s, %s, %s)", d.all[0].device, d.chosen, d.cpu_isa);
     { /* a program's own timeout, where client.conf sets none: a server that never greets is given up on then */
         struct sockaddr_in a;
         socklen_t len = sizeof a;
@@ -1845,7 +2043,7 @@ static void test_no_run_object(void) {
     tc_init(&t, "no run object", dir, 1);
     g_no_run_object = 0;
     for (i = 0; i < 3; i++) run(&t, "version");
-    CHECK(&t, strstr(nmzc_result(t.ctx), "\"version\"") != NULL, "the last result is there");
+    CHECK(&t, strstr(tres(t.ctx), "\"version\"") != NULL, "the last result is there");
     json = nmzc_run_json(t.ctx, 0);
     CHECK(&t, json && !strstr(json, "\"version\""), "no step kept (%s)", json ? json : "");
     free(json);
@@ -1908,8 +2106,9 @@ static void test_no_limits(void) {
     nmzc_profile p;
     nmzc_failure f;
     nmzc_session s;
-    char dir[1100], message[1200], *text, *path, *cmd;
-    int line = -1, kinds[4], k = 0, rc;
+    char dir[1100], *message = NULL, *text, *path, *cmd;
+    int64_t line = -1;
+    int kinds[4], k = 0, rc;
     size_t i;
     snprintf(dir, sizeof dir, "%s/limits", g_dir);
     mkdir(dir, 0700);
@@ -1939,27 +2138,102 @@ static void test_no_limits(void) {
     write_file(t.conf, "default = here\ncheckpoint_minutes = 7\ntransfer_retries = 0\nhashes_kept = 1000\npoll_ms = 250\n"
                        "detach_wait_s = 9\n[here]\nmode = local\nhistory = 300\n");
     chmod(t.conf, 0600);
-    rc = nmzc_profile_read(t.ctx, NULL, &p, message, sizeof message, &line);
+    rc = nmzc_profile_read(t.ctx, NULL, &p, &message, &line);
     CHECK(&t, rc == 0 && p.checkpoint_minutes == 7 && p.transfer_retries == 0 && p.hashes_kept == 1000 && p.poll_ms == 250 &&
-                  p.detach_wait_s == 9 && p.history == 300,
-          "the number settings of client.conf (%d: %s; %d %d %d %d %d %d)", rc, message, p.checkpoint_minutes,
-          p.transfer_retries, p.hashes_kept, p.poll_ms, p.detach_wait_s, p.history);
+                  p.detach_wait_s == 9 && p.history == 300 && p.page_size == 1000 && p.generate_attempts == 50,
+          "the number settings of client.conf (%d: %s; %lld %lld %lld %lld %lld %lld)", rc, message ? message : "",
+          (long long)p.checkpoint_minutes, (long long)p.transfer_retries, (long long)p.hashes_kept,
+          (long long)p.poll_ms, (long long)p.detach_wait_s, (long long)p.history);
+    nmzc_profile_free(&p);
     {
         char *argv[] = {"client_test", NULL};
         int shell = 0;
         CHECK(&t, nmzc_start(t.ctx, 1, argv, &shell) == 0, "a session with them");
-        nmzc_session_get(t.ctx, &s);
-        CHECK(&t, s.history == 300, "the shell's history: client.conf's (%d)", s.history);
+        tsess(t.ctx, &s);
+        CHECK(&t, s.history == 300, "the shell's history: client.conf's (%lld)", (long long)s.history);
     }
     tc_free(&t);
     tc_init(&t, "no limits, defaults", dir, 0);
     write_file(t.conf, "default = here\n[here]\nmode = local\n");
     chmod(t.conf, 0600);
-    rc = nmzc_profile_read(t.ctx, NULL, &p, message, sizeof message, &line);
+    rc = nmzc_profile_read(t.ctx, NULL, &p, &message, &line);
     CHECK(&t, rc == 0 && p.checkpoint_minutes == 30 && p.transfer_retries == 3 && p.hashes_kept == 500 && p.poll_ms == 1000 &&
-                  p.detach_wait_s == 5 && p.history == 200,
+                  p.detach_wait_s == 5 && p.history == 200 && p.page_size == 1000,
           "their defaults: the numbers they were (%d)", rc);
+    nmzc_profile_free(&p);
     tc_free(&t);
+    /* (round 5d) the number settings past an int (they were refused past 2^31 - 1) */
+    tc_init(&t, "no limits, past an int", dir, 0);
+    write_file(t.conf, "default = here\nhashes_kept = 5000000000\n[here]\nmode = local\nhistory = 3000000000\n"
+                       "page_size = 4000000000\ngenerate_attempts = 6000000000\n");
+    chmod(t.conf, 0600);
+    rc = nmzc_profile_read(t.ctx, NULL, &p, &message, &line);
+    CHECK(&t, rc == 0 && p.hashes_kept == 5000000000LL && p.history == 3000000000LL && p.page_size == 4000000000LL &&
+                  p.generate_attempts == 6000000000LL,
+          "number settings past 2^31 - 1, whole (%d: %s)", rc, message ? message : "");
+    free(message);
+    message = NULL;
+    nmzc_profile_free(&p);
+    tc_free(&t);
+    /* (round 5d) a profile's name and its texts of any length: a 3,000-byte [profile] name (cut at 63 bytes before, a
+     * longer one a bad line), its default line, a 5,000-byte token, user name, password, password_env and paths (a
+     * profile with one past nmzc_profile's fixed fields could not be used) */
+    {
+        size_t big = 3000, tl = 5000;
+        char *name = malloc(big + 1), *tokv = malloc(tl + 1), *conf = malloc(4 * big + 6 * tl + 400), *at;
+        if (!name || !tokv || !conf) abort();
+        memset(name, 'p', big);
+        name[big] = '\0';
+        memset(tokv, 't', tl);
+        tokv[tl] = '\0';
+        at = conf;
+        at += sprintf(at, "default = %s\n[%s]\nhost = 127.0.0.1:1\nuser = %s\npassword = %s\npassword_env = E%s\n"
+                          "cudnn_path = /%s\n",
+                      name, name, name, tokv, tokv, tokv);
+        (void)at;
+        memset(&l, 0, sizeof l);
+        l.text = conf;
+        k = 0;
+        while ((rc = nmzc_conf_line_next(&l)) != NMZC_CONF_END && rc != NMZC_CONF_BROKEN)
+            if (rc == NMZC_CONF_SECTION) k = strlen(l.profile) == big;
+        CHECK(NULL, rc == NMZC_CONF_END && k, "a [profile] line of a 3,000-byte name: the name whole");
+        nmzc_conf_line_free(&l);
+        tc_init(&t, "no limits, long texts", dir, 0);
+        write_file(t.conf, conf);
+        chmod(t.conf, 0600);
+        rc = nmzc_profile_read(t.ctx, NULL, &p, &message, &line);
+        CHECK(&t, rc == 0 && !strcmp(p.name, name) && !strcmp(p.user, name) && !strcmp(p.password, tokv) &&
+                      strlen(p.password_env) == tl + 1 && strlen(p.cudnn_path) == tl + 1,
+              "a profile of a 3,000-byte name, user name and 5,000-byte texts: whole (%d: %s)", rc,
+              message ? message : "");
+        free(message);
+        message = NULL;
+        nmzc_profile_free(&p);
+        rc = nmzc_profile_read(t.ctx, name, &p, &message, &line);
+        CHECK(&t, rc == 0 && !strcmp(p.name, name), "--profile of a 3,000-byte name (%d)", rc);
+        free(message);
+        message = NULL;
+        /* the password whole into nmzc_profile (it was refused past 511 bytes) */
+        free(p.password);
+        p.password = NULL;
+        rc = nmzc_profile_password(t.ctx, &p, &message);
+        CHECK(&t, rc == 1 && message && strstr(message, "no password for ") && strlen(message) > big,
+              "no password: the message, the user name whole (%d)", rc);
+        free(message);
+        message = NULL;
+        free(p.password_command);
+        p.password_command = malloc(tl + 20);
+        if (!p.password_command) abort();
+        sprintf(p.password_command, "echo %s", tokv);
+        rc = nmzc_profile_password(t.ctx, &p, &message);
+        CHECK(&t, rc == 0 && !message && p.password && !strcmp(p.password, tokv),
+              "a 5,000-byte password from password_command, whole (%d)", rc);
+        nmzc_profile_free(&p);
+        tc_free(&t);
+        free(name);
+        free(tokv);
+        free(conf);
+    }
     tc_init(&t, "no limits, a wrong one", dir, 0);
     write_file(t.conf, "poll_ms = 0\n");
     chmod(t.conf, 0600);
@@ -1983,7 +2257,7 @@ static void test_no_limits(void) {
     path[3000] = '\0';
     snprintf(cmd, 3200, "load %s.nmz", path);
     CHECK(&t, nmzc_run_line(t.ctx, cmd, NULL) != 0, "load of a file that is not there");
-    nmzc_failure_get(t.ctx, &f);
+    tfail(t.ctx, &f);
     CHECK(&t, f.failed && strstr(f.message, path) != NULL && strlen(f.message) > 3000,
           "the failure's message, whole (%d bytes)", (int)strlen(f.message));
     tc_free(&t);
@@ -2155,16 +2429,16 @@ static void test_sizes_server(void) {
         CHECK(&t, run(&t, "test %s --limit 4294967297", g_xor) == 0 && has(&t.out, ": 4 samples"),
               "--limit past 2^32 too (%s%s)", buf_s(&t.out), buf_s(&t.err));
     } else {
-        nmzc_failure_get(t.ctx, &f);
+        tfail(t.ctx, &f);
         CHECK(&t, fits == 0 && f.failed && strstr(f.message, "a dimension of 4294967297 is past 2^31-1 (2147483647)") &&
-                      strstr(f.message, "needs a newer NeuroMZ server (2.3 or later)"),
+                      strstr(f.message, "cannot read: the server does not have the capability wide-sizes"),
               "nmzc_size_fits: past 2^32 does not fit an older server (%d): %s", fits, f.failed ? f.message : "");
         snprintf(want, sizeof want,
                  "error: server 127.0.0.1:%d: payload_too_large: --limit of 3000000000 is past 2^31-1 (2147483647), which the "
                  "server at 127.0.0.1:%d (",
                  s.port, s.port);
         CHECK(&t, run(&t, "test %s --limit 3000000000", g_xor) != 0 && has(&t.err, want) &&
-                      has(&t.err, "cannot read: it needs a newer NeuroMZ server (2.3 or later)\n") && !has(&t.out, "Tested"),
+                      has(&t.err, "cannot read: the server does not have the capability wide-sizes\n") && !has(&t.out, "Tested"),
               "--limit past 2^31 to an older server: refused before it is sent: %s", buf_s(&t.err));
         CHECK(&t, run(&t, "test %s --limit 4294967297", g_xor) != 0 && has(&t.err, "--limit of 4294967297 is past"),
               "past 2^32: refused whole (not as 1): %s", buf_s(&t.err));
@@ -2173,7 +2447,7 @@ static void test_sizes_server(void) {
         CHECK(&t, run(&t, "train %s --batch 3000000000 --epochs 1", g_xor) != 0 &&
                       has(&t.err, "payload_too_large: --batch of 3000000000 is past"),
               "train --batch past 2^31: refused: %s", buf_s(&t.err));
-        nmzc_failure_get(t.ctx, &f);
+        tfail(t.ctx, &f);
         CHECK(&t, f.failed && !strcmp(f.name, "payload_too_large") && f.code == NMZP_E_PAYLOAD_TOO_LARGE,
               "the failure: payload_too_large (%s)", f.name);
         CHECK(&t, run(&t, "test %s --limit 4", g_xor) == 0 && has(&t.out, ": 4 samples"),
@@ -2183,11 +2457,10 @@ static void test_sizes_server(void) {
     server_stop(&s);
 }
 
-/* A (round 5c): names, tags, labels and counts past the old limits. (Several --tag go through nmzc_start, not a shell
- * line: a shell line with --tag, --detach or --queue-batch before other words frees a word twice, a bug of before
- * this round that is not this round's to fix.) A server with no-fixed-limits takes them whole;
- * one before it (round 4a's) has each refused by the client before it is sent, saying the limit and that the server
- * needs a newer NeuroMZ. */
+/* A (round 5c): names, tags, labels and counts past the old limits. (Several --tag go through nmzc_start, as they did
+ * when a shell line with --tag before other words freed a word twice: fixed in round 5d, test_words_*.) A server with
+ * no-fixed-limits takes them whole; one before it (round 4a's) has each refused by the client before it is sent,
+ * saying the limit and the capability the server lacks (no-fixed-limits; round 5d: it said a version). */
 static char *repeat_char(char c, int n) {
     char *s = malloc((size_t)n + 1);
     if (s) {
@@ -2281,14 +2554,14 @@ static void project_check(const char *dir, int port, const char *tok, const char
     write_file(u.conf, conf);
     chmod(u.conf, 0600);
     rc = nmzc_start(u.ctx, 5, (char **)argv, &shell);
-    nmzc_failure_get(u.ctx, &f);
+    tfail(u.ctx, &f);
     if (nfl)
-        CHECK(&u, rc != 0 && f.reached && strstr(f.message, project) && !strstr(f.message, "newer NeuroMZ"),
+        CHECK(&u, rc != 0 && f.reached && strstr(f.message, project) && !strstr(f.message, "does not have the capability"),
               "a project of %d characters goes whole: the server answers for it (%s)", (int)strlen(project), f.message);
     else
         CHECK(&u, rc != 0 && !strcmp(f.name, "bad_request") && strstr(f.message, "the project '") &&
                       strstr(f.message, "' has 100 characters, more than the server at 127.0.0.1:") &&
-                      strstr(f.message, "it needs a newer NeuroMZ server (2.3 or later)"),
+                      strstr(f.message, "the server does not have the capability no-fixed-limits"),
               "a project of 100: refused before it is sent: %s (%s)", f.message, f.name);
     tc_free(&u);
 }
@@ -2367,14 +2640,14 @@ static void test_names_server(void) {
               "test --batch 2000000 (past the old 1000000) (%s)", buf_s(&t.err));
         CHECK(&t, run(&t, "train %s --epochs 1 --checkpoint-every 200000", g_xor) == 0,
               "--checkpoint-every 200000 (past the old 100000) (%s)", buf_s(&t.err));
-        CHECK(&t, run(&t, "new 2 4 1 --name %s", m300) != 0 && has(&t.err, "invalid_name: ") && !has(&t.err, "newer NeuroMZ"),
+        CHECK(&t, run(&t, "new 2 4 1 --name %s", m300) != 0 && has(&t.err, "invalid_name: ") && !has(&t.err, "does not have the capability"),
               "a name of 300: the server's own refusal, its file system's limit (%s)", buf_s(&t.err));
         project_check(dir, s.port, tok, p100, 1);
         CHECK(&t, run(&t, "import %s --name nm-many", many) != 0 && has(&t.err, "error: server 127.0.0.1:") &&
-                      !has(&t.err, "newer NeuroMZ") && !has(&t.err, "at most 16"),
+                      !has(&t.err, "does not have the capability") && !has(&t.err, "at most 16"),
               "an import of 22 files (past the old 16) is sent, and the server answers for its content (%s)", buf_s(&t.err));
     } else {
-        const char *newer = "it needs a newer NeuroMZ server (2.3 or later)";
+        const char *newer = "the server does not have the capability no-fixed-limits";
         CHECK(&t, run(&t, "new 2 4 1 --name %s", m100) != 0 && has(&t.err, "bad_request: the model name '") &&
                       has(&t.err, "' has 100 characters, more than the server at 127.0.0.1:") &&
                       has(&t.err, "takes (a name of at most 64 characters): ") && has(&t.err, newer),
@@ -2432,6 +2705,27 @@ static void test_names_server(void) {
             tc_free(&u);
         }
     }
+    { /* (round 5d) a model's name made from its file's: whole with a server that has no-fixed-limits (it was cut at 64
+       * characters), cut at 64 for an older one, which takes no longer name */
+        char *file = malloc(strlen(dir) + 120), *cut = repeat_char('f', 64), *f100 = repeat_char('f', 100);
+        char *as_cut = malloc(200), *as_whole = malloc(200); /* (" as model NAME (": the name, not the file's path) */
+        if (!file || !cut || !f100 || !as_cut || !as_whole) abort();
+        sprintf(file, "%s/%s.nmz", dir, f100);
+        sprintf(as_cut, " as model %s (", cut);
+        sprintf(as_whole, " as model %s (", f100);
+        CHECK(&t, run(&t, "load nm-xor") == 0 && run(&t, "save %s", file) == 0, "nm-xor saved as a file of a 100-character name");
+        CHECK(&t, run(&t, "load %s", file) == 0, "and loaded (%s)", buf_s(&t.err));
+        if (nfl == 1)
+            CHECK(&t, has(&t.out, as_whole), "the model named after the file, all 100 characters (%s)", buf_s(&t.out));
+        else
+            CHECK(&t, has(&t.out, as_cut), "an older server: the name cut at 64 characters (%s)", buf_s(&t.out));
+        remove(file);
+        free(as_cut);
+        free(as_whole);
+        free(file);
+        free(cut);
+        free(f100);
+    }
     tc_free(&t);
 out:
     server_stop(&s);
@@ -2442,6 +2736,490 @@ out:
     free(a100);
     free(p100);
     free(m300);
+}
+
+/* ------------------------------------------------------------ the words of a line (round 5d, A1)
+ *
+ * A line whose command reads options out of its words (--verbose, --full, --explain, --help, --detach, --queue-batch,
+ * --tag, trace's --no-weights, the server commands' --user, --project, --add, ...) and has more words after them freed
+ * some words twice: those options were taken out of the caller's own list of words, by shifting it, and the caller then
+ * freed the list by its old count (`train X --tag a --epochs 1`). Every option of every command, as the commands' help
+ * lists them (their option tables: generated, not chosen by hand), in every place on a line (first, in the middle,
+ * last, last without its value, twice, as a flag), through nmzc_run_line and through nmzc_split_line + nmzc_run (whose
+ * caller's list must not change); the sanitizer build stops at the first word freed twice. */
+
+typedef struct strs {
+    char **v;
+    int n, cap;
+} strs;
+
+static int strs_has(const strs *s, const char *x) {
+    int i;
+    for (i = 0; i < s->n; i++)
+        if (!strcmp(s->v[i], x)) return 1;
+    return 0;
+}
+
+static void strs_add_n(strs *s, const char *x, size_t len) {
+    char *d;
+    if (!(d = malloc(len + 1))) abort();
+    memcpy(d, x, len);
+    d[len] = '\0';
+    if (strs_has(s, d)) {
+        free(d);
+        return;
+    }
+    if (s->n == s->cap) {
+        char **nv = realloc(s->v, (size_t)(s->cap = s->cap ? s->cap * 2 : 16) * sizeof *nv);
+        if (!nv) abort();
+        s->v = nv;
+    }
+    s->v[s->n++] = d;
+}
+
+static void strs_add(strs *s, const char *x) { strs_add_n(s, x, strlen(x)); }
+
+static void strs_free(strs *s) {
+    int i;
+    for (i = 0; i < s->n; i++) free(s->v[i]);
+    free(s->v);
+    memset(s, 0, sizeof *s);
+}
+
+/* the options a help text names: --word, --word=, -x */
+static void help_options(const char *text, strs *opts) {
+    const char *p = text;
+    for (; *p; p++) {
+        size_t k = 0;
+        if (*p != '-' || (p > text && (isalnum((unsigned char)p[-1]) || p[-1] == '-'))) continue;
+        if (p[1] == '-' && isalpha((unsigned char)p[2])) {
+            k = 2;
+            while (isalnum((unsigned char)p[k]) || p[k] == '-') k++;
+            if (p[k] == '=') k++;
+        } else if (isalpha((unsigned char)p[1]) && !isalnum((unsigned char)p[2]) && p[2] != '-') {
+            k = 2;
+        }
+        if (k) {
+            strs_add_n(opts, p, k);
+            p += k - 1;
+        }
+    }
+}
+
+/* The commands' forms ("train", "jobs list", "quota set": the usage's words up to the first option or placeholder),
+ * each with the options its command's help names */
+typedef struct form {
+    char *prefix;
+    strs opts;
+} form;
+
+static int command_forms(tc *t, form **out) {
+    strs names = {0};
+    form *f = NULL;
+    int nf = 0, cap = 0, i;
+    const char *p;
+    char *help;
+    if (run(t, "help") != 0) return 0;
+    help = strdup(buf_s(&t->out));
+    if (!help) abort();
+    for (p = help; *p;) { /* "  train      train on data files" */
+        const char *e = strchr(p, '\n');
+        size_t len = e ? (size_t)(e - p) : strlen(p), k = 2;
+        if (len > 2 && p[0] == ' ' && p[1] == ' ' && (islower((unsigned char)p[2]) || p[2] == '!')) {
+            while (k < len && p[k] != ' ') k++;
+            strs_add_n(&names, p + 2, k - 2);
+        }
+        p += len + (e ? 1 : 0);
+    }
+    free(help);
+    for (i = 0; i < names.n; i++) {
+        strs opts = {0}, prefixes = {0};
+        const char *u;
+        int j;
+        if (run(t, "help %s", names.v[i]) != 0 && !t->out.n) continue;
+        help_options(buf_s(&t->out), &opts);
+        u = strstr(buf_s(&t->out), "usage: ");
+        if (u) { /* each form of the usage: "jobs list [--state S] ... | jobs show ID ..." */
+            const char *end = strchr(u, '\n');
+            u += 7;
+            while (u && *u && (!end || u < end)) {
+                const char *bar = strstr(u, " | "), *stop = bar && (!end || bar < end) ? bar : end ? end : u + strlen(u);
+                const char *w = u, *sp;
+                size_t plen = 0;
+                int words = 0;
+                while (w < stop && words < 2) { /* the command, and a word of its own after it (a subcommand) */
+                    size_t wl;
+                    sp = w;
+                    while (sp < stop && *sp != ' ' && *sp != '|') sp++;
+                    wl = (size_t)(sp - w);
+                    if (!wl || (words && !islower((unsigned char)w[0]))) break;
+                    if (words == 0 && (wl != strlen(names.v[i]) || strncmp(w, names.v[i], wl))) break;
+                    plen = (size_t)(sp - u);
+                    words++;
+                    while (sp < stop && *sp != ' ') sp++; /* (cancel|retry|delete: the first) */
+                    w = sp + 1;
+                }
+                if (words) strs_add_n(&prefixes, u, plen);
+                u = bar && (!end || bar < end) ? bar + 3 : NULL;
+            }
+        }
+        if (!strs_has(&prefixes, names.v[i])) strs_add(&prefixes, names.v[i]);
+        for (j = 0; j < prefixes.n; j++) {
+            int k;
+            if (nf == cap) {
+                form *nfm = realloc(f, (size_t)(cap = cap ? cap * 2 : 32) * sizeof *nfm);
+                if (!nfm) abort();
+                f = nfm;
+            }
+            memset(&f[nf], 0, sizeof f[nf]);
+            f[nf].prefix = strdup(prefixes.v[j]);
+            if (!f[nf].prefix) abort();
+            for (k = 0; k < opts.n; k++) strs_add(&f[nf].opts, opts.v[k]);
+            nf++;
+        }
+        strs_free(&opts);
+        strs_free(&prefixes);
+    }
+    strs_free(&names);
+    *out = f;
+    return nf;
+}
+
+/* one line both ways: nmzc_run_line, and its words to nmzc_run (they must be as they were after it) */
+static int line_both(tc *t, const char *line) {
+    char **w = NULL, **was = NULL;
+    const char *err = NULL;
+    int n, same = 1, i;
+    run(t, "%s", line);
+    n = nmzc_split_line(t->ctx, line, &w, &err);
+    if (n > 0) {
+        if (!(was = malloc((size_t)n * sizeof *was))) abort();
+        memcpy(was, w, (size_t)n * sizeof *was);
+        buf_clear(&t->out);
+        buf_clear(&t->err);
+        nmzc_run(t->ctx, n, w);
+        for (i = 0; i < n; i++) same &= w[i] == was[i];
+        free(was);
+    }
+    nmzc_free_words(w, n);
+    return same;
+}
+
+/* every option of every form, every place; global: the options of the command line too (`help options`) */
+static int words_all(tc *t, const char *what, int *lines) {
+    static const char *const special[] = {"--verbose", "--full", "--explain", "--help", "-h", "--", "--detach", "--tag",
+                                          "--queue-batch", "--queue-batch=nmzv", "--no-weights", "--user", "--project",
+                                          NULL};
+    form *f = NULL;
+    strs global = {0};
+    int nf = command_forms(t, &f), i, j, k, changed = 0, n_opts = 0;
+    char *line;
+    if (run(t, "help options") == 0) help_options(buf_s(&t->out), &global);
+    if (!(line = malloc(4096))) abort();
+    for (i = 0; i < nf; i++) {
+        strs all = {0};
+        for (k = 0; k < f[i].opts.n; k++) strs_add(&all, f[i].opts.v[k]);
+        for (k = 0; special[k]; k++) strs_add(&all, special[k]);
+        if (i == 0)
+            for (k = 0; k < global.n; k++) strs_add(&all, global.v[k]);
+        n_opts += all.n;
+        for (j = 0; j < all.n; j++) {
+            const char *P = f[i].prefix, *o = all.v[j];
+            static const char *const shapes[] = {"%s %s nmzv nmzw nmzw",     "%s nmzw %s nmzv nmzw", "%s nmzw nmzw %s nmzv",
+                                                 "%s nmzw nmzw %s",          "%s %s nmzv nmzw %s nmzv nmzw",
+                                                 "%s %s nmzw nmzw",          NULL};
+            for (k = 0; shapes[k]; k++) {
+                if (k == 4) snprintf(line, 4096, shapes[k], P, o, o);
+                else snprintf(line, 4096, shapes[k], P, o);
+                changed += !line_both(t, line);
+                (*lines)++;
+            }
+        }
+        strs_free(&all);
+    }
+    printf("(%s: %d forms of the commands, %d options in all, %d lines)\n", what, nf, n_opts, *lines);
+    CHECK(NULL, nf > 40 && n_opts > 400, "%s: the commands' option tables, from their help (%d forms, %d options)", what, nf,
+          n_opts);
+    for (i = 0; i < nf; i++) {
+        free(f[i].prefix);
+        strs_free(&f[i].opts);
+    }
+    free(f);
+    strs_free(&global);
+    free(line);
+    return changed;
+}
+
+static void test_words_local(void) {
+    tc t;
+    char dir[1100], cwd[4096];
+    int lines = 0, changed;
+    snprintf(dir, sizeof dir, "%s/words", g_dir);
+    mkdir(dir, 0700);
+    if (!getcwd(cwd, sizeof cwd)) abort();
+    if (chdir(dir)) abort(); /* (what a line writes, it writes here) */
+    tc_init(&t, "words, local", dir, 0);
+    changed = words_all(&t, "words, local", &lines);
+    CHECK(NULL, changed == 0, "words, local: nmzc_run leaves its caller's words as they were (%d lines changed them)",
+          changed);
+    CHECK(NULL, lines > 2000, "words, local: every option in every place ran, no word freed twice (%d lines)", lines);
+    { /* (round 5d) the steps of a schedule are the library's lists since its 2.3.0: a set that fails puts the stored
+       * ones back (a copy of its own, not one by value of lists the net gives back), and a run's --lr-steps of 40
+       * steps, past the old 16, are freed with its options (the sanitizer build tells a leak) */
+        char steps[1024];
+        int k, n = 0;
+        for (k = 0; k < 39; k++) n += snprintf(steps + n, sizeof steps - (size_t)n, "%.4fx1,", 0.1 - k * 0.002);
+        snprintf(steps + n, sizeof steps - (size_t)n, "0.0011");
+        CHECK(&t, run(&t, "new 2 4 1 --name lrs --seed 1") == 0, "a model for the steps");
+        CHECK(&t, run(&t, "set lr-steps 0.1x2,0.01") == 0, "set lr-steps (%s)", buf_s(&t.err));
+        CHECK(&t, run(&t, "set lr-steps 0.2x1,0.02 optimizer nothing") != 0, "a set that fails (%s)", buf_s(&t.err));
+        CHECK(&t, run(&t, "train %s --epochs 3 --verbose", g_xor) == 0 && has(&t.out, "rate steps 0.1 x2, 0.01"),
+              "the stored steps after the undo, as they were (%s)", buf_s(&t.out));
+        CHECK(&t, run(&t, "train %s --epochs 2 --verbose --lr-steps %s", g_xor, steps) == 0 && has(&t.out, ", 0.0011") &&
+                      has(&t.out, "rate steps 0.1 x1, 0.098 x1"),
+              "a run of 40 steps, its line whole (%s)", buf_s(&t.err));
+        CHECK(&t, run(&t, "trace 0 1 -t 1 --lr-steps %s", steps) == 0 && run(&t, "step 0 1 -t 1 --lr-steps %s", steps) == 0,
+              "trace and step with 40 steps (%s)", buf_s(&t.err));
+        CHECK(&t, run(&t, "set lr-steps %s", steps) == 0 && run(&t, "train %s --epochs 2 --verbose", g_xor) == 0 &&
+                      has(&t.out, ", 0.0011") && has(&t.out, "rate steps 0.1 x1, 0.098 x1"),
+              "set lr-steps of 40: stored whole, and trained with (%s)", buf_s(&t.err));
+    }
+    tc_free(&t);
+    if (chdir(cwd)) abort();
+}
+
+static void test_words_server(void) {
+    server s;
+    tc t;
+    char dir[1100], tok_path[1200], conf[2400], cwd[4096];
+    const char *tok = "client-test-words-token-0123456789abcdef";
+    int lines = 0, changed;
+    memset(&s, 0, sizeof s);
+    snprintf(dir, sizeof dir, "%s/words-srv", g_dir);
+    mkdir(dir, 0700);
+    path_in(tok_path, sizeof tok_path, dir, "tokens.conf");
+    snprintf(conf, sizeof conf, "admin admin %s\n", tok);
+    write_file(tok_path, conf);
+    if (server_start(&s, "words-srv", NULL, NULL)) {
+        CHECK(NULL, 0, "the test server did not start (see %s/server.out)", s.dir);
+        server_stop(&s);
+        return;
+    }
+    if (!getcwd(cwd, sizeof cwd)) abort();
+    if (chdir(dir)) abort();
+    tc_init(&t, "words, server", dir, 0);
+    snprintf(conf, sizeof conf, "default = srv\n[srv]\nhost = 127.0.0.1:%d\ntoken = %s\nsave = server\ncompress = no\n",
+             s.port, tok);
+    write_file(t.conf, conf);
+    chmod(t.conf, 0600);
+    {
+        char *argv[] = {"client_test", NULL};
+        int shell = 0;
+        CHECK(NULL, nmzc_start(t.ctx, 1, argv, &shell) == 0, "words, server: a session on the server");
+    }
+    changed = words_all(&t, "words, server", &lines);
+    CHECK(NULL, changed == 0, "words, server: nmzc_run leaves its caller's words as they were (%d lines changed them)",
+          changed);
+    CHECK(NULL, lines > 2000, "words, server: every option in every place ran, no word freed twice (%d lines)", lines);
+    { /* the line of the report, and the start's own words: nmzc_start leaves them as they were too */
+        tc u;
+        const char *const av[] = {"client_test", "train", "nmzw.csv", "--tag", "a", "--epochs", "1", "--detach",
+                                  "--queue-batch", "b1", "--verbose", NULL};
+        const char *was[11];
+        int shell = 0, ok = 1;
+        memcpy(was, av, sizeof was);
+        tc_init(&u, "words, server: the start", dir, 0);
+        write_file(u.conf, conf);
+        chmod(u.conf, 0600);
+        nmzc_start(u.ctx, 11, (char **)av, &shell);
+        for (lines = 0; lines < 11; lines++) ok &= av[lines] == was[lines];
+        CHECK(NULL, ok, "words, server: nmzc_start leaves its caller's words as they were");
+        CHECK(&u, run(&u, "new 2 4 1 --name words-xor") == 0, "words, server: a model (%s)", buf_s(&u.err));
+        CHECK(NULL, run(&u, "train nmzw.csv --tag a --epochs 1") != 0 && has(&u.err, "nmzw.csv"),
+              "words, server: `train X --tag a --epochs 1` (the report's line) fails for its file alone: %s",
+              buf_s(&u.err));
+        tc_free(&u);
+    }
+    tc_free(&t);
+    if (chdir(cwd)) abort();
+    server_stop(&s);
+}
+
+/* ------------------------------------------------------------ one context, two threads (round 5d, A2)
+ *
+ * A program (Lab) asks how the connection stands (nmzc_link_get, nmzc_session_get, nmzc_has) from one thread while
+ * another runs requests on the same context: nmzc_link_get read the connection without a lock, and a reconnection
+ * on the other thread (nmzc_disconnect, then a request) freed what it was reading. Here one thread drops the
+ * connection and asks again, over and over, while this one reads the link and the session; the sanitizers see a
+ * word read after it was freed, or two threads at the same memory. */
+
+typedef struct link_worker {
+    tc *t;
+    int rounds, failed;
+    atomic_int done;
+} link_worker;
+
+static void *link_requests(void *arg) {
+    link_worker *w = arg;
+    int i;
+    for (i = 0; i < w->rounds; i++) {
+        nmzp_buf b;
+        nmzp_mw mw;
+        nmzp_val *answer = NULL;
+        nmzc_disconnect(w->t->ctx);
+        nmzp_buf_init(&b);
+        nmzp_mw_init(&mw, &b);
+        nmzp_mw_map(&mw);
+        nmzp_mw_kstr(&mw, "op", "models.list");
+        nmzp_mw_end_map(&mw);
+        if (nmzc_ask(w->t->ctx, b.data, b.len, &answer) != 0) w->failed++;
+        nmzp_val_free(answer);
+        nmzp_buf_free(&b);
+        if (i % 3 == 0 && nmzc_has(w->t->ctx, "events") != 1) w->failed++;
+        if (i % 5 == 0 && run(w->t, "models list") != 0) w->failed++;
+    }
+    atomic_store(&w->done, 1);
+    return NULL;
+}
+
+static void test_link_threads(void) {
+    server s;
+    tc t;
+    pthread_t th;
+    link_worker w;
+    char dir[1100], tok_path[1200], conf[2400];
+    const char *tok = "client-test-link-token-0123456789abcdef";
+    long reads = 0, odd = 0, results = 0;
+    memset(&s, 0, sizeof s);
+    snprintf(dir, sizeof dir, "%s/link-srv", g_dir);
+    mkdir(dir, 0700);
+    path_in(tok_path, sizeof tok_path, dir, "tokens.conf");
+    snprintf(conf, sizeof conf, "admin admin %s\n", tok);
+    write_file(tok_path, conf);
+    if (server_start(&s, "link-srv", NULL, NULL)) {
+        CHECK(NULL, 0, "the test server did not start (see %s/server.out)", s.dir);
+        server_stop(&s);
+        return;
+    }
+    tc_init(&t, "link, two threads", dir, 0);
+    snprintf(conf, sizeof conf, "default = srv\n[srv]\nhost = 127.0.0.1:%d\ntoken = %s\nsave = server\ncompress = no\n",
+             s.port, tok);
+    write_file(t.conf, conf);
+    chmod(t.conf, 0600);
+    {
+        char *argv[] = {"client_test", NULL};
+        int shell = 0;
+        CHECK(&t, nmzc_start(t.ctx, 1, argv, &shell) == 0, "link: a session on the server");
+    }
+    memset(&w, 0, sizeof w);
+    w.t = &t;
+    w.rounds = 200;
+    pthread_create(&th, NULL, link_requests, &w);
+    while (!atomic_load(&w.done)) { /* (the link, the session and the failure, read while the other thread connects,
+                                     * asks and disconnects: each the caller's copy, freed here) */
+        nmzc_link l;
+        nmzc_session ss;
+        nmzc_failure f;
+        size_t n;
+        nmzc_link_get(t.ctx, &l);
+        n = strlen(l.server) + strlen(l.server_version) + strlen(l.auth);
+        if (l.greeted && strcmp(l.server, "neuromz-server")) odd++;
+        nmzc_link_free(&l);
+        nmzc_session_get(t.ctx, &ss);
+        n += ss.host ? strlen(ss.host) : 0;
+        n += ss.server_line ? strlen(ss.server_line) : 0;
+        n += ss.model ? strlen(ss.model) : 0;
+        if (!ss.remote || n == 0) odd++;
+        nmzc_session_free(&ss);
+        nmzc_failure_get(t.ctx, &f); /* (round 5d: it read the failure without the lock) */
+        if (!f.message || !f.server_message || !f.job || (f.failed && !f.message[0] && !f.server_message[0] && !f.name[0]))
+            odd++;
+        nmzc_failure_free(&f);
+        if (reads % 64 == 0) { /* the last result and its text: copies, made under the lock (they wait for the call) */
+            char *r = nmzc_result(t.ctx), *o = nmzc_result_text(t.ctx, NMZC_OUT);
+            if (!r || !o) odd++;
+            else results += strlen(r) + strlen(o) > 0;
+            free(r);
+            free(o);
+        }
+        reads++;
+    }
+    pthread_join(th, NULL);
+    printf("(link: %d rounds of requests, %ld reads of the link, the session and the failure meanwhile, %ld results)\n",
+           w.rounds, reads, results);
+    CHECK(NULL, w.failed == 0, "link: every request on the other thread worked (%d failed)", w.failed);
+    CHECK(NULL, odd == 0 && reads > 0, "link: what the link and the session said was whole and sane (%ld of %ld odd)", odd,
+          reads);
+    {
+        nmzc_link l;
+        nmzc_link_get(t.ctx, &l);
+        CHECK(&t, l.connected && l.greeted && !strcmp(l.server, "neuromz-server") && l.server_version[0] &&
+                      !strcmp(l.auth, "hmac-sha256"),
+              "link: afterwards, as it stands (%d %d %s %s %s)", l.connected, l.greeted, l.server, l.server_version, l.auth);
+        nmzc_link_free(&l);
+    }
+    tc_free(&t);
+    server_stop(&s);
+}
+
+/* (round 5d) the link's, the session's and the failure's texts are the caller's copies: a program that keeps one
+ * context for its whole run and asks after every command (Lab) does not make the context grow. Before, each
+ * distinct text (a model's file, a server line) was kept in the context until nmzc_destroy. Here 3,000 saves to
+ * distinct files of 200-character names, each followed by the three getters, must leave the heap where it was. */
+#if defined(__SANITIZE_ADDRESS__)
+size_t __sanitizer_get_current_allocated_bytes(void); /* (the sanitizer's own; GCC has no header for it) */
+static size_t heap_now(void) { return __sanitizer_get_current_allocated_bytes(); }
+#elif defined(__GLIBC__) && (__GLIBC__ > 2 || __GLIBC_MINOR__ >= 33)
+#include <malloc.h>
+static size_t heap_now(void) {
+    struct mallinfo2 mi = mallinfo2();
+    return mi.uordblks + mi.hblkhd; /* (the heap's blocks and the mmapped ones) */
+}
+#else
+static size_t heap_now(void) { return 0; } /* (no way to ask here: the check passes, the saves are still checked) */
+#endif
+
+static void test_getters_bounded(void) {
+    tc t;
+    char dir[1100], *pad = repeat_char('p', 200); /* (a file name: 255 bytes at most) */
+    size_t before = 0, after;
+    int i, saved = 0;
+    if (!pad) abort();
+    snprintf(dir, sizeof dir, "%s/getters", g_dir);
+    mkdir(dir, 0700);
+    g_no_run_object = 1; /* (as Lab: the run's steps, kept for --json's object at the end, would grow by design) */
+    tc_init(&t, "getters, bounded", dir, 0);
+    g_no_run_object = 0;
+    CHECK(&t, run(&t, "new 2 2 1 --seed 1") == 0, "a model to save");
+    for (i = 0; i < 3200; i++) {
+        nmzc_link l;
+        nmzc_session ss;
+        nmzc_failure f;
+        if (i == 200) before = heap_now(); /* (after the first ones: the buffers that grow once have grown) */
+        saved += run(&t, "save %s/%s-%04d.nmz", dir, pad, i) == 0;
+        nmzc_link_get(t.ctx, &l);
+        nmzc_session_get(t.ctx, &ss);
+        nmzc_failure_get(t.ctx, &f);
+        if (!ss.file || !strstr(ss.file, pad)) saved = -100000;
+        nmzc_link_free(&l);
+        nmzc_session_free(&ss);
+        nmzc_failure_free(&f);
+        {
+            char *name = malloc(strlen(dir) + 220);
+            if (!name) abort();
+            sprintf(name, "%s/%s-%04d.nmz", dir, pad, i);
+            remove(name);
+            free(name);
+        }
+    }
+    after = heap_now();
+    printf("(getters: the heap %zu bytes before the 3,000 last saves, %zu after)\n", before, after);
+    CHECK(&t, saved == 3200, "3,200 saves to distinct files, the session naming each (%d)", saved);
+    CHECK(&t, after < before + 256 * 1024,
+          "the heap after 3,000 more distinct files: %zu bytes more (it grew by about 0.7 MB before: each file kept)",
+          after > before ? after - before : 0);
+    tc_free(&t);
+    free(pad);
 }
 
 static void test_generate_step(void) {
@@ -2457,7 +3235,7 @@ static void test_generate_step(void) {
         size_t n = u.out.n;
         while (n > 0 && u.out.p[n - 1] == '\n') n--;
         snprintf(want, sizeof want, "\"text\": \"%.*s\"", (int)n, u.out.p);
-        CHECK(&u, strstr(nmzc_result(u.ctx), want) != NULL, "the step has the text (%s): %s", want, nmzc_result(u.ctx));
+        CHECK(&u, strstr(tres(u.ctx), want) != NULL, "the step has the text (%s): %s", want, tres(u.ctx));
     }
     /* chat: a turn that fails is said, and the next prompt goes on (round 4a, item 8) */
     CHECK(&u, run(&u, "new text 16 16:embed 16 29:out --vocab %s --seed 1 --chat-user \"u \" --chat-agent \"a \"", vocab) == 0,
@@ -2470,12 +3248,17 @@ static void test_generate_step(void) {
     tc_free(&u);
 }
 
+/* --only NAME: the tests whose function's name has NAME, alone (a quicker run while working on one) */
+static const char *g_only;
+#define TEST(f) (!g_only || strstr(#f, g_only) ? f() : (void)0)
+
 int main(int argc, char **argv) {
     const char *tmp = getenv("TMPDIR");
     int i, keep = 0;
     for (i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--server") && i + 1 < argc) g_server = argv[++i];
         else if (!strcmp(argv[i], "--keep")) keep = 1;
+        else if (!strcmp(argv[i], "--only") && i + 1 < argc) g_only = argv[++i];
     }
     if (g_server && !g_server[0]) g_server = NULL;
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -2494,33 +3277,38 @@ int main(int argc, char **argv) {
     path_in(g_model, sizeof g_model, g_dir, "m.nmz");
     write_file(g_xor, "x1,x2,xor\n0,0,0\n0,1,1\n1,0,1\n1,1,0\n");
     write_big(g_big, 4000);
-    test_cuda_module_own(); /* (first: the library asks for the CUDA module once per process) */
-    test_basics();
-    test_queue_nan();
-    test_models_local();
-    test_progress_and_stop();
-    test_failure_and_turns();
-    test_threads();
-    test_generate_step();
-    test_reply_timeout();
-    test_download_stop();
-    test_two_settings();
-    test_connect_refused();
-    test_early_failures();
-    test_for_programs();
-    test_presets_devices();
-    test_no_run_object();
-    test_no_limits();
-    test_sizes_local();
-    test_wide_layouts();
+    TEST(test_cuda_module_own); /* (first: the library asks for the CUDA module once per process) */
+    TEST(test_basics);
+    TEST(test_queue_nan);
+    TEST(test_models_local);
+    TEST(test_progress_and_stop);
+    TEST(test_failure_and_turns);
+    TEST(test_threads);
+    TEST(test_generate_step);
+    TEST(test_reply_timeout);
+    TEST(test_download_stop);
+    TEST(test_two_settings);
+    TEST(test_connect_refused);
+    TEST(test_early_failures);
+    TEST(test_for_programs);
+    TEST(test_presets_devices);
+    TEST(test_no_run_object);
+    TEST(test_no_limits);
+    TEST(test_words_local);
+    TEST(test_getters_bounded);
+    TEST(test_sizes_local);
+    TEST(test_wide_layouts);
     if (g_server) {
-        test_sizes_server(); /* (with --server PATH of round 4a's server: the refusals; of this one: read whole) */
-        test_names_server(); /* (the same for the fixed limits of names and counts, round 5c) */
-        test_server_tokens();
-        test_server_users();
+        TEST(test_sizes_server); /* (with --server PATH of round 4a's server: the refusals; of this one: read whole) */
+        TEST(test_names_server); /* (the same for the fixed limits of names and counts, round 5c) */
+        TEST(test_words_server); /* (every option in every place of a line, round 5d) */
+        TEST(test_link_threads); /* (one context, two threads: the link read while the other asks, round 5d) */
+        TEST(test_server_tokens);
+        TEST(test_server_users);
     } else
         printf("(no --server: the server checks are skipped)\n");
     if (!keep) nftw(g_dir, rm_one, 16, FTW_DEPTH | FTW_PHYS);
+    kept_free_all();
     printf("%d checks, %d failed\n", g_checks, g_fails);
     return g_fails ? 1 : 0;
 }

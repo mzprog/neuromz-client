@@ -10,6 +10,7 @@
  *   absolute paths       realpath                 _wfullpath
  *   monotonic time       clock_gettime            QueryPerformanceCounter
  *   a shell command      system (sh -c)           _wsystem (cmd.exe /c) on the UTF-16 line
+ *   a context's lock     pthread_mutex (recursive) CRITICAL_SECTION
  *
  * Anything else is the C standard library. */
 #if defined(_WIN32)
@@ -33,6 +34,7 @@
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
+#include <pthread.h>
 #define NMZ_POSIX 1
 #endif
 
@@ -204,9 +206,9 @@ int nmzci_remove_file(const char *path) { /* UTF-8; 0 = removed */
 
 int nmzci_file_exists(const char *path) {
 #if defined(_WIN32)
-    struct _stat st;
+    struct _stati64 st; /* (64-bit: _wstat's 32-bit size fails, EOVERFLOW, for a file of 2 GiB or more) */
     wchar_t *wp = widen(path);
-    int ok = wp && _wstat(wp, &st) == 0 && (st.st_mode & _S_IFREG);
+    int ok = wp && _wstati64(wp, &st) == 0 && (st.st_mode & _S_IFREG);
     free(wp);
     return ok;
 #elif defined(NMZ_POSIX)
@@ -672,13 +674,18 @@ int nmzci_glob(const char *pattern, char ***out, int *n) { return glob_ex(patter
 
 int nmzci_glob_all(const char *pattern, char ***out, int *n) { return glob_ex(pattern, out, n, 1); }
 
-void nmzci_sleep_ms(int ms) {
+void nmzci_sleep_ms(int64_t ms) {
 #if defined(_WIN32)
-    Sleep((DWORD)ms);
+    while (ms > 0) { /* (Sleep takes a DWORD: a longer wait in parts) */
+        DWORD part = ms > 86400000 ? 86400000 : (DWORD)ms;
+        Sleep(part);
+        ms -= part;
+    }
 #else
     struct timespec ts;
-    ts.tv_sec = ms / 1000;
-    ts.tv_nsec = (long)(ms % 1000) * 1000000L;
+    if (ms <= 0) return;
+    ts.tv_sec = (time_t)(ms / 1000);
+    ts.tv_nsec = (long)(ms % 1000) * 1000000L; /* (timespec's own type: below 10^9) */
     nanosleep(&ts, NULL);
 #endif
 }
@@ -714,5 +721,78 @@ int nmzci_file_stamp(const char *path, long long *size, long long *mtime) {
     (void)path;
     *size = *mtime = 0;
     return -1;
+#endif
+}
+
+/* ------------------------------------------------------------ a context's lock (round 5d) */
+
+struct nmzci_lock {
+#if defined(_WIN32)
+    CRITICAL_SECTION cs; /* (a thread may enter one again while it holds it) */
+#elif defined(NMZ_POSIX)
+    pthread_mutex_t m;
+#else
+    int none;
+#endif
+};
+
+nmzci_lock *nmzci_lock_new(void) {
+    nmzci_lock *k = calloc(1, sizeof *k);
+    if (!k) return NULL;
+#if defined(_WIN32)
+    InitializeCriticalSection(&k->cs);
+#elif defined(NMZ_POSIX)
+    {
+        pthread_mutexattr_t a;
+        int bad = pthread_mutexattr_init(&a) != 0;
+        bad = bad || pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE) != 0 || pthread_mutex_init(&k->m, &a) != 0;
+        pthread_mutexattr_destroy(&a);
+        if (bad) {
+            free(k);
+            return NULL;
+        }
+    }
+#endif
+    return k;
+}
+
+void nmzci_lock_free(nmzci_lock *k) {
+    if (!k) return;
+#if defined(_WIN32)
+    DeleteCriticalSection(&k->cs);
+#elif defined(NMZ_POSIX)
+    pthread_mutex_destroy(&k->m);
+#endif
+    free(k);
+}
+
+void nmzci_lock_take(nmzci_lock *k) {
+#if defined(_WIN32)
+    EnterCriticalSection(&k->cs);
+#elif defined(NMZ_POSIX)
+    pthread_mutex_lock(&k->m);
+#else
+    (void)k;
+#endif
+}
+
+int nmzci_lock_try(nmzci_lock *k) {
+#if defined(_WIN32)
+    return TryEnterCriticalSection(&k->cs) != 0;
+#elif defined(NMZ_POSIX)
+    return pthread_mutex_trylock(&k->m) == 0;
+#else
+    (void)k;
+    return 1;
+#endif
+}
+
+void nmzci_lock_give(nmzci_lock *k) {
+#if defined(_WIN32)
+    LeaveCriticalSection(&k->cs);
+#elif defined(NMZ_POSIX)
+    pthread_mutex_unlock(&k->m);
+#else
+    (void)k;
 #endif
 }

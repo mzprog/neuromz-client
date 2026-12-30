@@ -20,7 +20,8 @@ typedef struct follow {
     double t0;
     double secs; /* the end: the job's own time, the server's (-1: not given, then since t0) */
     /* the end: the final job object's parts */
-    char state[16], out[80], err_name[40];
+    char state[16], err_name[40]; /* (a job's state and an error's name: words of the protocol's, §10 and §11) */
+    char *out;     /* its output model, whole (malloc'd, NULL = none: it was out[80]) */
     char *err_msg; /* the error's message, whole (NULL: none) */
     long long epochs, best;
     double loss, acc, vloss, vacc, peak, target, setup;
@@ -31,7 +32,8 @@ typedef struct follow {
     long long norm_fit_rows;  /* the rows the input normalization was fitted on in this job */
     long long n_train, n_val; /* the samples that trained and validated (0: an older server), and whether the */
     int val_random;           /* validation rows were taken at random (items, CSV rows) */
-    char type[16], model[80], dataset[80];
+    char type[16];         /* its type: a word of the protocol's ("train", "predict", "importance") */
+    char *model, *dataset; /* whole (malloc'd; NULL = not told: they were model[80] and dataset[80]) */
     nmzp_buf result; /* the end's "result", encoded (predict and importance jobs) */
     nmzci_out_metrics kept; /* the kept epoch's val_auc and val_output_accuracy (every output) */
     double *ev_auc, *ev_acc; /* the epoch event's (malloc'd: ev_cap outputs) */
@@ -52,8 +54,8 @@ int nmzci_password_for(nmzci_state *st);
 const char *nmzci_with_files(const char *msg);
 int nmzci_need_model(nmzci_state *st);
 void nmzci_random_name(char *out, size_t n, const char *prefix);
-void nmzci_name_from_file(const char *file, char *out, size_t n);
-long nmzci_file_read(void *user, void *buf, size_t max); /* nmzp_read_fn of a FILE * */
+char *nmzci_name_from_file(nmzci_state *st, const char *file);
+int64_t nmzci_file_read(void *user, void *buf, size_t max); /* nmzp_read_fn of a FILE * */
 int nmzci_remote_file_sha256(const char *file, char hex[65]); /* through client.hashes; 0 = ok */
 /* remote_data's kind: DATA_SEQUENCE, a sequence model's file (a text file goes as text); DATA_IMAGES, a model
  * that reads images (a CSV names them: those the server lacks go first) */

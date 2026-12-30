@@ -5,6 +5,7 @@
 #include "remote.h"
 
 #include <limits.h>
+#include <float.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -175,12 +176,12 @@ int nmzci_gen_dest_check(const nmzci_gen_dest *d, int64_t count) {
 }
 
 /* pattern with {n} and {out} filled in (malloc'd; NULL without memory) */
-static char *fill(const char *pattern, int n, const char *file) {
-    char num[24];
+static char *fill(const char *pattern, int64_t n, const char *file) {
+    char num[24]; /* (an int64's 20 digits and its sign) */
     size_t cap = strlen(pattern) + 1, len = 0;
     const char *p;
     char *s;
-    snprintf(num, sizeof num, "%d", n);
+    snprintf(num, sizeof num, "%" PRId64, n);
     for (p = pattern; (p = strchr(p, '{')) != NULL; p++) /* room for every replacement */
         cap += strlen(num) + (file ? strlen(file) : 0);
     if (!(s = malloc(cap))) return NULL;
@@ -354,11 +355,13 @@ int nmzci_gen_diffuse_args(int argc, char **argv, const char **text, const char 
             if (!nmzci_parse_int(val, 1, INT_MAX, &n)) /* (DDIM's steps: an int, at most the model's timesteps) */
                 return nmzci_fail("--steps needs a positive integer, got '%s'", val);
             o->steps = (int)n;
-        } else if (!strcmp(a, "--guidance")) {
-            if (!nmzci_parse_double(val, &g) || g < 0 || g > 100) return nmzci_fail("--guidance is 0 to 100 (1: none), got '%s'", val);
+        } else if (!strcmp(a, "--guidance")) { /* (any finite value, as the library takes: it was at most 100) */
+            if (!nmzci_parse_double(val, &g) || !(g >= 0) || !isfinite(g))
+                return nmzci_fail("--guidance is a number, 0 or more (1: none), got '%s'", val);
             o->guidance = g;
         } else if (!strcmp(a, "--seed") && !nmzci_parse_u64(val, &o->seed)) return nmzci_fail("--seed needs a non-negative integer, got '%s'", val);
-        else if (!strcmp(a, "--count") && !nmzci_parse_int(val, 1, 1024, count)) return nmzci_fail("--count needs 1 to 1024 images, got '%s'", val);
+        else if (!strcmp(a, "--count") && !nmzci_parse_int(val, 1, INT64_MAX, count)) /* (any: it was 1..1024) */
+            return nmzci_fail("--count needs a whole number of images, 1 or more, got '%s'", val);
     }
     if (!*out || !**out) return nmzci_fail("a diffusion model's generate writes a PNG: generate \"TEXT\" --out FILE.png%s", "");
     if (*count > 1 && !strstr(*out, "{n}"))
@@ -374,7 +377,7 @@ int nmzci_gen_write_images(const float *px, const unsigned char *const *png, con
     nmzci_json_int("seed", (long long)o->seed);
     nmzci_json_begin_arr("files");
     for (k = 0; k < count; k++) {
-        char *file = fill(out, (int)k + 1, NULL); /* (count: 1..1024, --count's) */
+        char *file = fill(out, k + 1, NULL); /* (any count: it was 1..1024) */
         FILE *f = NULL;
         int bad;
         if (!file) return nmzci_fail("out of memory%s", "");
@@ -457,9 +460,9 @@ int cmd_generate(nmzci_state *st, int argc, char **argv) {
     const nmz_vocab *v;
     const nmz_bpe *tk;
     const char *data = NULL;
-    int64_t count = 0, n;
+    int64_t count = 0, n, most;
     int i, new_only = 0, made = 0, continuation = 0, rc = 0;
-    long long attempts = 0; /* (up to 50 a wanted item: --count is any int) */
+    long long attempts = 0; /* (up to client.conf's generate_attempts, 50, a wanted item: --count is any int) */
     double d;
     uint64_t seed = nmzci_gen_seed(); /* --seed N: the same text again */
     char **seen = NULL, **stops = NULL, *prime_buf = NULL; /* (stops: any number since the library's 2.3.0) */
@@ -521,8 +524,8 @@ int cmd_generate(nmzci_state *st, int argc, char **argv) {
             }
             g.top_p = (float)d;
         } else if (!strcmp(a, "--repetition-penalty")) {
-            if (!nmzci_parse_double(val, &d) || d < 1 || d > 100) {
-                rc = fail("--repetition-penalty must be in 1..100 (1: off), got '%s'", val);
+            if (!nmzci_parse_double(val, &d) || !(d >= 1) || d > FLT_MAX) { /* (a float's, as the library: it was 1..100) */
+                rc = fail("--repetition-penalty must be 1 or more (1: off), got '%s'", val);
                 goto out;
             }
             g.repetition_penalty = (float)d;
@@ -714,11 +717,12 @@ int cmd_generate(nmzci_state *st, int argc, char **argv) {
         rc = fail("out of memory%s", NULL);
         goto out;
     }
-    while (made < count && attempts < (long long)count * 50 && !nmzci_stopped()) {
+    most = count > INT64_MAX / CX->generate_attempts ? INT64_MAX : count * CX->generate_attempts; /* (it was 50, fixed) */
+    while (made < count && attempts < most && !nmzci_stopped()) {
         int need = (int)count - made, rows = need, k, r; /* repeated rounds replace duplicates */
         char **outs;
-        if (rows > 1024) rows = 1024;
-        if (rows > (long long)count * 50 - attempts) rows = (int)((long long)count * 50 - attempts);
+        if (rows > 1024) rows = 1024; /* (a pass of the library at a time: 1024 rows, as many passes as it takes) */
+        if (rows > most - attempts) rows = (int)(most - attempts);
         outs = calloc((size_t)rows, sizeof *outs);
         g.seed = seed + (uint64_t)attempts;
         if (!outs || nmz_net_generate_batch(st->net, &g, rows, outs, NULL) != NMZ_OK) {

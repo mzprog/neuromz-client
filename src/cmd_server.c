@@ -95,6 +95,7 @@ static long long pw_iterations(nmzci_state *st) {
     if (nmzci_remote_call(st, &r, &rp) == 0) it = int_or(nmzp_get(rp.v, "authentication"), "password_iterations", it);
     nmzci_reply_free(&rp);
     if (it < (long long)NMZP_PW_MIN_ITERATIONS) it = NMZP_PW_MIN_ITERATIONS;
+    if (it > (long long)NMZP_PW_MAX_ITERATIONS) it = NMZP_PW_MAX_ITERATIONS; /* (the most a client logs in with) */
     return it;
 }
 
@@ -141,7 +142,7 @@ static int put_verifier(nmzci_state *st, nmzp_mw *w, const char *password) {
     nmzp_pw_key k;
     long long it = pw_iterations(st);
     if (nmzp_random(salt, sizeof salt)) return -1;
-    nmzp_pw_keys(password, strlen(password), salt, sizeof salt, (unsigned long)it, &k);
+    nmzp_pw_keys(password, strlen(password), salt, sizeof salt, (uint32_t)it, &k); /* (within NMZP_PW_MAX_ITERATIONS) */
     nmzp_mw_kbin(w, "salt", salt, 16);
     nmzp_mw_kint(w, "iterations", it);
     nmzp_mw_kbin(w, "stored_key", k.stored_key, 32);
@@ -274,7 +275,7 @@ static int c_user(nmzci_state *st, int argc, char **argv) {
         int page = 0;
         do {
             begin(&r, "users.list");
-            nmzp_mw_kint(&r.w, "limit", 1000); /* (the most that a server sends at once) */
+            nmzp_mw_kint(&r.w, "limit", nmzci_page_size(st)); /* (client.conf's page_size, 1000: it was fixed) */
             if (next) nmzp_mw_kstr(&r.w, "cursor", next);
             if (nmzci_remote_call(st, &r, &rp)) {
                 if (page) nmzci_json_end_arr();
@@ -335,7 +336,7 @@ static int c_user(nmzci_state *st, int argc, char **argv) {
     }
     if (!strcmp(sub, "passwd")) {
         int from_stdin = take(&argc, argv, "--password-stdin", 0) != NULL;
-        const char *who = argc > 2 ? argv[2] : st->remote.user[0] ? st->remote.user : NULL;
+        const char *who = argc > 2 ? argv[2] : NMZCI_S(st->remote.user)[0] ? st->remote.user : NULL;
         char *pw;
         if (!who) return nmzci_fail("usage: user passwd [NAME] [--password-stdin] (a token session names the user)%s", "");
         if (!(pw = new_password(who, from_stdin))) return 1;
@@ -395,7 +396,7 @@ static int c_project(nmzci_state *st, int argc, char **argv) {
             free(st->remote.project);
             st->remote.project = NULL;
             nmzci_printf("Requests use the user's default project on %s from now on (profile %s).\n", nmzci_remote_where(st),
-                   st->remote.profile[0] ? st->remote.profile : "-");
+                   NMZCI_S(st->remote.profile)[0] ? st->remote.profile : "-");
             return 0;
         }
         if (!nmzp_name_valid(argv[2])) return nmzci_fail("'%s' is not a valid project name", argv[2]);
@@ -410,9 +411,9 @@ static int c_project(nmzci_state *st, int argc, char **argv) {
         }
         nmzci_reply_free(&rp);
         if (nmzci_remote_remember_project(st, argv[2])) return 1;
-        snprintf(st->remote.project_from, sizeof st->remote.project_from, "project use");
+        st->remote.project_from = "project use";
         nmzci_printf("Using project %s on %s from now on (remembered for profile %s; --project or NEUROMZ_PROJECT override it).\n",
-               argv[2], nmzci_remote_where(st), st->remote.profile[0] ? st->remote.profile : "-");
+               argv[2], nmzci_remote_where(st), NMZCI_S(st->remote.profile)[0] ? st->remote.profile : "-");
         return 0;
     }
     if (!strcmp(sub, "list")) { /* every page */
@@ -699,10 +700,10 @@ static int list_jobs(nmzci_state *st, const char *state, const char *batch, cons
     long long shown = 0;
     int first = 1;
     nmzci_json_begin_arr("jobs");
-    do { /* page after page (the server sends at most 1000 at a time) */
+    do { /* page after page (client.conf's page_size at a time, 1000: it was fixed) */
         const nmzp_val *it;
         size_t i;
-        long long want = limit - shown > 1000 ? 1000 : limit - shown;
+        long long page = nmzci_page_size(st), want = limit - shown > page ? page : limit - shown;
         begin(&r, "jobs.list");
         if (state) nmzp_mw_kstr(&r.w, "state", state);
         if (batch) nmzp_mw_kstr(&r.w, "batch", batch);
@@ -1150,7 +1151,7 @@ static const char *held_words(const nmzp_val *b, char *buf, size_t n) {
     return buf;
 }
 
-/* the newest `limit` batches, page after page (the server sends at most 1000 at a time): *out to free; *more: there
+/* the newest `limit` batches, page after page (client.conf's page_size at a time): *out to free; *more: there
  * are others; *total: the server's count (-1: it gave none). 0 = ok; else *fail is the answer that failed */
 static int read_batches(nmzci_state *st, long long limit, nmzci_pages *out, int *more, long long *total, reply *fail) {
     char *cursor = NULL;
@@ -1162,7 +1163,8 @@ static int read_batches(nmzci_state *st, long long limit, nmzci_pages *out, int 
         req r;
         reply rp, *grown;
         const nmzp_val *it, **items;
-        size_t i, want = (size_t)(limit - (long long)out->count > 1000 ? 1000 : limit - (long long)out->count);
+        long long page = nmzci_page_size(st);
+        size_t i, want = (size_t)(limit - (long long)out->count > page ? page : limit - (long long)out->count);
         begin(&r, "batches.list");
         nmzp_mw_kint(&r.w, "limit", (long long)want);
         if (cursor) nmzp_mw_kstr(&r.w, "cursor", cursor);
@@ -1240,12 +1242,17 @@ static int c_batch(nmzci_state *st, int argc, char **argv) {
     reply rp;
     if (!has_cap(st, "batches", "batch")) return 1;
     if (!strcmp(sub, "create")) {
-        long long nj = 0;
+        int64_t nj = 0;
         if (njobs) {
-            char *end;
-            nj = strtoll(njobs, &end, 10);
-            if (*end || nj < 1 || nj > 100000) return nmzci_fail("--jobs N: the number of jobs the batch will have, 1..100000, not '%s'", njobs);
+            if (!nmzci_parse_int(njobs, 1, INT64_MAX, &nj)) /* (any number: it was 1..100000, the server's old bound) */
+                return nmzci_fail("--jobs N: the number of jobs the batch will have, 1 or more, not '%s'", njobs);
             if (!has_cap(st, "hold-limits", "batch create --jobs")) return 1;
+            if (nj > 100000) { /* a server without no-fixed-limits: 1..100000 (PROTOCOL §13.5, 1.2) */
+                char *what = nmzci_aprintf("--jobs %s", njobs);
+                int bad = nmzci_old_limit(st, what ? what : "--jobs", nj, 100000, "a batch of 100000 jobs at most");
+                free(what);
+                if (bad) return 1;
+            }
         }
         begin(&r, "batches.create");
         if (argc > 2) nmzp_mw_kstr(&r.w, "label", argv[2]);
@@ -1325,7 +1332,7 @@ static int c_store(nmzci_state *st, int argc, char **argv, int models) {
             const nmzp_val *it;
             size_t i;
             begin(&r, models ? "models.list" : "datasets.list");
-            nmzp_mw_kint(&r.w, "limit", 1000);
+            nmzp_mw_kint(&r.w, "limit", nmzci_page_size(st)); /* (client.conf's page_size, 1000: it was fixed) */
             if (cursor) nmzp_mw_kstr(&r.w, "cursor", cursor);
             if (nmzci_remote_call(st, &r, &rp)) {
                 free(cursor);
@@ -1562,12 +1569,12 @@ static int c_store(nmzci_state *st, int argc, char **argv, int models) {
         if (nmzci_expand_files(argc - 2, argv + 2, &files, &nf)) return 1;
         nmzci_json_begin_arr("datasets");
         for (k = 0; k < nf; k++) {
-            char name[96];
+            const char *name = NULL; /* (whole, kept in the context: it was name[96]) */
             /* the file's object first: the upload writes its figures (upload_bytes, upload_wire_bytes) in it,
              * not loose in the array */
             nmzci_json_begin_obj(NULL);
             nmzci_json_str("file", files[k]);
-            if (nmzci_remote_put_data(st, files[k], format, images, name, sizeof name)) {
+            if (nmzci_remote_put_data(st, files[k], format, images, &name)) {
                 nmzci_json_bool("ok", 0);
                 nmzci_json_end_obj();
                 rc = 1;

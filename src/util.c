@@ -7,6 +7,7 @@
 
 #include <errno.h>
 #include <limits.h>
+#include <float.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdlib.h>
@@ -84,6 +85,15 @@ char *nmzci_strdup(const char *s) {
     size_t n = strlen(s) + 1;
     char *d = malloc(n);
     if (d) memcpy(d, s, n);
+    return d;
+}
+
+char *nmzci_strndup(const char *s, size_t n) {
+    char *d = n < SIZE_MAX ? malloc(n + 1) : NULL;
+    if (d) {
+        memcpy(d, s, n);
+        d[n] = '\0';
+    }
     return d;
 }
 
@@ -187,15 +197,25 @@ void nmzci_replace_net(nmzci_state *st, nmz_net *net, const char *path) {
 
 /* the configuration a run follows (the library's wording): its end rate and warm-up worked out for its
  * per_epoch batches, as training will, then where a share of the run came from */
+/* nmz_train_describe's text, whole (malloc'd; NULL = no memory): a schedule of any number of steps (the library's
+ * 2.3.0), in the length the library gives */
+char *nmzci_train_text(const nmz_train_opts *o) {
+    size_t n = nmz_train_describe(o, NULL, 0);
+    char *v = n < SIZE_MAX ? malloc(n + 1) : NULL;
+    if (v) nmz_train_describe(o, v, n + 1);
+    return v;
+}
+
 void nmzci_print_train_config(const nmz_train_opts *o, int64_t per_epoch) {
-    char line[600];
+    char *line; /* (whole: it was line[600]) */
     nmz_train_opts run = *o;
     int64_t updates = per_epoch * o->max_epochs;
     int warm = o->schedule == NMZ_SCHED_WARMUP_COSINE && o->warmup_fraction > 0.0f,
         end = (o->schedule == NMZ_SCHED_COSINE || o->schedule == NMZ_SCHED_WARMUP_COSINE) && o->min_lr_fraction > 0.0f;
     nmz_train_resolve(&run, updates);
-    nmz_train_describe(&run, line, sizeof line);
-    nmzci_printf("%s\n", line);
+    line = nmzci_train_text(&run);
+    nmzci_printf("%s\n", line ? line : "(out of memory)");
+    free(line);
     if (warm)
         nmzci_printf("  (warm-up: %g%% of the run's %" PRId64 " updates, %" PRId64 " batches per epoch x %d epochs, at least 10)\n",
                100.0 * o->warmup_fraction, updates, per_epoch, o->max_epochs);
@@ -595,7 +615,7 @@ int nmzci_data_option(int argc, char **argv, int *i, nmzci_data_opts *d) {
     }
     if (!strcmp(a, "--noise")) {
         if (!(v = nmzci_opt_value(argc, argv, i))) return -1;
-        if (!nmzci_parse_double(v, &d->noise) || !(d->noise > 0 && d->noise <= 255)) {
+        if (!nmzci_parse_double(v, &d->noise) || !(d->noise > 0) || d->noise > FLT_MAX) { /* (any: it was at most 255) */
             nmzci_fail("--noise needs the noise's sigma on the 0..255 scale, e.g. 25, got '%s'", v);
             return -1;
         }
