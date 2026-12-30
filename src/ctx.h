@@ -95,6 +95,7 @@ struct nmzc_ctx {
     int64_t checkpoint_minutes, transfer_retries, hashes_kept, poll_ms, detach_wait_s, history; /* (ints before round 5d) */
     int64_t page_size; /* client.conf's page_size (round 5d: it was 1000, fixed) */
     int64_t generate_attempts; /* client.conf's generate_attempts (round 5d: it was 50, fixed) */
+    int64_t max_payload_values, max_payload_depth; /* client.conf's (round 5e: the protocol's 262144 and 32, fixed) */
     int conf_has_text;                    /* nmzc_profile_read_text: client.conf is this text (NULL: no file), */
     const char *conf_text, *conf_text_path; /* at that path */
     char server_buf[400];                  /* (room for the host and a profile's name) */

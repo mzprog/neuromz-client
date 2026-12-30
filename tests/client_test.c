@@ -106,6 +106,9 @@ typedef struct tc {
     int connects;
     char connect_host[256];
     int connect_port;
+    int confirm_answer;     /* the confirm callback's answer: 1 yes, 0 no, -1 no one to ask (the default) */
+    int confirms;           /* how often it was asked, and the last question */
+    char confirm_q[160];
     nmzc_ctx *ctx;
 } tc;
 
@@ -205,6 +208,13 @@ static char *on_read_line(void *user) {
     return d;
 }
 
+static int on_confirm(void *user, const char *question) { /* (round 5e: a delete's y/n) */
+    tc *t = user;
+    t->confirms++;
+    snprintf(t->confirm_q, sizeof t->confirm_q, "%s", question);
+    return t->confirm_answer;
+}
+
 static int on_read_secret(void *user, const char *prompt, char *out, size_t n) {
     tc *t = user;
     (void)prompt;
@@ -269,6 +279,7 @@ static void tc_init(tc *t, const char *name, const char *dir, int progress) {
     cb.stop = on_stop;
     cb.read_line = on_read_line;
     cb.read_secret = on_read_secret;
+    cb.confirm = on_confirm;
     if (g_read_password) cb.read_password = on_read_password;
     cb.getenv = on_getenv;
     cb.connect = on_connect;
@@ -954,12 +965,66 @@ static void test_server_tokens(void) {
             CHECK(&t, n > 3 && strstr(tres(t.ctx), want) && strstr(tres(t.ctx), "\"interrupted\": true"),
                   "its step has the text until the stop (%s): %s", want, tres(t.ctx));
         }
-        CHECK(&t, run(&t, "models delete ct-text") == 0 && run(&t, "load ct-xor") == 0, "back to ct-xor");
+        CHECK(&t, run(&t, "models delete ct-text --yes") == 0 && run(&t, "load ct-xor") == 0, "back to ct-xor");
     }
     CHECK(&t, run(&t, "predict 1 0") == 0 && t.out.n > 0, "predict on the server");
     CHECK(&t, run(&t, "models list") == 0 && has(&t.out, "ct-xor"), "models list");
     CHECK(&t, run(&t, "models copy ct-xor ct-copy") == 0 && has(&t.out, "Copied"), "models copy");
-    CHECK(&t, run(&t, "models delete ct-copy") == 0 && has(&t.out, "Deleted model ct-copy"), "models delete");
+    CHECK(&t, run(&t, "models delete ct-copy --yes") == 0 && has(&t.out, "Deleted model ct-copy"), "models delete");
+    { /* (round 5e) a delete lists first and asks: the confirm callback's answer; --dry-run never asks */
+        int ask0;
+        t.confirm_answer = -1; /* no one to ask: nothing deleted */
+        t.confirms = 0;
+        CHECK(&t, run(&t, "models copy ct-xor ct-del") == 0, "a model to delete");
+        CHECK(&t, run(&t, "models delete ct-del") == 1 && has(&t.err, "there is no terminal to ask on: nothing deleted") &&
+                      has(&t.err, "hint: --yes deletes without asking") && t.confirms == 1 && has(&t.out, "ct-del"),
+              "no one to ask: refused (%d asked)", t.confirms);
+        CHECK(&t, run(&t, "models list") == 0 && has(&t.out, "ct-del "), "and the model is still there");
+        t.confirm_answer = 0;
+        CHECK(&t, run(&t, "models delete ct-del") == 1 && has(&t.err, "nothing deleted (the answer was not yes)") &&
+                      strstr(t.confirm_q, "Delete it? [y/N]"),
+              "the answer no: nothing deleted (%s)", t.confirm_q);
+        ask0 = t.confirms;
+        { /* (the result read once, after the run: a check's message is read in any order with its condition) */
+            int rc = run(&t, "models delete ct-del --dry-run");
+            const char *res = tres(t.ctx);
+            int preview = nmzc_has(t.ctx, "delete-preview") == 1;
+            CHECK(&t, rc == 0 && has(&t.out, "Would delete in ") && t.confirms == ask0 && strstr(res, "\"dry_run\": true") &&
+                          strstr(res, "\"items\": [{\"name\": \"ct-del\"") && strstr(res, "\"listed\": ") &&
+                          strstr(res, "\"freed_known\": ") && !strstr(res, "\"done\""),
+                  "--dry-run: the list as data, not asked: %s", res);
+            CHECK(&t, !preview || (strstr(res, "\"freed_known\": true") && !strstr(res, "\"freed\": null")),
+                  "a server with delete-preview: the space freed: %s", res);
+            CHECK(&t, preview || (strstr(res, "\"freed\": null") && strstr(res, "no capability delete-preview")),
+                  "a server without: freed null, and its note: %s", res);
+            CHECK(&t, run(&t, "models list") == 0 && has(&t.out, "ct-del "), "and nothing deleted");
+        }
+        t.confirm_answer = 1;
+        {
+            int rc = run(&t, "models delete ct-del");
+            const char *res = tres(t.ctx);
+            CHECK(&t, rc == 0 && has(&t.out, "Deleted model ct-del") && t.confirms == ask0 + 1 &&
+                          strstr(res, "\"deleted\": [\"ct-del\"]") &&
+                          (nmzc_has(t.ctx, "delete-preview") != 1 || strstr(res, "\"done\": {\"items\": [")),
+                  "the answer yes: deleted: %s", res);
+        }
+        CHECK(&t, run(&t, "models delete ct-del --yes") == 1, "and gone");
+        t.confirm_answer = -1;
+        CHECK(&t, run(&t, "datasets delete zz-none*") == 1 &&
+                      (nmzc_has(t.ctx, "datasets-delete-many") == 1 ? has(&t.err, "not_found: no dataset's name")
+                                                                    : has(&t.err, "no capability datasets-delete-many")),
+              "a pattern that matches none: the server's error (or the capability it lacks)");
+        if (nmzc_has(t.ctx, "datasets-delete-many") == 1) { /* the datasets of a model: listed, not asked, kept */
+            int rc = run(&t, "datasets delete -m ct-xor --dry-run");
+            const char *res = tres(t.ctx);
+            CHECK(&t, rc == 0 && has(&t.out, "Would delete in ") && strstr(res, "\"models\": [{\"name\": \"ct-xor\"") &&
+                          strstr(res, "\"blocked\": [") && strstr(res, "\"unlinked\": ["),
+                  "datasets delete -m: the server's list: %s", res);
+        }
+        CHECK(&t, run(&t, "datasets delete *") == 1 && has(&t.err, "a pattern is the start of a dataset's name"),
+              "* alone: refused");
+        CHECK(&t, run(&t, "datasets delete a b -m c") == 1 && has(&t.err, "not both"), "names and -m: refused");
+    }
     /* datasets: a file is sent once */
     CHECK(&t, run(&t, "datasets upload %s", g_big) == 0 && has(&t.out, "Dataset "), "datasets upload");
     CHECK(&t, t.bytes[NMZC_TRANSFER_READING] > 0 && t.bytes[NMZC_TRANSFER_SENDING] > 0 && t.bytes_size > 0 &&
@@ -984,7 +1049,7 @@ static void test_server_tokens(void) {
                       has(&t.out, "resuming the upload of ") && has(&t.out, "the server kept what it received"),
               "the same upload goes on from what the server kept");
 
-        CHECK(&t, run(&t, "models delete ct-none") == 1, "a model that is not there");
+        CHECK(&t, run(&t, "models delete ct-none --yes") == 1, "a model that is not there");
         tfail(t.ctx, &f);
         CHECK(&t, f.failed && f.reached && f.code > 0 && !strcmp(f.name, "not_found") && f.server_message[0] &&
                       strstr(f.message, "not_found"),
@@ -1111,7 +1176,7 @@ static void test_server_tokens(void) {
             if (y) fclose(y);
         }
     }
-    CHECK(&t, run(&t, "models delete ct-xor") == 0, "delete the model");
+    CHECK(&t, run(&t, "models delete ct-xor --yes") == 0, "delete the model");
     { /* the connection lost during an upload: a stop while it waits to try again ends it at once (round 4a, item 3;
        * the server is gone after this) */
         char lost[1200];
@@ -1294,8 +1359,9 @@ static void test_server_users(void) {
         for (at = buf_s(&r.out); (at = strstr(at, "\n  many")) != NULL; at++) lines++; /* (a line each) */
         CHECK(&r, lines == 1001 && has(&r.out, "many1000"), "every user listed: %d of 1001", lines);
         { /* (round 5d) client.conf's page_size: pages of 7 (the page was 1000, fixed), every user still listed; pages of
-           * 5000: an older server's page is at most 1000, so the client asks it for 1000 (every user listed), and a
-           * newer one's is its admin's max_page (default 1000: the server's refusal, as it wrote it) */
+           * 5000: an older server's page is at most 1000, so the client asks it for 1000 (every user listed); a 2.3
+           * one of before round 5e refuses a limit past its max_page (its refusal, as it wrote it), and one of round 5e
+           * on (it announces limits.max_page) gives a page of max_page with "next": every user listed */
             int nfl = nmzc_has(r.ctx, "no-fixed-limits"), k;
             for (k = 0; k < 2; k++) {
                 tc c;
@@ -1312,10 +1378,11 @@ static void test_server_users(void) {
                     int shell = 0;
                     CHECK(&c, nmzc_start(c.ctx, 3, argv, &shell) == 0, "a session with page_size %d", page);
                 }
-                if (k && nfl == 1) {
+                if (k && nfl == 1 && !(run(&c, "show server") == 0 && strstr(tres(c.ctx), "\"max_page\": "))) {
+                    /* (a 2.3 server before round 5e: a "limit" past its max_page refused) */
                     CHECK(&c, run(&c, "user list") != 0 && has(&c.err, "limit is 1 to 1000"),
                           "page_size 5000 to a server whose page is 1000: its refusal (%s)", buf_s(&c.err));
-                } else {
+                } else { /* (round 5e: a server that announces max_page gives a page of it, with "next") */
                     CHECK(&c, run(&c, "user list") == 0, "user list in pages of %d (%s)", page, buf_s(&c.err));
                     for (lines = 0, at = buf_s(&c.out); (at = strstr(at, "\n  many")) != NULL; at++) lines++;
                     CHECK(&c, lines == 1001, "every user listed in pages of %d: %d of 1001", page, lines);

@@ -24,6 +24,7 @@ outside it. Strings are UTF-8.
 | `read_password(user, prompt)` | a password (signing in on a terminal, `--password-stdin`, `user passwd`), whole: malloc'd, the layer wipes and frees it; NULL = none. Used before `read_secret` when set |
 | `read_secret(user, prompt, out, n)` | the same into a buffer of 512 bytes (programs of before `read_password`): 0 when `out` has it |
 | `getenv(user, name)` | the environment the commands see (`NEUROMZ_CLIENT_CONFIG`, `HOME`, a profile's `password_env`, ...); NULL = not set. Without it: the process's environment |
+| `confirm(user, question)` | (2.0.0's round 5e) a yes or no before a delete (`models delete`, `datasets delete`, `datasets truncate`) deletes what it listed: the question ("Delete these 3? [y/N] "), 1 = yes, 0 = no, -1 = no one to ask. Asked only while the output is text and never with the command's `--yes`; without it (or -1) the command deletes nothing without `--yes` and says so. A program with a dialog of its own leaves it out: it runs the command with `--dry-run --json` (the list as data: neuromz-cli's docs/JSON.md), asks, then runs it with `--yes` |
 | `connect(user, host, port)` | asked before every connection to a server (the profile's, or `--host`'s): 0 lets it be made; else the command fails with "the connection is refused by PROGRAM". A program's tests refuse every server they did not start |
 
 ### Options (`nmzc_options`)

@@ -900,6 +900,12 @@ static int cmd_import(nmzci_state *st, int argc, char **argv) {
     nmz_net *net = NULL;
     nmz_import_report rep;
     char size[32];
+    int k;
+    for (k = 1; k < argc; k++) /* (a server's options: the usage line alone did not say why they were refused here) */
+        if (!strcmp(argv[k], "--name") || !strncmp(argv[k], "--name=", 7) || !strcmp(argv[k], "--overwrite"))
+            return fail_hint("--name and --overwrite are for an import on a server (the model's name there)%s; here the "
+                             "model is imported into this session",
+                             "", "import FILE|DIR, then `save FILE` (or -o FILE) keeps it");
     if (argc != 2)
         return fail_hint("usage: import FILE|DIR%s", NULL,
                          "a checkpoint's directory (config.json and its weights) or its weights file (.safetensors, .gguf, "
@@ -1549,6 +1555,7 @@ static const struct {
      "  batch. `train A B C --stages`: a stage per file. Data larger than the server's limits (jobs.split_mb,\n"
      "  10 MiB, and jobs.split_rows, 10 000 CSV rows) is cut by the server into parts (text at line ends, CSV\n"
      "  rows with the header in each: datasets NAME.p01 ...) and trained as such a chain; a folder is its files.\n"
+     "  A 2.3 server cuts each part when its stage starts and deletes it when the stage ends.\n"
      "  --no-split trains the data as it is, in one job. The plan is summed up when queued: its stages, how the\n"
      "  data was cut, the validation (a --val-file is every stage's). The stages share one learning-rate\n"
      "  schedule: the warmup once at the start, the decay over all of them to the end of the last (--lr,\n"
@@ -1591,7 +1598,7 @@ static const struct {
      "  the job id and returns once the server has started the job, not its work (at once when it waits for\n"
      "  something the server names, such as a job ahead on its model); a job that fails while it prepares is\n"
      "  reported then with its reason, and the command fails. --json gives it as \"job\"."},
-    {"datasets", "datasets list | datasets upload FILE... [--format csv|nmzd|text] [--images] | datasets derive NEW --from OLD --columns-file FILE | datasets delete NAME...",
+    {"datasets", "datasets list | datasets upload FILE... [--format csv|nmzd|text] [--images] | datasets derive NEW --from OLD --columns-file FILE | datasets delete NAME|PREFIX*... | datasets delete -m MODEL... | datasets truncate",
      "The datasets on the server (remote mode). `upload` sends files without starting a job: a glob\n"
      "  ('m*.csv') or @LIST works, each dataset is named after its file and its SHA-256 (printed, and in\n"
      "  --json as \"datasets\": [{\"file\", \"name\"}]), and a file the server already has is not sent again\n"
@@ -1599,10 +1606,19 @@ static const struct {
      "  image model (-m NAME) a CSV of images goes with the images the server lacks. Job\n"
      "  commands take those names where they take a file: `train NAME`, `test NAME`, `predict --data NAME`,\n"
      "  `show importance --data NAME`, `--val-file NAME` (a local file of the same name wins). `list` shows\n"
-     "  them, `delete` removes them (refused while a job reads one). `derive NEW --from OLD --columns-file\n"
+     "  them. `derive NEW --from OLD --columns-file\n"
      "  FILE` makes a new dataset on the server: OLD (a CSV with a header) with each column of FILE (a CSV\n"
      "  with a header, the same number of rows) replacing the column of its name or added at the end; OLD\n"
-     "  is not changed (--targets-file FILE is the same option)."},
+     "  is not changed (--targets-file FILE is the same option).\n"
+     "  `delete NAME...` removes datasets (a dataset's parts go with it), `delete NAME*` those whose names\n"
+     "  start with NAME (refused when they trained more than one model; * alone is refused), `delete -m\n"
+     "  MODEL...` the datasets that trained those models (every version), their validation files too: one\n"
+     "  that another model also used is kept, only its link to them goes. `truncate` deletes every dataset\n"
+     "  of the project (refused while any job waits, runs or is paused). A job that waits, runs or is\n"
+     "  paused and reads a dataset keeps it; ended jobs do not. Each first lists what it deletes and the\n"
+     "  space it really frees (the server's figures: a dataset's parsed copy counts too), then asks y/n;\n"
+     "  --yes deletes without asking, --dry-run only lists (--json: as data). Without a terminal to ask on\n"
+     "  (a pipe, --json) it deletes nothing without --yes."},
     {"batch", "batch create [LABEL] [--jobs N] | batch list [--limit N] | batch show|cancel|delete B...",
      "Batches group jobs on the server (one per file of a study, say) and add up their progress. `create`\n"
      "  makes one and prints its id (--jobs N: the jobs it will have; when they do not all fit in the queue\n"
@@ -1611,13 +1627,18 @@ static const struct {
      "  lists its jobs; `cancel B` stops its queued and running jobs; `delete B` forgets a finished batch and\n"
      "  its jobs; show, cancel and delete take several batches, each in turn. (--batch N is something else:\n"
      "  the mini-batch size of training.)"},
-    {"models", "models list | models copy SRC DST [--overwrite] | models grow [NAME] --add N [--as NEW] | models rename OLD NEW | models delete [--latest] NAME...",
+    {"models", "models list | models copy SRC DST [--overwrite] | models grow [NAME] --add N [--as NEW] | models rename OLD NEW | models delete [--latest] NAME... [--dry-run] [--yes]",
      "The models on the server (remote mode), in the current project: `list` shows each one's version,\n"
      "  size, owner and storage (server, or client: kept until downloaded, then by retention). `delete NAME`\n"
      "  removes the model and its saved versions (NAME@stage1, NAME@checkpoint ...); `delete NAME@LABEL` one\n"
      "  version; `delete --latest NAME` only the current model, which then continues from its newest version\n"
      "  (that version's weights, trainable again; the version stays; with no version left the model goes).\n"
-     "  Each is refused while a job uses what it would delete. `rename OLD NEW` gives a model and its saved\n"
+     "  Each is refused while a job uses what it would delete. A delete first lists what it deletes and the\n"
+     "  space it really frees (the server's figures), then asks y/n; --yes deletes without asking, --dry-run\n"
+     "  only lists (--json: as data); without a terminal to ask on (a pipe, --json) it deletes nothing without\n"
+     "  --yes. A version marked \"weights only\" (a server keeps the optimizer's state in a model's newest\n"
+     "  version and its checkpoint) is used as before; training from it starts the optimizer's state from zero,\n"
+     "  and the job says so. `rename OLD NEW` gives a model and its saved\n"
      "  versions the new name (OLD@stage1 becomes NEW@stage1) and keeps them in the server's store (a client\n"
      "  model becomes a named server model); refused while a job uses them or when NEW is taken. `copy SRC DST`\n"
      "  makes DST a new, trainable model from SRC, a model or a version (NAME@stage15); locally SRC and DST\n"
@@ -1817,7 +1838,7 @@ static const struct {
     {"Server", "status", "a model's training stages: done, running (time left), waiting"},
     {"Server", "plans", "training in stages: --stages, data cut to the server's limits, one schedule"},
     {"Server", "jobs", "the server's jobs: list, show, wait, output, cancel, retry, delete"},
-    {"Server", "datasets", "datasets on the server: list, upload, delete"},
+    {"Server", "datasets", "datasets on the server: list, upload, delete, truncate"},
     {"Server", "models", "models on the server: list, copy, grow, rename, delete"},
     {"Server", "batch", "groups of jobs: create, list, show, cancel, delete"},
     {"Server", "project", "projects: create, list, show, delete, use"},

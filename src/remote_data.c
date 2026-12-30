@@ -33,6 +33,9 @@ nmzp_client *nmzci_remote_client(nmzci_state *st) {
         c = calloc(1, sizeof *c);
         if (!c) return NULL;
         nmzp_client_init(c, st->remote.host, st->remote.port, NMZCI_S(st->remote.token));
+        /* what it reads of an answer: client.conf's max_payload_values and max_payload_depth (said in HELLO to a server
+         * with payload-limits when above the protocol's 262144 and 32) */
+        nmzp_client_set_limits(c, (uint64_t)CX->max_payload_values, CX->max_payload_depth);
         if (NMZCI_S(st->remote.user)[0]) nmzp_client_login(c, st->remote.user, NMZCI_S(st->remote.password));
         nmzp_client_program(c, nmzci_program_name(), nmzci_program_version()); /* (whole: they were cut at 64 and 32) */
         c->timeout_ms = st->remote.reply_timeout_ms > 0 ? st->remote.reply_timeout_ms : NMZCI_REPLY_TIMEOUT_MS;
@@ -665,24 +668,34 @@ static int put_dataset_in(nmzci_state *st, const char *file, const char *as, con
         const nmzp_val *it;
         size_t k;
         int found = 0;
-        begin(&r, "datasets.list");
-        nmzp_mw_kstr(&r.w, "sha256", hex);
-        if (nmzci_remote_call(st, &r, &rp) == 0 && (it = nmzp_get(rp.v, "items")) != NULL)
-            for (k = 0; k < it->n && !found; k++) {
-                const char *nm = nmzp_get_str(it->items[k], "name"), *fm = nmzp_get_str(it->items[k], "format");
-                const char *lb = nmzp_get_str(it->items[k], "labels");
-                if (nm && fm && format && !strcmp(fm, format) && !(labels && *labels) == !(lb && *lb) &&
-                    (!labels || !*labels || !strcmp(labels, lb))) {
-                    char *had = nmzci_strdup(nm); /* (the server's name, whole: it was cut to the caller's room) */
-                    if (had) {
-                        free(*name);
-                        *name = out = had;
+        char *next = NULL;
+        do { /* (round 5e: every page, each from the one before's "next"; it read the first page only) */
+            begin(&r, "datasets.list");
+            nmzp_mw_kstr(&r.w, "sha256", hex);
+            nmzp_mw_kint(&r.w, "limit", nmzci_page_size(st)); /* (client.conf's page_size) */
+            if (next) nmzp_mw_kstr(&r.w, "cursor", next);
+            if (nmzci_remote_call(st, &r, &rp) == 0 && (it = nmzp_get(rp.v, "items")) != NULL) {
+                const char *more = nmzp_get_str(rp.v, "next");
+                for (k = 0; k < it->n && !found; k++) {
+                    const char *nm = nmzp_get_str(it->items[k], "name"), *fm = nmzp_get_str(it->items[k], "format");
+                    const char *lb = nmzp_get_str(it->items[k], "labels");
+                    if (nm && fm && format && !strcmp(fm, format) && !(labels && *labels) == !(lb && *lb) &&
+                        (!labels || !*labels || !strcmp(labels, lb))) {
+                        char *had = nmzci_strdup(nm); /* (the server's name, whole: it was cut to the caller's room) */
+                        if (had) {
+                            free(*name);
+                            *name = out = had;
+                        }
+                        remember_name(out, as ? as : file);
+                        found = 1;
                     }
-                    remember_name(out, as ? as : file);
-                    found = 1;
                 }
+                nmzci_set_cursor(&next, !found && more && it->n ? more : "");
+            } else {
+                nmzci_set_cursor(&next, ""); /* (an error: an upload as without the check) */
             }
-        nmzci_reply_free(&rp);
+            nmzci_reply_free(&rp);
+        } while (next);
         if (found) {
             if (nmzci_verbose()) nmzci_printf("  (%s holds this file already: no upload)\n", out);
             return 0;

@@ -22,7 +22,7 @@
 static const char *const k_conf_keys[NMZCI_CONF_N] = {
     "cpu_kernels", "gpu_driver", "cudnn_path", "cuda_module", "compress", "compress_level", "reply_timeout_ms",
     "checkpoint_minutes", "transfer_retries", "hashes_kept", "poll_ms", "detach_wait_s", "history",
-    "page_size", "generate_attempts"};
+    "page_size", "generate_attempts", "max_payload_values", "max_payload_depth"};
 
 /* client.conf's preference (top level, or the chosen profile's), "" = not set */
 const char *nmzci_conf(int key) { return key >= 0 && key < NMZCI_CONF_N && CX->conf[key] ? CX->conf[key] : ""; }
@@ -520,13 +520,19 @@ static const struct {
     {NMZCI_CONF_HISTORY, 0, NMZCI_HISTORY, "a whole number of lines, 0 or more"},
     {NMZCI_CONF_PAGE_SIZE, 1, NMZCI_PAGE_SIZE, "a whole number of items, 1 or more"},
     {NMZCI_CONF_GENERATE_ATTEMPTS, 1, NMZCI_GENERATE_ATTEMPTS, "a whole number of tries an item, 1 or more"},
+    /* (round 5e) what the program reads of a server's answer: its values and its nesting (the protocol's defaults; more
+     * is said to a server with payload-limits, which then may send more; the memory it takes is the only bound) */
+    {NMZCI_CONF_MAX_PAYLOAD_VALUES, NMZCI_MAX_PAYLOAD_VALUES, NMZCI_MAX_PAYLOAD_VALUES,
+     "a whole number of values, 262144 or more"},
+    {NMZCI_CONF_MAX_PAYLOAD_DEPTH, NMZCI_MAX_PAYLOAD_DEPTH, NMZCI_MAX_PAYLOAD_DEPTH, "a whole number of levels, 32 or more"},
 };
 
 /* the context's number settings (ctx.h), or the first wrong one's message (malloc'd; *why NULL and -1: no memory) */
 int nmzci_conf_numbers(char **why) {
     int64_t *at[] = {&CX->checkpoint_minutes, &CX->transfer_retries, &CX->hashes_kept,
                      &CX->poll_ms,            &CX->detach_wait_s,    &CX->history,
-                     &CX->page_size,          &CX->generate_attempts};
+                     &CX->page_size,          &CX->generate_attempts,  &CX->max_payload_values,
+                     &CX->max_payload_depth};
     size_t i;
     for (i = 0; i < sizeof k_numbers / sizeof *k_numbers; i++)
         if (conf_number(k_numbers[i].key, k_numbers[i].lo, k_numbers[i].def, k_numbers[i].what, at[i], why)) return -1;
@@ -536,7 +542,7 @@ int nmzci_conf_numbers(char **why) {
 /* the settings as numbers into p (each checked: conf_problem) */
 static void numbers_into(nmzc_profile *p) {
     int64_t *at[] = {&p->checkpoint_minutes, &p->transfer_retries, &p->hashes_kept, &p->poll_ms, &p->detach_wait_s,
-                     &p->history, &p->page_size, &p->generate_attempts};
+                     &p->history, &p->page_size, &p->generate_attempts, &p->max_payload_values, &p->max_payload_depth};
     size_t i;
     for (i = 0; i < sizeof k_numbers / sizeof *k_numbers; i++) {
         char *why = NULL;

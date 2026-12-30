@@ -113,6 +113,10 @@ int nmzci_remote_put_data(nmzci_state *st, const char *file, const char *format,
 /* cmd_server.c: users, projects, settings, tokens, jobs, datasets and models, the server.
  * *handled = 0 when argv is not one of them. */
 int cmd_server_run(nmzci_state *st, int argc, char **argv, int *handled);
+/* the server has cap (connected to for it): 1; else 0, said ("SERVER cannot do WHAT (no capability CAP ...)") */
+int nmzci_remote_has_cap(nmzci_state *st, const char *cap, const char *what);
+/* cmd_delete.c: models delete, datasets delete (models 0), datasets truncate (truncate 1) */
+int nmzci_remote_delete(nmzci_state *st, int argc, char **argv, int models);
 /* the same words in local mode: an explanation that they need a server */
 int cmd_server_local(nmzci_state *st, int argc, char **argv, int *handled);
 

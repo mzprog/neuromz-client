@@ -276,6 +276,15 @@ char *nmzci_read_password(const char *prompt) {
     return pw;
 }
 
+int nmzci_confirm(const char *question) {
+    nmzc_ctx *c = CX;
+    int a;
+    if (!c->cb.confirm || nmzci_json_enabled()) return -1;
+    nmzci_flush(NMZC_OUT); /* (the list it asks about, first) */
+    a = c->cb.confirm(c->cb.user, question);
+    return a < 0 ? -1 : a > 0;
+}
+
 char *nmzci_input_line(void) {
     nmzc_ctx *c = CX;
     return c->cb.read_line ? c->cb.read_line(c->cb.user) : NULL;
@@ -405,6 +414,8 @@ nmzc_ctx *nmzc_create(const nmzc_callbacks *cb, const nmzc_options *o) {
     c->history = NMZCI_HISTORY;
     c->page_size = NMZCI_PAGE_SIZE;
     c->generate_attempts = NMZCI_GENERATE_ATTEMPTS;
+    c->max_payload_values = NMZCI_MAX_PAYLOAD_VALUES;
+    c->max_payload_depth = NMZCI_MAX_PAYLOAD_DEPTH;
     before = nmzci_enter(c);
     nmzci_json_reset();
     nmzci_timing_init(); /* NEUROMZ_TIMING=1 */
@@ -547,7 +558,7 @@ static int start(nmzc_ctx *c, int argc, char **args, int *shell) {
             if (n_rest) rest[n_rest++] = argv[i]; /* kept: the command's own flags end there too (nmzci_take_flags) */
             continue;
         }
-        if (kind && cmd && nmzci_command_owns(cmd, a)) kind = 0;
+        if (kind && cmd && nmzci_command_owns(cmd, n_rest > 1 ? rest[1] : NULL, a)) kind = 0;
         if (!strcmp(a, "-v") || (!strcmp(a, "--version") && !ended)) {
             if (n_rest == 0) {
                 version = 1;

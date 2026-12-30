@@ -169,7 +169,7 @@ static void user_line(const nmzp_val *u) {
 }
 
 static int set_setting(nmzci_state *st, const char *user, const char *proj, int sys, const char *key, const char *value);
-static int has_cap(nmzci_state *st, const char *cap, const char *what);
+#define has_cap nmzci_remote_has_cap
 
 static void size_words(long long b, char *out, size_t n) {
     if (b < 1024) snprintf(out, n, "%lld B", b);
@@ -850,6 +850,26 @@ static int job_op(nmzci_state *st, const char *op, const char *id, const char *v
     if (nmzp_get_str(rp.v, "output_model")) nmzci_printf("           trained model: %s\n", nmzp_get_str(rp.v, "output_model"));
     if (nmzp_get_str(rp.v, "from_model")) /* train --as NAME: a copy of this one */
         nmzci_printf("           copied from: %s\n", nmzp_get_str(rp.v, "from_model"));
+    { /* (round 5e) the server's notes, as written: a weights-only version it trains from (its optimizer's state from
+       * zero); the parts of a plan's dataset its stage cuts (split-on-demand) */
+        const nmzp_val *nv = nmzp_get(rp.v, "notes"), *pv = nmzp_get(rp.v, "parts");
+        size_t k;
+        char b[32];
+        for (k = 0; nv && nv->type == NMZP_ARRAY && k < nv->n; k++)
+            if (nmzp_str(nv->items[k])) nmzci_printf("           note: %s\n", nmzp_str(nv->items[k]));
+        const char *jst = str_or(rp.v, "state", "");
+        int waiting = strcmp(jst, "succeeded") && strcmp(jst, "failed") && strcmp(jst, "cancelled") &&
+                      strcmp(jst, "interrupted"); /* (not ended: its part is cut when it starts, or again on a resume) */
+        for (k = 0; pv && pv->type == NMZP_ARRAY && k < pv->n; k++) {
+            int on = 0;
+            nmzp_get_bool(pv->items[k], "on_disk", &on);
+            size_words(int_or(pv->items[k], "bytes", 0), b, sizeof b);
+            nmzci_printf("           part %s of %s: %s, %s\n", str_or(pv->items[k], "name", "?"), str_or(pv->items[k], "dataset", "?"),
+                         b, on ? "cut (on the server's disk while its stage reads it)"
+                            : waiting ? "not on disk (cut when its stage starts)"
+                                      : "not on disk (deleted when its stage ended)");
+        }
+    }
     {
         int gone = 0;
         if (nmzp_get_bool(rp.v, "model_gone", &gone) && gone) /* status MODEL no longer lists it */
@@ -880,7 +900,7 @@ static int job_op(nmzci_state *st, const char *op, const char *id, const char *v
     "jobs move ID --first|--before ID2"
 
 /* the server can do it, or a clear error (an older server) */
-static int has_cap(nmzci_state *st, const char *cap, const char *what) {
+int nmzci_remote_has_cap(nmzci_state *st, const char *cap, const char *what) {
     nmzp_client *c = nmzci_remote_client(st);
     nmzp_error e = {0};
     if (c && !c->connected && nmzp_client_connect(c, &e) != 0) {
@@ -1355,9 +1375,11 @@ static int c_store(nmzci_state *st, int argc, char **argv, int models) {
                 }
                 if (models) { /* the job that made the current version, when one did */
                     char by[40] = "";
+                    int wo = 0; /* (round 5e) an older version kept with its weights only (weights-only-versions) */
                     if (nmzp_get_str(x, "job")) snprintf(by, sizeof by, "  made by %.24s", nmzp_get_str(x, "job"));
-                    nmzci_printf("  %-28s %-7s v%-4lld %-10s %-14s %s%s%s\n", str_or(x, "name", "?"), str_or(x, "storage", "?"),
-                           int_or(x, "version", 0), size, str_or(x, "owner", "?"), when, exp, by);
+                    nmzp_get_bool(x, "weights_only", &wo);
+                    nmzci_printf("  %-28s %-7s v%-4lld %-10s %-14s %s%s%s%s\n", str_or(x, "name", "?"), str_or(x, "storage", "?"),
+                           int_or(x, "version", 0), size, str_or(x, "owner", "?"), when, exp, by, wo ? "  weights only" : "");
                 }
                 else
                     nmzci_printf("  %-28s %-10s %-10s %-14s %s%s\n", str_or(x, "name", "?"), str_or(x, "format", "?"), size,
@@ -1446,74 +1468,8 @@ static int c_store(nmzci_state *st, int argc, char **argv, int models) {
         nmzci_reply_free(&rp);
         return 0;
     }
-    if (!strcmp(sub, "delete") && argc > 2) {
-        /* NAME deletes the model and its saved versions, NAME@LABEL one version, --latest only the current
-         * model, which continues from its newest version */
-        int i, rc = 0, latest = models && take(&argc, argv, "--latest", 0) != NULL;
-        struct {
-            const char *model;
-            char *from;
-        } *restored; /* (every one, whole: it was restored[8][2][80]) */
-        int nrestored = 0;
-        if (argc < 3) return nmzci_fail("usage: models delete [--latest] NAME...%s", "");
-        if (latest && !has_cap(st, "model-delete", "models delete --latest")) return 1;
-        if (!(restored = calloc((size_t)argc, sizeof *restored))) return nmzci_fail("out of memory%s", "");
-        nmzci_json_begin_arr("deleted");
-        for (i = 2; i < argc; i++) {
-            const nmzp_val *d;
-            const char *from;
-            begin(&r, models ? "models.delete" : "datasets.delete");
-            nmzp_mw_kstr(&r.w, "name", argv[i]);
-            if (latest) nmzp_mw_kbool(&r.w, "latest", 1);
-            if (nmzci_remote_call(st, &r, &rp)) {
-                rc = fail_reply(st, &rp);
-                continue;
-            }
-            d = models ? nmzp_get(rp.v, "deleted") : NULL;
-            from = models ? nmzp_get_str(rp.v, "restored_from") : NULL;
-            if (from) {
-                nmzci_printf("Model %s now continues from %s (the version stays).\n", argv[i], from);
-                restored[nrestored].model = argv[i];
-                if ((restored[nrestored].from = nmzci_strdup(from)) != NULL) nrestored++;
-            } else if (d && d->n > 1) {
-                size_t k;
-                nmzci_printf("Deleted model %s and its %u saved version%s in %s.\n", argv[i], (unsigned)(d->n - 1),
-                       d->n == 2 ? "" : "s", nmzci_remote_project(st));
-                for (k = 0; k < d->n && nmzci_verbose(); k++)
-                    if (nmzp_str(d->items[k]) && strcmp(nmzp_str(d->items[k]), argv[i]))
-                        nmzci_printf("  %s\n", nmzp_str(d->items[k]));
-            } else {
-                nmzci_printf("Deleted %s %s in %s.\n", models ? "model" : "dataset", argv[i], nmzci_remote_project(st));
-            }
-            if (d) {
-                size_t k;
-                for (k = 0; k < d->n; k++)
-                    if (nmzp_str(d->items[k])) nmzci_json_str(NULL, nmzp_str(d->items[k]));
-            } else if (!from) {
-                nmzci_json_str(NULL, argv[i]);
-            }
-            if (models && !from && !strcmp(argv[i], NMZCI_S(st->remote.model))) {
-                free(st->remote.model);
-                st->remote.model = NULL;
-            }
-            nmzci_reply_free(&rp);
-        }
-        nmzci_json_end_arr();
-        if (nrestored) {
-            int k;
-            nmzci_json_begin_arr("restored");
-            for (k = 0; k < nrestored; k++) {
-                nmzci_json_begin_obj(NULL);
-                nmzci_json_str("model", restored[k].model);
-                nmzci_json_str("from", restored[k].from);
-                nmzci_json_end_obj();
-                free(restored[k].from);
-            }
-            nmzci_json_end_arr();
-        }
-        free(restored);
-        return rc;
-    }
+    if ((!strcmp(sub, "delete") && argc > 2) || (!models && !strcmp(sub, "truncate")))
+        return nmzci_remote_delete(st, argc, argv, models); /* (cmd_delete.c) */
     if (!models && !strcmp(sub, "derive")) { /* a new dataset from an old one and a column file */
         const char *from = take(&argc, argv, "--from", 1), *file = take(&argc, argv, "--columns-file", 1);
         const char *tfile = take(&argc, argv, "--targets-file", 1); /* the same, by the name of what it usually holds */
@@ -1560,12 +1516,17 @@ static int c_store(nmzci_state *st, int argc, char **argv, int models) {
         const char *format = take(&argc, argv, "--format", 1);
         const int images = take(&argc, argv, "--images", 0) != NULL; /* a CSV's images go with it */
         char **files = NULL;
-        int nf = 0, k, rc = 0;
+        int nf = 0, k, failed = 0; /* (the files that failed: it was the return code, so 2 of 3 failed said "2 of 3") */
         if (format && strcmp(format, "csv") && strcmp(format, "nmzd") && strcmp(format, "text"))
             return nmzci_fail("--format is csv, nmzd or text, not '%s'", format);
         if (images && format && strcmp(format, "csv")) return nmzci_fail("--images goes with CSV files, not --format %s", format);
         if (argc < 3)
             return nmzci_fail("usage: datasets upload FILE... (globs and @LIST too) [--format csv|nmzd|text] [--images]%s", "");
+        for (k = 2; k < argc; k++) /* (round 5e: an option it does not take, and its value, were read as files) */
+            if (!strncmp(argv[k], "--", 2))
+                return nmzci_fail_hint("unknown option '%s' for datasets upload", argv[k],
+                                       "datasets upload FILE... [--format csv|nmzd|text] [--images]; a dataset's name "
+                                       "comes from its file's");
         if (nmzci_expand_files(argc - 2, argv + 2, &files, &nf)) return 1;
         nmzci_json_begin_arr("datasets");
         for (k = 0; k < nf; k++) {
@@ -1577,7 +1538,7 @@ static int c_store(nmzci_state *st, int argc, char **argv, int models) {
             if (nmzci_remote_put_data(st, files[k], format, images, &name)) {
                 nmzci_json_bool("ok", 0);
                 nmzci_json_end_obj();
-                rc = 1;
+                failed++;
                 continue;
             }
             nmzci_printf("Dataset %s: %s\n", name, files[k]);
@@ -1586,14 +1547,15 @@ static int c_store(nmzci_state *st, int argc, char **argv, int models) {
             nmzci_json_end_obj();
         }
         nmzci_json_end_arr();
-        if (nf > 1 || rc) nmzci_printf("%d of %d file(s) on %s; job commands take the names (train NAME ...)\n", nf - rc, nf,
-                                 nmzci_remote_where(st));
+        if (nf > 1 || failed) nmzci_printf("%d of %d file(s) on %s; job commands take the names (train NAME ...)\n", nf - failed,
+                                     nf, nmzci_remote_where(st));
         nmzci_free_files(files, nf);
-        return rc;
+        return failed ? 1 : 0;
     }
-    return nmzci_fail(models ? "usage: models list | models copy SRC DST | models rename OLD NEW | models delete [--latest] NAME...%s"
+    return nmzci_fail(models ? "usage: models list | models copy SRC DST | models rename OLD NEW | models delete [--latest] NAME... [--dry-run] [--yes]%s"
                            : "usage: datasets list | datasets upload FILE... | datasets derive NEW --from OLD --columns-file FILE | "
-                             "datasets delete NAME...%s", "");
+                             "datasets delete NAME|PREFIX*... | datasets delete -m MODEL... | datasets truncate (each: [--dry-run] [--yes])%s",
+                             "");
 }
 
 /* an uptime for people: 45 s, 12 min, 3 h 5 min, 2 d 4 h */
@@ -1928,5 +1890,9 @@ int cmd_server_local(nmzci_state *st, int argc, char **argv, int *handled) {
     nmzci_eprintf("error: `%s%s%s` is a neuromz-server's command; this is local mode\nhint: --profile NAME (a profile with a "
             "host), or --host HOST with --token or --user\n",
             argv[0], argc > 1 ? " " : "", argc > 1 ? argv[1] : "");
+    if (argc > 1 && (!strcmp(argv[0], "models") || !strcmp(argv[0], "datasets")) &&
+        (!strcmp(argv[1], "delete") || !strcmp(argv[1], "truncate"))) /* (round 5e) */
+        nmzci_eprintf("note: here a model is a .nmz file and a dataset a file of yours: this program deletes no file of "
+                      "this computer (delete it as any file)\n");
     return 1;
 }

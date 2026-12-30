@@ -42,18 +42,20 @@ int nmzci_global_kind(const char *a) {
 }
 
 /* options a command reads itself, where the global one of that name would mean something else */
-int nmzci_command_owns(const char *cmd, const char *opt) {
+int nmzci_command_owns(const char *cmd, const char *sub, const char *opt) {
     static const struct {
-        const char *cmd, *opt;
-    } k[] = {{"quota", "--user"},    {"quota", "--project"},    {"retention", "--user"}, {"retention", "--project"},
-             {"settings", "--user"}, {"settings", "--project"}, {"token", "--user"},     {"train", "--quiet"},
-             {"grant", "--project"}, {"revoke", "--project"},
-             {"set", "--device"},    {"set", "--device="},      {"jobs", "--model"}};
+        const char *cmd, *sub, *opt; /* sub NULL: every subcommand's */
+    } k[] = {{"quota", NULL, "--user"},    {"quota", NULL, "--project"},    {"retention", NULL, "--user"},
+             {"retention", NULL, "--project"}, {"settings", NULL, "--user"}, {"settings", NULL, "--project"},
+             {"token", NULL, "--user"},    {"train", NULL, "--quiet"},      {"grant", NULL, "--project"},
+             {"revoke", NULL, "--project"}, {"set", NULL, "--device"},      {"set", NULL, "--device="},
+             {"jobs", NULL, "--model"},
+             {"datasets", "delete", "-m"}, {"datasets", "delete", "--model"}}; /* (the models whose data it deletes) */
     size_t i;
     if (!cmd) return 0;
     for (i = 0; i < sizeof k / sizeof k[0]; i++)
-        if (!strcmp(k[i].cmd, cmd) && (!strcmp(k[i].opt, opt) || (k[i].opt[strlen(k[i].opt) - 1] == '=' &&
-                                                                   !strncmp(k[i].opt, opt, strlen(k[i].opt)))))
+        if (!strcmp(k[i].cmd, cmd) && (!k[i].sub || (sub && !strcmp(k[i].sub, sub))) &&
+            (!strcmp(k[i].opt, opt) || (k[i].opt[strlen(k[i].opt) - 1] == '=' && !strncmp(k[i].opt, opt, strlen(k[i].opt)))))
             return 1;
     return 0;
 }
@@ -92,7 +94,7 @@ int nmzci_shell_refuses(int argc, char **argv) {
     for (i = 0; i < argc; i++) { /* argv[0] too: `-m FILE` as a line of its own */
         const char *a = argv[i], *how;
         if (!strcmp(a, "--")) break;
-        if (nmzci_global_kind(a) == 0 || (i > 0 && nmzci_command_owns(argv[0], a))) continue;
+        if (nmzci_global_kind(a) == 0 || (i > 0 && nmzci_command_owns(argv[0], argc > 1 ? argv[1] : NULL, a))) continue;
         if (!strcmp(a, "--verbose") || !strcmp(a, "--full") || !strcmp(a, "--explain") || !strcmp(a, "--help") ||
             !strcmp(a, "-h") || !strcmp(a, "--ascii"))
             continue; /* every command's */

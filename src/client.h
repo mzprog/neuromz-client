@@ -98,7 +98,7 @@ typedef struct nmzci_state {
 
 /* options.c: the global options, anywhere on the command line */
 int nmzci_global_kind(const char *a);               /* 1 flag, 2 takes a value, 0 not global */
-int nmzci_command_owns(const char *cmd, const char *opt);
+int nmzci_command_owns(const char *cmd, const char *sub, const char *opt); /* sub: its subcommand (NULL: none) */
 void nmzci_flags_cmdline(int verbose, int full, int explain);
 void nmzci_take_flags(int *argc, char **argv);       /* --verbose --full --explain of one command */
 int nmzci_shell_refuses(int argc, char **argv);      /* -m and the like on a shell line: 1 = refused */
@@ -222,6 +222,8 @@ enum {
     NMZCI_CONF_HISTORY,            /* the shell's line editor: the lines it keeps (the program's: nmzc_session) */
     NMZCI_CONF_PAGE_SIZE,          /* a listing's page: the most items a request asks the server for (2.0.0's round 5d) */
     NMZCI_CONF_GENERATE_ATTEMPTS,  /* generate of items: the texts tried for each distinct one at most (round 5d) */
+    NMZCI_CONF_MAX_PAYLOAD_VALUES, /* a server's answer: the most values it may hold (round 5e: 262 144, fixed) */
+    NMZCI_CONF_MAX_PAYLOAD_DEPTH,  /* ... and its deepest nesting (round 5e: 32, fixed) */
     NMZCI_CONF_N
 };
 const char *nmzci_conf(int key);      /* its text as client.conf has it, "" = not set */
@@ -237,6 +239,8 @@ const char *nmzci_conf_key(int key);  /* its name in client.conf */
 #define NMZCI_HISTORY 200
 #define NMZCI_PAGE_SIZE 1000 /* (round 5d: it was the fixed page every listing asked; 1000 is every 1.2 server's limit) */
 #define NMZCI_GENERATE_ATTEMPTS 50 /* (round 5d: it was fixed; a server's own is its [limits] generate_attempts) */
+#define NMZCI_MAX_PAYLOAD_VALUES 262144 /* (round 5e: the protocol's NMZP_MAX_VALUES, fixed; a server's own is its [limits]) */
+#define NMZCI_MAX_PAYLOAD_DEPTH 32 /* (... NMZP_MAX_DEPTH) */
 #define nmzci_conf_cpu_kernels() nmzci_conf(NMZCI_CONF_CPU_KERNELS)
 #define nmzci_conf_gpu_driver() nmzci_conf(NMZCI_CONF_GPU_DRIVER)
 #define nmzci_conf_compress() nmzci_conf(NMZCI_CONF_COMPRESS)
@@ -361,6 +365,8 @@ char *nmzci_read_password(const char *prompt);
 #define NMZCI_SECRET_ROOM 512 /* read_secret's buffer: that callback's own size (a program's of before read_password) */
 /* a line of the user's input (nmzc_callbacks.read_line): malloc'd, NULL at its end */
 char *nmzci_input_line(void);
+/* a yes or no through the caller (nmzc_callbacks.confirm), while the output is text: 1 yes, 0 no, -1 no one to ask */
+int nmzci_confirm(const char *question);
 /* an environment variable: the caller's getenv callback, else the process's (UTF-8 on Windows); 0 = set, not empty */
 int nmzci_env_utf8(const char *name, char *out, size_t n);
 /* the same, whole: malloc'd; NULL = not set, empty, or out of memory (the process's own: nmzci_env_process_text) */

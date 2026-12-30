@@ -26,7 +26,7 @@ if(NMZC_TOP_LEVEL)
       "Commit of the NeuroMZ library fetched from GitHub (a full SHA on its 2.3.0-dev; a branch or tag to try one)")
   set(NMZ_LIBRARY_REPO "https://github.com/mzprog/neuromz.git" CACHE STRING "Git URL of the NeuroMZ library")
   set(NMZ_LOCAL_PATH "" CACHE PATH "A local checkout of the library instead (e.g. ../neuromz)")
-  set(NMZP_REF "72188029a32bde0a840570636cc63fe858643ba3" CACHE STRING
+  set(NMZP_REF "0eba163a5c453e7c4b0fe70a94a8a2bda12dedf8" CACHE STRING
       "Commit of neuromz-protocol fetched from GitHub (a full SHA on its 2.3.0-dev; a branch or tag to try one)")
   set(NMZP_REPO "https://github.com/mzprog/neuromz-protocol.git" CACHE STRING "Git URL of neuromz-protocol")
   set(NMZP_LOCAL_PATH "" CACHE PATH "A local checkout of neuromz-protocol instead (e.g. ../neuromz-protocol)")
@@ -118,7 +118,7 @@ file(CONFIGURE OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/shipped_presets.c CONTENT "${_
 add_library(neuromz_client STATIC
     src/ctx.c src/options.c src/commands.c src/cmd_show.c src/cmd_generate.c src/cmd_train.c src/cmd_new.c
     src/cmd_seq.c src/cmd_chat.c src/device.c src/remote.c src/remote_config.c src/remote_data.c src/remote_ask.c src/remote_run.c
-    src/cmd_server.c src/util.c src/duration.c src/line.c src/platform.c src/json.c src/print.c
+    src/cmd_server.c src/cmd_delete.c src/util.c src/duration.c src/line.c src/platform.c src/json.c src/print.c
     ${CMAKE_CURRENT_BINARY_DIR}/shipped_presets.c)
 add_library(neuromz_client::neuromz_client ALIAS neuromz_client)
 set_target_properties(neuromz_client PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)

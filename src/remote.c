@@ -606,6 +606,10 @@ static int on_event(void *user, const char *event, long long seq, const nmzp_val
         nmzci_json_epoch(&info);
         nmzci_prog_epoch(&s->line, &info);
     }
+    if (!strcmp(event, "note") && nmzp_get_str(j, "note")) { /* (round 5e) the server's note, as written: training */
+        nmzci_prog_end(&s->line);                              /* from a weights-only version, say */
+        nmzci_eprintf("note: %s\n", nmzp_get_str(j, "note"));
+    }
     if (!strcmp(event, "sample") && s->sample && nmzp_get_str(j, "text") && !nmzci_json_enabled()) { /* --sample */
         long long ep = 0;
         nmzp_get_int(j, "epoch", &ep);
@@ -673,7 +677,7 @@ static const char *const k_known_caps[] = {
     "gpu-driver",     "nmzd-f64",       "upload-zstd",    "generate-2",      "generate-stream",   "model-cache",
     "train-updates",  "job-phases",     "checkpoint-minutes", "train-plans", "train-accumulate", "train-resume",
     "train-sample",   "test-batch",       "model-copy",     "jobs-prune",      "importance-groups", "output-accuracy",
-    "class-match",    "diffusion",
+    "class-match",    "diffusion",        "datasets-delete-many", "delete-preview", /* (round 5e) */
     NULL};
 
 char *nmzci_server_lacks(nmzci_state *st, int *count) {
@@ -737,7 +741,7 @@ void nmzci_remote_show_heading(nmzci_state *st) {
     const char *name = NMZCI_S(st->remote.model), *at = strchr(name, '@');
     size_t base = at ? (size_t)(at - name) : strlen(name);
     char *cursor = NULL;
-    int n = 0, more = 0;
+    int n = 0, more = 0, self_wo = 0;
     if (at)
         nmzci_printf("Model %s (a saved version of %.*s, read-only) on %s in project %s, version %" PRId64 "\n", name, (int)base, name,
                nmzci_remote_where(st), nmzci_remote_project(st), st->remote.fetched);
@@ -762,9 +766,12 @@ void nmzci_remote_show_heading(nmzci_state *st) {
         for (i = 0; it && i < it->n; i++) {
             const char *v = nmzp_get_str(it->items[i], "name");
             long long ver = 0;
+            int wo = 0; /* (round 5e) kept with its weights only (weights-only-versions) */
             if (!v || strncmp(v, name, base) || v[base] != '@') continue;
             nmzp_get_int(it->items[i], "version", &ver);
-            if (n < 12) nmzci_printf("%s%s (v%lld)", n ? ", " : "  saved versions  ", v, ver);
+            nmzp_get_bool(it->items[i], "weights_only", &wo);
+            if (wo && !strcmp(v, name)) self_wo = 1;
+            if (n < 12) nmzci_printf("%s%s (v%lld%s)", n ? ", " : "  saved versions  ", v, ver, wo ? ", weights only" : "");
             else more++;
             n++;
         }
@@ -774,6 +781,9 @@ void nmzci_remote_show_heading(nmzci_state *st) {
     if (more) nmzci_printf(" and %d more (`models` lists them)", more);
     if (n) nmzci_printf("\n");
     else nmzci_printf("  saved versions  none (`train ... --as LABEL` saves one as %.*s@LABEL)\n", (int)base, name);
+    if (self_wo) /* (round 5e) this version is kept without its optimizer's state */
+        nmzci_printf("  optimizer       not kept: an older version keeps its weights only (generate, test, copy use it as "
+                     "before; training from it starts the optimizer's state from zero)\n");
 }
 
 /* the columns and windows of a request (PROTOCOL §12.3) */
@@ -1252,6 +1262,16 @@ static void plan_summary(nmzci_state *st, const nmzp_val *pv, const char *epochs
             nmzci_printf(" a stage)\n");
         }
     }
+    if (nmzp_get_str(pv, "cut") && !strcmp(nmzp_get_str(pv, "cut"), "per_stage")) /* (round 5e: split-on-demand) */
+        for (k = 0; dss && k < dss->n; k++) {
+            long long parts = 1;
+            nmzp_get_int(nmzp_at(dss, k), "parts", &parts);
+            if (parts > 1) {
+                nmzci_printf("  parts: each cut when its stage starts and deleted when it ends (on the server's disk: "
+                             "the dataset and one part)\n");
+                break;
+            }
+        }
     if (dss && dss->n > 1) nmzci_printf("  data: %d datasets in this order\n", (int)dss->n);
     if (n_vals == 1) nmzci_printf("  validation: %s, the same for every stage\n", vals[0]);
     else if (n_vals > 1) nmzci_printf("  validation: %d files (%s ...), the same for every stage\n", n_vals, vals[0]);
@@ -2982,9 +3002,10 @@ static int r_importance(nmzci_state *st, int argc, char **argv) {
     if (!data)
         return nmzci_fail("usage: show importance --data FILE [--groups SPEC|@FILE] [--repeats N] [--seed N] [--limit N]%s",
                         NULL);
+    /* (before --groups @FILE's buffer is made: after it, this return leaked the buffer) */
+    if (sample != 0 && sample < 2) return nmzci_fail("--sample N: 2 or more rows%s", "");
     if (groups && nmzci_groups_arg(groups, &gbuf)) return 1;
     if (nmzci_remote_client(st) && nmzci_fetch_caps(st)) goto out;
-    if (sample != 0 && sample < 2) return nmzci_fail("--sample N: 2 or more rows%s", "");
     if (nmzci_need_cap(st, "importance-jobs", "show importance") || (sample && nmzci_need_cap(st, "importance-partial", "--sample")) ||
         nmzci_selection_caps(st, &d) ||
         nmzci_remote_data(st, data, 1, 0, &ds))

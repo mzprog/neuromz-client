@@ -137,6 +137,12 @@ typedef struct nmzc_callbacks {
      * end of line, malloc'd (the layer wipes and frees it); NULL = none. Without this callback, read_secret is asked
      * into 512 bytes, as before */
     char *(*read_password)(void *user, const char *prompt);
+    /* a yes or a no before a command deletes what it listed (since 2.0.0's round 5e: models delete, datasets delete,
+     * datasets truncate): the question shown ("Delete these 3? [y/N] "), 1 = yes, 0 = no, -1 = there is no one to ask
+     * (no terminal). Asked only while the output is text, and never with the command's --yes. Without this callback
+     * (or -1) such a command deletes nothing without --yes and says so; its --dry-run lists what it would delete (with
+     * --json, as data) and never asks */
+    int (*confirm)(void *user, const char *question);
 } nmzc_callbacks;
 
 typedef struct nmzc_options {
@@ -436,6 +442,8 @@ typedef struct nmzc_profile {
     int64_t history;            /* the lines the shell's line editor keeps (200) */
     int64_t page_size;          /* (round 5d) a listing's page: the most items asked of the server at once (1000) */
     int64_t generate_attempts;  /* (round 5d) generate of items, locally: the texts tried an item at most (50) */
+    int64_t max_payload_values; /* (round 5e) a server's answer: the most values the program reads in one (262144) */
+    int64_t max_payload_depth;  /* (round 5e) ... and its deepest nesting (32) */
 } nmzc_profile;
 /* Read a profile as a command reads it for --profile NAME (NULL or "": the default one), with its project, and its
  * preferences checked as a command checks them; the session does not change. 0 = it can be used; -1 = it cannot:
