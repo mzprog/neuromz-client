@@ -73,6 +73,7 @@ struct nmzc_ctx {
     nmzci_sbuf jsteps;
     int jn_steps, jall_ok;
     char *jerr_msg, *jerr_hint;
+    char *jerr_code; /* (round 6a) the server's error code of the run's error (its name: "conflict"), NULL: none */
     nmzci_sbuf jtimings;
 
     /* options.c */
@@ -128,6 +129,7 @@ struct nmzc_ctx {
     int transfer;
     char *transfer_file; /* (whole, malloc'd: it was transfer_file[1024]) */
     long long transfer_done, transfer_size;
+    long long transfer_from; /* (round 6a) where it began (a resumed one: what had arrived), for its pace */
     double transfer_start, transfer_told;
     int transfer_stopped; /* (the transfer that was: NMZC_TRANSFER_*) */
     int escape_out;

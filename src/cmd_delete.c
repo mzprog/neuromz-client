@@ -361,6 +361,29 @@ static size_t model_preview_print(nmzci_state *st, char **names, const reply *an
     return count;
 }
 
+/* (round 6a) before the question: a job that uses a model the delete takes refuses it at once (the server would
+ * refuse it), with the list above saying which; 1 = refused (said) */
+static int models_blocked(char **names, const reply *ans, int n) {
+    int i, nb = 0;
+    const char *first = NULL, *job = NULL;
+    char *m;
+    for (i = 0; i < n; i++)
+        if (ans[i].v && nmzp_get_str(ans[i].v, "blocked_by") && !nb++) {
+            first = names[i];
+            job = nmzp_get_str(ans[i].v, "blocked_by");
+        }
+    if (!nb) return 0;
+    m = nb == 1 ? nmzci_aprintf("nothing deleted: model %s is used by job %s, so the delete is refused until the job ends",
+                                first, job)
+                : nmzci_aprintf("nothing deleted: %d of the models are used by jobs (above), so the delete is refused "
+                                "until they end", nb);
+    nmzci_fail_hint("%s", m ? m : "nothing deleted: a job uses a model above",
+                    nb == 1 ? "wait for the job (`jobs wait ID`) or cancel it (`jobs cancel ID`), then delete again"
+                            : "wait for the jobs (`jobs wait ID`) or cancel them (`jobs cancel ID`), then delete again");
+    free(m);
+    return 1;
+}
+
 /* a delete of several names that failed partway (a job came to use one meanwhile): which went, which stay (each
  * name is a request of its own, so those before it are deleted) */
 static void partway(char **names, const int *failed, int n, const char *kind) {
@@ -410,6 +433,10 @@ static int models_delete(nmzci_state *st, int n, char **names, int latest, int d
             if (n > 1) nmzci_fail("nothing deleted: the server refused a name above%s", "");
             goto out;
         }
+        if (models_blocked(names, ans, n)) { /* (round 6a) a job uses one: refused now, not asked about */
+            rc = 1;
+            goto out;
+        }
         if (ask(count, "models delete", yes)) {
             rc = 1;
             goto out;
@@ -454,6 +481,32 @@ static int models_delete(nmzci_state *st, int n, char **names, int latest, int d
         if (l.n) {
             nmzci_json_bool("dry_run", dry);
             listing_print(st, &l, dry ? "Would delete" : "To delete", note);
+        }
+        if (!rc && l.n && !dry) { /* (round 6a) a job on one: refused now, not asked about (the server's jobs list) */
+            for (i = 0; i < n && !rc; i++) {
+                char *job = NULL;
+                reply fail;
+                if (nmzci_model_busy(st, names[i], &job, &fail)) {
+                    rc = nmzci_server_error(st, &fail);
+                    nmzci_reply_free(&fail);
+                    break;
+                }
+                if (job) {
+                    char *m = nmzci_aprintf("nothing deleted: model %s is used by job %s, so the delete is refused until "
+                                            "the job ends", names[i], job);
+                    nmzci_fail_hint("%s", m ? m : "nothing deleted: a job uses a model above",
+                                    "wait for the job (`jobs wait ID`) or cancel it (`jobs cancel ID`), then delete again");
+                    free(m);
+                    free(job);
+                    rc = 1;
+                }
+            }
+            if (rc) {
+                free(ok);
+                free(note);
+                listing_free(&l);
+                goto out;
+            }
         }
         if (rc && l.n && !dry) { /* every name checked first: one refused, and nothing is deleted */
             nmzci_fail("nothing deleted: the server refused a name above%s", "");
@@ -600,6 +653,28 @@ static void datasets_json(const nmzp_val *v) {
     nmzci_remote_json_val("kept", nmzp_get(v, "kept"));
 }
 
+/* (round 6a) before the question: the jobs that block the delete (the dry run's blocked, a truncate's
+ * waiting_or_running) refuse it at once, as the server would; 1 = refused (said; the list above names them) */
+static int datasets_blocked(nmzci_state *st, const nmzp_val *v, int truncate) {
+    const nmzp_val *bl = nmzp_get(v, "blocked"), *wr = nmzp_get(nmzp_get(v, "waiting_or_running"), "jobs");
+    size_t nb = count_of(bl);
+    char *m;
+    if (truncate && count_of(wr))
+        m = nmzci_aprintf("nothing deleted: project %s has jobs waiting or running, so datasets truncate is refused until "
+                          "they end", nmzci_remote_project(st));
+    else if (nb == 1)
+        m = nmzci_aprintf("nothing deleted: dataset %s is used by a job, so the delete is refused until it ends",
+                          str_or(bl->items[0], "name", "?"));
+    else if (nb)
+        m = nmzci_aprintf("nothing deleted: %zu of the datasets are used by jobs (above), so the delete is refused until "
+                          "they end", nb);
+    else return 0;
+    nmzci_fail_hint("%s", m ? m : "nothing deleted: a job uses a dataset above",
+                    "wait for the jobs (`jobs wait ID`) or cancel them (`jobs cancel ID`), then try again");
+    free(m);
+    return 1;
+}
+
 /* a real delete's "deleted": the names (as before round 5e) */
 static void deleted_names_json(const nmzp_val *v) {
     const nmzp_val *del = nmzp_get(v, "deleted");
@@ -630,6 +705,26 @@ static int datasets_old(nmzci_state *st, int n, char **names, int dry, int yes) 
     if (rc) { /* every name checked first: one refused, and nothing is deleted */
         nmzci_fail("nothing deleted: the server refused a name above%s", "");
         goto out;
+    }
+    for (i = 0; i < n; i++) { /* (round 6a) a job reads one: refused now, not asked about (the server's jobs list) */
+        char *job = NULL;
+        reply fail;
+        if (ok[i] != 1) continue;
+        if (nmzci_dataset_busy(st, names[i], &job, &fail)) {
+            rc = nmzci_server_error(st, &fail);
+            nmzci_reply_free(&fail);
+            goto out;
+        }
+        if (job) {
+            char *m = nmzci_aprintf("nothing deleted: dataset %s is used by job %s, so the delete is refused until the "
+                                    "job ends", names[i], job);
+            nmzci_fail_hint("%s", m ? m : "nothing deleted: a job uses a dataset above",
+                            "wait for the job (`jobs wait ID`) or cancel it (`jobs cancel ID`), then delete again");
+            free(m);
+            free(job);
+            rc = 1;
+            goto out;
+        }
     }
     if (ask(l.n, "datasets delete", yes)) {
         rc = 1;
@@ -686,6 +781,10 @@ static int datasets_delete(nmzci_state *st, int truncate, int by_model, int n, c
         datasets_print(st, rp.v, dry, 0);
         datasets_json(rp.v);
         count = count_of(nmzp_get(rp.v, "deleted")) + count_of(nmzp_get(rp.v, "unlinked"));
+        if (!dry && datasets_blocked(st, rp.v, truncate)) { /* (round 6a) refused now, before the question */
+            nmzci_reply_free(&rp);
+            return 1;
+        }
         nmzci_reply_free(&rp);
         if (dry) return 0;
         if (!count) {

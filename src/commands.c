@@ -215,6 +215,8 @@ static int cmd_predict(nmzci_state *st, int argc, char **argv) {
         has_data |= !strcmp(argv[k], "--data") || !strcmp(argv[k], "--out");
         has_sample |= !strcmp(argv[k], "--sample");
     }
+    if (!has_data && !has_sample && !strcmp(nmz_net_kind_name(st->net), "text"))
+        return nmzci_predict_text(st, argc, argv); /* (round 6a) a text model: its most likely next units */
     if (has_data && !has_sample) return nmzci_predict_file(st, argc, argv); /* every row of a file */
     if (parse_sample(st, argc, argv, &a, 0, 0)) goto out;
     n_out = nmz_net_output_size(st->net);
@@ -951,9 +953,16 @@ static int set_device(nmzci_state *st, const char *d) {
         return 1;
     }
     why = nmzci_device_describe(st, value, sizeof value, &tag);
-    nmzci_printf("Device: %s %s %s\n", value, tag, NMZCI_S(why));
+    if (st->remote.active) { /* (round 6a) on a server: this computer's device, which the server's jobs do not use */
+        st->device_here = 1;
+        nmzci_printf("Device of this computer: %s %s %s\n", value, tag, NMZCI_S(why));
+        nmzci_printf("note: the device of %s is not changed: `show device` shows it, and --device D with a command asks "
+                     "the server for D\n", nmzci_remote_where(st));
+    } else
+        nmzci_printf("Device: %s %s %s\n", value, tag, NMZCI_S(why));
     free(why);
     nmzci_json_str("device", value);
+    nmzci_json_str("machine", "local");
     return 0;
 }
 
@@ -1345,8 +1354,7 @@ static const cmd k_cmds[] = {
      "  feature|channel (a warning on few rows). Remotely: --detach (print the job and\n"
      "  return), --queue-batch B, --stages or data too large: a plan (`help plans`), --as NAME (train a\n"
      "  copy), --label LABEL (also MODEL@LABEL). DATA: also a folder. --accumulate N: N batches an update.\n"
-     "  --sample TEXT [--sample-length N]: a continuation each epoch.\n"
-     "  --noise N: noise sigma 0..255 (C:out models).\n"
+     "  --sample TEXT [--sample-length N]: a continuation each epoch. --noise N: sigma 0..255 (C:out models).\n"
      "  --checkpoint-every N (epochs), Nm or Nh (default 30m, within an epoch too; 0m: none): MODEL@checkpoint,\n"
      "  here MODEL.checkpoint.nmz. With validation the best epoch's weights are kept; with bce outputs, the\n"
      "  AUC per output is printed.\n"
@@ -1354,9 +1362,9 @@ static const cmd k_cmds[] = {
      "  --limit N (first N samples) --epochs N --batch N --lr X --optimizer sgd|adam|adamw --schedule ...\n"
      "  --header/--no-header. On a terminal one progress line, then a summary line;\n"
      "  --verbose: what goes in, the settings, a line per epoch (--every N); --quiet: the summary only.\n"
-     "  Warnings (once each): dead relu units, a constant output, huge pre-activations.\n"
+     "  Warnings (once each): dead relu units, a constant output, huge pre-activations (--health-rows N: 256).\n"
      "  Validation: --val F (the last fraction F of DATA; of lines and CSV rows, F of them taken at random) or\n"
-     "  --val-file FILE (a separate set, repeatable: the files join; then all of DATA trains). Text models: --seq-len N --carry/--no-carry\n"
+     "  --val-file FILE (repeatable: each file's loss too; all of DATA trains). Text: --seq-len N --carry/--no-carry\n"
      "  --clip X --patience N. A text model's DATA: running text (windows of --seq-len), one item per line (a\n"
      "  model made with --items: every line its own sequence) or a CSV of rows, each input + output from\n"
      "  position 0 with only the output counted in the loss: columns `input` and `output`, or --inputs NAME\n"
@@ -1366,18 +1374,35 @@ static const cmd k_cmds[] = {
      "  the schedule in batches and as a rate. --device auto|cpu|cuda: where this run computes (`show device`);\n"
      "  out of GPU memory, try a smaller --batch. Ctrl-C (training here) stops after the running batch and keeps\n"
      "  the model (-o FILE, or the session); a second Ctrl-C ends the program."},
-    {"test", cmd_test, "test DATA [--limit N] [--batch N] [--out FILE.csv] [--inputs/--targets/--window ...] [--noise N [--seed N]] [--detach] [--queue-batch B]",
-     "Loss and accuracy on a dataset (`mnist` = the 10 000 test images), a confusion matrix for a classifier,\n"
+    {"test", cmd_test, "test DATA [--limit N] [--batch N] [--confusion-max N] [--out FILE.csv] [--inputs/--targets/--window ...] [--noise N [--seed N]] [--detach] [--queue-batch B]",
+     "Loss and accuracy on a dataset (`mnist` = the 10 000 test images), a confusion matrix for a classifier\n"
+     "  of at most --confusion-max N outputs (100 by default, here and on a server),\n"
      "  each head's loss for a heads model; --out FILE: every row's predictions beside its targets (%.9g).\n"
      "  An image output (C:out): --noise N, the images with noise of sigma N in: L1, the model's PSNR and the\n"
      "  noisy input's PSNR (dB). A diffusion model: the mse of the predicted noise (--seed N: its draws).\n"
      "  --batch N: N rows (text: sequences) a pass, the memory of a pass grows with it (the same loss).\n"
      "  Remotely --detach makes it a job and returns (`jobs wait ID` prints the loss)."},
-    {"predict", cmd_predict, "predict X1 ... Xn  |  predict --rows FILE|-  |  predict --sample N [--data SPEC]  |  predict --data FILE [--out FILE.csv] [--limit N]",
+    {"predict", cmd_predict, "predict X1 ... Xn  |  predict --rows FILE|-  |  predict --sample N [--data SPEC]  |  predict --data FILE [--out FILE.csv] [--limit N]  |  predict TEXT [--top N]",
      "Run one sample forward and print the outputs; --rows FILE (- = standard input): one sample per line,\n"
      "  printed as single predictions are (remotely in as few requests as the server's frames allow);\n"
      "  with --data FILE (and no --sample): every row of the file, one line each with 9 significant digits,\n"
-     "  to --out FILE or standard output (remotely: a job on the server; --detach, --queue-batch B)."},
+     "  to --out FILE or standard output (remotely: a job on the server; --detach, --queue-batch B).\n"
+     "  A text model: predict TEXT gives the --top N (10) most likely next characters or tokens after TEXT, each\n"
+     "  with its probability (the words of the line, joined by spaces)."},
+    {"tokenize", nmzci_cmd_tokenize, "tokenize TEXT",
+     "How the model's tokenizer cuts TEXT (the words of the line, joined by spaces): each token, or character of\n"
+     "  a character model, in order with its id, and their count. Special tokens' texts are those tokens, as the\n"
+     "  model reads its data; a character the vocabulary lacks has id -1. On a server the server's model is\n"
+     "  read there (capability tokenize)."},
+    {"vocab", nmzci_cmd_vocab, "vocab remove TOKEN... [--dry-run] [--yes]",
+     "The review of a vocabulary that `new ... --bpe N` built, before the model trains: `show vocab --full`\n"
+     "  lists every token, then `vocab remove TOKEN...` takes tokens out, written as the list shows them (a\n"
+     "  space as ␣ or _). Every token built on a removed one goes with it: the command lists them all and asks\n"
+     "  y/n first (--dry-run lists and removes nothing; --yes does not ask; with no terminal, or --json, it\n"
+     "  removes nothing without --yes). The free places are filled with the next best merges learned from the\n"
+     "  same text, back to the size asked for; repeat until the vocabulary is right. Refused, saying why, on a\n"
+     "  model that has been trained. Here the session's model changes (`save` writes it); on a server its model\n"
+     "  becomes a new version (capability vocab-review)."},
     {"trace", cmd_trace_fwd, "trace (X1 ... Xn --target T... | --sample N [--data SPEC] | [--image FILE] --text TEXT) [--at F,Y,X] [--unit J] [--layer N] [--head H] [--pos P] [--out FILE.json [--no-weights]]",
      "Run ONE sample forward and backward and print every value with its formula; conv layers show\n"
      "  the receptive-field patch, the kernel, the products and the sum at one output position\n"
@@ -1542,14 +1567,16 @@ static const struct {
      "  Outside quotes \\\" \\' \\# and a backslash before a space are that character. # outside quotes starts\n"
      "  a comment. Every other backslash goes to the command as written: a text's \\n (a newline) and \\\\ (a\n"
      "  backslash) are the command's own escapes (generate, --text, --stop, --end, --say). The same on a server."},
-    {"status", "status [MODEL]",
+    {"status", "status [MODEL] [--export FILE.csv|FILE.json|- [--format csv|json]]",
      "A model's jobs on the server, oldest first: each training stage's dataset and state, the progress of\n"
      "  the one running with the time left at its pace so far, and what the waiting ones wait for; a --sample's\n"
      "  newest text; a job resumed after a restart. Stages are a plan (`help plans`) or several `train ...\n"
      "  --detach`. Training always updates the model it trains, as a new version (save only places a new model:\n"
      "  `train --as NAME`). Each stage saves a read-only version, MODEL@stage1, MODEL@stage2 ...: test, predict,\n"
      "  show and save take NAME@VERSION while the next stage trains; `models delete NAME@VERSION` removes one,\n"
-     "  `models delete --latest MODEL` goes back to the newest version."},
+     "  `models delete --latest MODEL` goes back to the newest version. `batch pause MODEL` stops the plan after\n"
+     "  the running stage (`batch resume MODEL`). --export FILE.csv|FILE.json (- = standard output, --format\n"
+     "  csv|json): every stage's epochs, one row each, with each validation file's loss when there are several."},
     {"plans", "train DATA... --stages | train BIG-FILE | train FOLDER [--no-split]",
      "A plan trains a model in stages on a server, each a job from the weights the one before left, as one\n"
      "  batch. `train A B C --stages`: a stage per file. Data larger than the server's limits (jobs.split_mb,\n"
@@ -1619,14 +1646,15 @@ static const struct {
      "  space it really frees (the server's figures: a dataset's parsed copy counts too), then asks y/n;\n"
      "  --yes deletes without asking, --dry-run only lists (--json: as data). Without a terminal to ask on\n"
      "  (a pipe, --json) it deletes nothing without --yes."},
-    {"batch", "batch create [LABEL] [--jobs N] | batch list [--limit N] | batch show|cancel|delete B...",
+    {"batch", "batch create [LABEL] [--jobs N] | batch list [--limit N] | batch show|cancel|delete B... | batch pause|resume B|MODEL...",
      "Batches group jobs on the server (one per file of a study, say) and add up their progress. `create`\n"
      "  makes one and prints its id (--jobs N: the jobs it will have; when they do not all fit in the queue\n"
      "  and its held places, the batch is refused whole, saying how many fit); `train ... --queue-batch B`\n"
      "  (also test, predict --data, show importance) puts a job into it; `list` and `show progress-status` show each batch's jobs and mini-batches; `show B`\n"
      "  lists its jobs; `cancel B` stops its queued and running jobs; `delete B` forgets a finished batch and\n"
-     "  its jobs; show, cancel and delete take several batches, each in turn. (--batch N is something else:\n"
-     "  the mini-batch size of training.)"},
+     "  its jobs; show, cancel and delete take several batches, each in turn. `pause B` (or MODEL: the plan of\n"
+     "  that model) lets the running stage finish, and then nothing more of it starts until `resume B|MODEL`\n"
+     "  (a 2.3 server: batch-pause). (--batch N is something else: the mini-batch size of training.)"},
     {"models", "models list | models copy SRC DST [--overwrite] | models grow [NAME] --add N [--as NEW] | models rename OLD NEW | models delete [--latest] NAME... [--dry-run] [--yes]",
      "The models on the server (remote mode), in the current project: `list` shows each one's version,\n"
      "  size, owner and storage (server, or client: kept until downloaded, then by retention). `delete NAME`\n"
@@ -1647,9 +1675,12 @@ static const struct {
      "  keep their optimizer state); a new version, or with --as NEW a new model. Locally NAME is a file (-m).\n"
      "  Use one with -m NAME or `load NAME`; `save FILE` downloads it (the only command that does: `show`\n"
      "  describes it without the weights)."},
-    {"project", "project create NAME [--owner USER] | project list | project show [NAME] | project delete NAME [--force] | project use NAME|-",
+    {"project", "project create NAME [--owner USER] [--description TEXT] | project list | project show [NAME] | project set NAME --description TEXT | project delete NAME [--force] | project use NAME|-",
      "Projects group a server's models and datasets (users mode). `create` makes one (you, or --owner USER, own\n"
-     "  it); `list` and `show` give its members and their roles; `delete` removes an empty one (--force: with\n"
+     "  it); `list` and `show` give its members and their roles, its description, how its stored size divides\n"
+     "  between models, datasets and the rest, and when it was last used (a 2.3 server: project-info);\n"
+     "  `set NAME --description TEXT` changes the description (its owner or an admin; \"\" clears it);\n"
+     "  `delete` removes an empty one (--force: with\n"
      "  its models and datasets). `use NAME` remembers the project for this profile (client.state), `use -`\n"
      "  goes back to the user's default; --project NAME or NEUROMZ_PROJECT picks one for a command. Members:\n"
      "  `help grant`."},
@@ -1766,6 +1797,12 @@ static const struct {
      "                 LayerNorm, then embed's table read backwards (:untied: a table of its own; :nobias)\n"
      "  --vocab ascii (printable ASCII and newline, the default) | --vocab FILE (the characters of FILE)\n"
      "  --bpe N (a byte-level BPE of N tokens learned from --vocab FILE) | --tokenizer DIR|FILE.nmz\n"
+     "    with --bpe N: --digits grouped|runs|N (how numbers are cut: grouped, the default, GPT-2's: a run of\n"
+     "    digits with the space before it; 1 each digit apart; N groups of up to N; runs: each run alone)\n"
+     "    --max-repeat N (the longest run of one repeated symbol a token holds, `.....`: default 4; 0 any)\n"
+     "    --symbols-apart (the default: no token joins a symbol with a letter or digit) | --no-symbols-apart\n"
+     "    --required FILE (tokens the vocabulary must hold, one a line) and --require TOKEN (one, repeatable);\n"
+     "    BPE learns the rest up to N. Then `show vocab --full` and `vocab remove TOKEN...` (`help vocab`)\n"
      "  --length N, --temperature X (0.7), --end TEXT: stored with the model for generate (`set` changes them)\n"
      "  --chat-user TEXT, --chat-agent TEXT: chat's turn format, stored with the model (e.g. \"User said:\\n\")\n"
      "  --items/--no-items, --strip-diacritics (Arabic tashkeel + tatweel), --unify-alef (أ إ آ -> ا)\n"
@@ -1834,6 +1871,8 @@ static const struct {
     {"Inside a model", "gradcheck", "backpropagation against numerical gradients"},
     {"Inside a model", "compare", "how far the gradient reaches back, model by model"},
     {"Text", "generate", "sample text from a text model"},
+    {"Text", "tokenize", "how the model's tokenizer cuts a text: each token, its id, the count"},
+    {"Text", "vocab", "the review of a new BPE vocabulary: vocab remove TOKEN..."},
     {"Text", "chat", "a conversation with a text model, in its own turn format"},
     {"Server", "status", "a model's training stages: done, running (time left), waiting"},
     {"Server", "plans", "training in stages: --stages, data cut to the server's limits, one schedule"},

@@ -818,11 +818,16 @@ static int server_start(server *s, const char *name, const char *const *extra, c
         s->pid = 0;
         return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
     }
-    for (i = 0; i < 200 && s->port <= 0; i++) {
+    for (i = 0; i < 1200 && s->port <= 0; i++) { /* (up to 60 s, a loaded machine's; not past the server's end) */
         FILE *f = fopen(port_file, "r");
+        int st;
         if (f) {
             if (fscanf(f, "%d", &s->port) != 1) s->port = 0;
             fclose(f);
+        }
+        if (s->port <= 0 && waitpid(s->pid, &st, WNOHANG) == s->pid) {
+            s->pid = 0; /* (it ended: server.out says why) */
+            break;
         }
         if (s->port <= 0) sleep_ms(50);
     }
@@ -886,7 +891,7 @@ static void test_server_tokens(void) {
     }
     tsess(t.ctx, &ss);
     CHECK(&t, ss.remote && ss.port == s.port && ss.server_line && strstr(ss.server_line, "127.0.0.1"), "the session is the server's");
-    CHECK(&t, run(&t, "show device") == 0 && has(&t.out, "Device: "), "show device");
+    CHECK(&t, run(&t, "show device") == 0 && has(&t.out, "Device on server 127.0.0.1:"), "show device: the server's");
     CHECK(&t, run(&t, "show server") == 0, "show server");
     /* models */
     CHECK(&t, run(&t, "new 2 4 1 --name ct-xor --seed 1") == 0 && has(&t.out, "17 parameters"), "new on the server");
@@ -1011,7 +1016,7 @@ static void test_server_tokens(void) {
         CHECK(&t, run(&t, "models delete ct-del --yes") == 1, "and gone");
         t.confirm_answer = -1;
         CHECK(&t, run(&t, "datasets delete zz-none*") == 1 &&
-                      (nmzc_has(t.ctx, "datasets-delete-many") == 1 ? has(&t.err, "not_found: no dataset's name")
+                      (nmzc_has(t.ctx, "datasets-delete-many") == 1 ? has(&t.err, "no dataset's name") && !has(&t.err, "not_found")
                                                                     : has(&t.err, "no capability datasets-delete-many")),
               "a pattern that matches none: the server's error (or the capability it lacks)");
         if (nmzc_has(t.ctx, "datasets-delete-many") == 1) { /* the datasets of a model: listed, not asked, kept */
@@ -1052,8 +1057,11 @@ static void test_server_tokens(void) {
         CHECK(&t, run(&t, "models delete ct-none --yes") == 1, "a model that is not there");
         tfail(t.ctx, &f);
         CHECK(&t, f.failed && f.reached && f.code > 0 && !strcmp(f.name, "not_found") && f.server_message[0] &&
-                      strstr(f.message, "not_found"),
-              "the server's failure: %d %s: %s", f.code, f.name, f.server_message);
+                      !strstr(f.message, "not_found") && strstr(f.message, f.server_message),
+              "the server's failure: %d %s: %s (the message without its name, round 6a: %s)", f.code, f.name,
+              f.server_message, f.message);
+        CHECK(&t, strstr(tres(t.ctx), "\"code\": \"not_found\"") != NULL,
+              "the step's error object has the server's code (round 6a): %s", tres(t.ctx));
     }
     {
         char saved[1200];
@@ -1324,7 +1332,7 @@ static void test_server_users(void) {
             CHECK(&d, run(&d, "show server") == 0 && has(&d.out, u100), "signed in as the 100-character user (%s)",
                   buf_s(&d.err));
         } else {
-            CHECK(&d, run(&d, "show server") != 0 && has(&d.err, "bad_request: the user name '") &&
+            CHECK(&d, run(&d, "show server") != 0 && has(&d.err, "the user name '") &&
                           has(&d.err, "' has 100 characters, more than the server at 127.0.0.1:") &&
                           has(&d.err, "takes (a name of at most 64 characters): the server does not have the capability "
                                       "no-fixed-limits") && !has(&d.err, "unauthorized"),
@@ -1422,6 +1430,15 @@ static void test_server_users(void) {
     CHECK(&a, run(&a, "show server") == 0 && has(&a.out, "You: alice"), "alice signed in");
     CHECK(&a, run(&a, "project create shared") == 0 && has(&a.out, "Created project shared"), "project create");
     CHECK(&a, run(&a, "project use shared") == 0 && has(&a.out, "Using project shared"), "project use (client.state)");
+    if (nmzc_has(a.ctx, "project-info") == 1) { /* (round 6a) a description, the stored size by kind, when last used */
+        CHECK(&a, run(&a, "project set shared --description \"the tests' project\"") == 0, "project set --description (%s)",
+              buf_s(&a.err));
+        CHECK(&a, run(&a, "project show shared") == 0 && has(&a.out, "the tests' project") && has(&a.out, "last used") &&
+                      has(&a.out, "stored: models "),
+              "project info (%s)", buf_s(&a.out));
+    } else
+        CHECK(&a, run(&a, "project set shared --description x") == 1 && has(&a.err, "no capability project-info"),
+              "project set on an older server: refused, named (%s)", buf_s(&a.err));
     {
         char state[1200];
         struct stat sb;
@@ -2501,7 +2518,7 @@ static void test_sizes_server(void) {
                       strstr(f.message, "cannot read: the server does not have the capability wide-sizes"),
               "nmzc_size_fits: past 2^32 does not fit an older server (%d): %s", fits, f.failed ? f.message : "");
         snprintf(want, sizeof want,
-                 "error: server 127.0.0.1:%d: payload_too_large: --limit of 3000000000 is past 2^31-1 (2147483647), which the "
+                 "error: server 127.0.0.1:%d: --limit of 3000000000 is past 2^31-1 (2147483647), which the "
                  "server at 127.0.0.1:%d (",
                  s.port, s.port);
         CHECK(&t, run(&t, "test %s --limit 3000000000", g_xor) != 0 && has(&t.err, want) &&
@@ -2509,10 +2526,10 @@ static void test_sizes_server(void) {
               "--limit past 2^31 to an older server: refused before it is sent: %s", buf_s(&t.err));
         CHECK(&t, run(&t, "test %s --limit 4294967297", g_xor) != 0 && has(&t.err, "--limit of 4294967297 is past"),
               "past 2^32: refused whole (not as 1): %s", buf_s(&t.err));
-        CHECK(&t, run(&t, "predict --data %s --limit 3000000000", g_xor) != 0 && has(&t.err, "payload_too_large: --limit of"),
+        CHECK(&t, run(&t, "predict --data %s --limit 3000000000", g_xor) != 0 && has(&t.err, "--limit of"),
               "predict --data (a job): refused too: %s", buf_s(&t.err));
         CHECK(&t, run(&t, "train %s --batch 3000000000 --epochs 1", g_xor) != 0 &&
-                      has(&t.err, "payload_too_large: --batch of 3000000000 is past"),
+                      has(&t.err, "--batch of 3000000000 is past"),
               "train --batch past 2^31: refused: %s", buf_s(&t.err));
         tfail(t.ctx, &f);
         CHECK(&t, f.failed && !strcmp(f.name, "payload_too_large") && f.code == NMZP_E_PAYLOAD_TOO_LARGE,
@@ -2707,7 +2724,7 @@ static void test_names_server(void) {
               "test --batch 2000000 (past the old 1000000) (%s)", buf_s(&t.err));
         CHECK(&t, run(&t, "train %s --epochs 1 --checkpoint-every 200000", g_xor) == 0,
               "--checkpoint-every 200000 (past the old 100000) (%s)", buf_s(&t.err));
-        CHECK(&t, run(&t, "new 2 4 1 --name %s", m300) != 0 && has(&t.err, "invalid_name: ") && !has(&t.err, "does not have the capability"),
+        CHECK(&t, run(&t, "new 2 4 1 --name %s", m300) != 0 && has(&t.err, "error: server 127.0.0.1:") && !has(&t.err, "invalid_name") && !has(&t.err, "does not have the capability"),
               "a name of 300: the server's own refusal, its file system's limit (%s)", buf_s(&t.err));
         project_check(dir, s.port, tok, p100, 1);
         CHECK(&t, run(&t, "import %s --name nm-many", many) != 0 && has(&t.err, "error: server 127.0.0.1:") &&
@@ -2715,7 +2732,7 @@ static void test_names_server(void) {
               "an import of 22 files (past the old 16) is sent, and the server answers for its content (%s)", buf_s(&t.err));
     } else {
         const char *newer = "the server does not have the capability no-fixed-limits";
-        CHECK(&t, run(&t, "new 2 4 1 --name %s", m100) != 0 && has(&t.err, "bad_request: the model name '") &&
+        CHECK(&t, run(&t, "new 2 4 1 --name %s", m100) != 0 && has(&t.err, "the model name '") &&
                       has(&t.err, "' has 100 characters, more than the server at 127.0.0.1:") &&
                       has(&t.err, "takes (a name of at most 64 characters): ") && has(&t.err, newer),
               "a model name of 100: refused before it is sent: %s", buf_s(&t.err));
@@ -2725,7 +2742,7 @@ static void test_names_server(void) {
             const char *const av[] = {"client_test", "-m", "nm-xor", "train", g_xor, "--epochs", "1", "--tag", "a", "--tag", "b",
                                       "--tag", "c", "--tag", "d", "--tag", "e", NULL};
             CHECK(&u, oneshot(&u, dir, s.port, tok, 17, av) != 0 &&
-                          has(&u.err, "bad_request: --tag: 5 tags, more than the server") &&
+                          has(&u.err, "--tag: 5 tags, more than the server") &&
                           has(&u.err, "(at most 4 tags on a job)") && has(&u.err, newer),
                   "5 tags: refused: %s", buf_s(&u.err));
             tc_free(&u);
@@ -2737,28 +2754,28 @@ static void test_names_server(void) {
                       has(&t.err, "(a version's label of at most 24 characters)"),
               "a label of 30: refused: %s", buf_s(&t.err));
         CHECK(&t, run(&t, "train %s --epochs 1 --as %s", g_xor, a100) != 0 &&
-                      has(&t.err, "bad_request: --as '") && has(&t.err, "(a name of at most 64 characters)"),
+                      has(&t.err, "--as '") && has(&t.err, "(a name of at most 64 characters)"),
               "--as of 100: refused: %s", buf_s(&t.err));
         CHECK(&t, vals && run(&t, "train %s --epochs 1%s", g_xor, vals) != 0 &&
-                      has(&t.err, "bad_request: --val-file: 70 files, more than the server") &&
+                      has(&t.err, "--val-file: 70 files, more than the server") &&
                       has(&t.err, "(at most 64 validation files on a job)"),
               "70 --val-file: refused: %s", buf_s(&t.err));
         CHECK(&t, run(&t, "test %s --batch 2000000", g_xor) != 0 &&
-                      has(&t.err, "bad_request: --batch 2000000, more than the server") &&
+                      has(&t.err, "--batch 2000000, more than the server") &&
                       has(&t.err, "(a test pass of at most 1000000 rows)"),
               "test --batch 2000000: refused: %s", buf_s(&t.err));
         CHECK(&t, run(&t, "train %s --epochs 1 --checkpoint-every 200000", g_xor) != 0 &&
                       has(&t.err, "(a checkpoint every 100000 epochs at most)"),
               "--checkpoint-every 200000: refused: %s", buf_s(&t.err));
         CHECK(&t, run(&t, "import %s --name nm-many", many) != 0 &&
-                      has(&t.err, "bad_request: import: 22 files, more than the server") &&
+                      has(&t.err, "import: 22 files, more than the server") &&
                       has(&t.err, "(at most 16 files in one import)") && has(&t.err, newer),
               "an import of 22 files: refused before anything is sent: %s", buf_s(&t.err));
         project_check(dir, s.port, tok, p100, 0);
-        CHECK(&t, run(&t, "user create %s --no-password", a100) != 0 && has(&t.err, "bad_request: the user name '") &&
+        CHECK(&t, run(&t, "user create %s --no-password", a100) != 0 && has(&t.err, "the user name '") &&
                       has(&t.err, "(a name of at most 64 characters)") && has(&t.err, newer),
               "user create of a name of 100: refused before it is sent: %s", buf_s(&t.err));
-        CHECK(&t, run(&t, "models rename nm-xor %s", a100) != 0 && has(&t.err, "bad_request: the model name '") &&
+        CHECK(&t, run(&t, "models rename nm-xor %s", a100) != 0 && has(&t.err, "the model name '") &&
                       has(&t.err, newer),
               "models rename to a name of 100: refused: %s", buf_s(&t.err));
         CHECK(&t, run(&t, "models list") == 0 && has(&t.out, "nm-xor"), "... and nm-xor is as it was");
@@ -3317,6 +3334,404 @@ static void test_generate_step(void) {
 
 /* --only NAME: the tests whose function's name has NAME, alone (a quicker run while working on one) */
 static const char *g_only;
+/* ------------------------------------------------------------ round 6a: a text model's units, the counts, devices
+ *
+ * tokenize, predict TEXT --top N, show vocab --full and vocab remove (asked as a delete is: refused at once when it
+ * cannot happen), the BPE rules of `new`, --health-rows and --confusion-max, validation loss per file, `set device`
+ * (this computer's), here; and on a server the same through its operations, or refused naming the capability an
+ * older server lacks (--server PATH of round 4a's server). */
+
+static void write_words(const char *path, int n) { /* a running text of common words (a BPE learns merges from it) */
+    static const char *const w[] = {"the", "quick", "brown", "fox", "jumps", "over", "lazy", "dog", "and", "then",
+                                    "runs", "into", "forest", "where", "trees", "grow", "tall", "under", "bright",
+                                    "summer", "skies", "while", "birds", "sing", "their", "songs", "about", "rivers",
+                                    "mountains", "valleys", "stones", "flowers", "winter", "comes", "with", "snow"};
+    FILE *f = fopen(path, "wb");
+    unsigned x = 12345;
+    int i;
+    if (!f) abort();
+    for (i = 0; i < n; i++) {
+        x = x * 1103515245u + 12345u;
+        fprintf(f, "%s%s", w[(x >> 16) % (sizeof w / sizeof w[0])], i % 12 == 11 ? ".\n" : " ");
+    }
+    fclose(f);
+}
+
+static void test_vocab_local(void) {
+    tc t;
+    char dir[1100], text[1200], req[1200], v1[1200], v2[1200], tr[1200], first[128];
+    snprintf(dir, sizeof dir, "%s/vocab", g_dir);
+    mkdir(dir, 0700);
+    path_in(text, sizeof text, dir, "words.txt");
+    path_in(req, sizeof req, dir, "required.txt");
+    write_words(text, 6000);
+    write_file(req, "summer skies\n<|sep|>\n");
+    tc_init(&t, "vocab, local", dir, 0);
+    CHECK(&t, run(&t, "new text 32 16:embed 16 320:out --vocab %s --bpe 320 --required %s --max-repeat 3 --digits 1 "
+                      "--seed 1",
+                  text, req) == 0,
+          "new --bpe with the rules and required tokens (%s)", buf_s(&t.err));
+    CHECK(&t, run(&t, "save %s/b.nmz", dir) == 0 && run(&t, "load %s/b.nmz", dir) == 0, "saved and loaded");
+    CHECK(&t, run(&t, "tokenize the quick fox <|sep|> 2026") == 0 && has(&t.out, " tokens") && has(&t.out, "<|sep|>") &&
+                  strstr(tres(t.ctx), "\"count\": ") && strstr(tres(t.ctx), "\"tokens\": [{\"id\": "),
+          "tokenize: each token, its id, the count (%s)", tres(t.ctx));
+    CHECK(&t, strstr(tres(t.ctx), "\"text\": \"6\"") != NULL, "--digits 1: each digit its own token (%s)", tres(t.ctx));
+    CHECK(&t, run(&t, "predict the quick --top 3") == 0 && has(&t.out, "The 3 most likely next tokens after") &&
+                  strstr(tres(t.ctx), "\"top\": 3") && strstr(tres(t.ctx), "\"p\": "),
+          "predict TEXT --top 3 (%s)", buf_s(&t.out));
+    CHECK(&t, run(&t, "predict the --top 0") != 0 && has(&t.err, "--top takes"), "--top 0: refused");
+    CHECK(&t, run(&t, "show vocab --full") == 0 && has(&t.out, "Vocabulary: 320 tokens") && has(&t.out, "max-repeat 3") &&
+                  has(&t.out, "required") && has(&t.out, "`vocab remove TOKEN...`") &&
+                  strstr(tres(t.ctx), "\"editable\": true") && strstr(tres(t.ctx), "\"merge\": ["),
+          "show vocab --full: every token, its merge, the recipe (%s)", buf_s(&t.err));
+    { /* the first merged token (id 256), as the listing writes it */
+        const char *l = strstr(buf_s(&t.out), "\n      256  ");
+        size_t k = 0;
+        first[0] = '\0';
+        if (l)
+            for (l += 12; *l && *l != ' ' && *l != '\n' && k + 1 < sizeof first; l++) first[k++] = *l;
+        first[k] = '\0';
+        CHECK(&t, first[0] != '\0', "the first merged token: %s", first);
+    }
+    t.confirm_answer = -1;
+    t.confirms = 0;
+    CHECK(&t, run(&t, "vocab remove %s --dry-run", first) == 0 && has(&t.out, "Would remove") && t.confirms == 0 &&
+                  strstr(tres(t.ctx), "\"dry_run\": true"),
+          "vocab remove --dry-run: listed, not asked (%s)", buf_s(&t.out));
+    CHECK(&t, run(&t, "vocab remove %s", first) == 1 && t.confirms == 1 && has(&t.err, "nothing removed"),
+          "no one to ask: nothing removed (%s)", buf_s(&t.err));
+    t.confirm_answer = 0;
+    CHECK(&t, run(&t, "vocab remove %s", first) == 1 && strstr(t.confirm_q, "[y/N]") && has(&t.err, "the answer was not yes"),
+          "the answer no (%s)", t.confirm_q);
+    t.confirm_answer = 1;
+    CHECK(&t, run(&t, "vocab remove %s", first) == 0 && has(&t.out, "Removed ") && has(&t.out, "The vocabulary has 320 tokens") &&
+                  strstr(tres(t.ctx), "\"added\": ["),
+          "the answer yes: removed, refilled to 320 (%s)", buf_s(&t.out));
+    CHECK(&t, !strstr(tres(t.ctx), "\"also_gone\"") && !has(&t.out, "Also no longer"),
+          "only the listed tokens went: no also_gone (%s)", buf_s(&t.out));
+    {
+        nmzc_session ss;
+        tsess(t.ctx, &ss);
+        CHECK(&t, ss.unsaved, "the session's model is changed, not saved");
+    }
+    CHECK(&t, run(&t, "vocab remove nosuchtoken --yes") == 1 && has(&t.err, "has no token 'nosuchtoken'"),
+          "a token the vocabulary lacks");
+    CHECK(&t, run(&t, "train %s --epochs 1 --limit 40 --health-rows 8", text) == 0, "train --health-rows 8 (%s)",
+          buf_s(&t.err));
+    t.confirms = 0;
+    CHECK(&t, run(&t, "vocab remove %s --yes", first) == 1 && has(&t.err, "has been trained") && t.confirms == 0,
+          "a trained model: refused at once, saying why (%s)", buf_s(&t.err));
+    CHECK(&t, run(&t, "show vocab --full") == 0 && has(&t.out, "`vocab remove` is not possible: the model has been trained") &&
+                  strstr(tres(t.ctx), "\"editable\": false"),
+          "and the listing says so");
+    CHECK(&t, run(&t, "new text 32 16:embed 16 96:out --seed 1") == 0 && run(&t, "tokenize héé") == 0 &&
+                  has(&t.out, "3 characters") && strstr(tres(t.ctx), "\"unknown\": 2"),
+          "a character model: its characters, -1 for those it lacks (%s)", tres(t.ctx));
+    CHECK(&t, run(&t, "vocab remove a --yes") == 1 && has(&t.err, "no tokenizer"), "vocab remove on a character model");
+    CHECK(&t, run(&t, "predict hel --top 2") == 0 && has(&t.out, "The 2 most likely next characters"), "predict TEXT, characters");
+    /* validation loss per file, the counts as options */
+    path_in(tr, sizeof tr, dir, "tr.csv");
+    path_in(v1, sizeof v1, dir, "v1.csv");
+    path_in(v2, sizeof v2, dir, "v2.csv");
+    write_file(tr, "a,b,y\n0,0,0\n0,1,1\n1,0,1\n1,1,0\n0,0,0\n0,1,1\n1,0,1\n1,1,0\n");
+    write_file(v1, "a,b,y\n0,0,0\n0,1,1\n1,0,1\n1,1,0\n");
+    write_file(v2, "a,b,y\n0,0,1\n0,1,0\n");
+    CHECK(&t, run(&t, "new 2 4 1 --seed 1") == 0, "a model of numbers");
+    CHECK(&t, run(&t, "train %s --val-file %s --val-file %s --epochs 2", tr, v1, v2) == 0 &&
+                  has(&t.out, "validation per file") && has(&t.out, "v1.csv") && has(&t.out, "v2.csv") &&
+                  strstr(tres(t.ctx), "\"val_losses\": [") && strstr(tres(t.ctx), "\"val_accuracies\": ["),
+          "two validation files: each one's loss (%s)", buf_s(&t.out));
+    CHECK(&t, run(&t, "new 2 4 3 --loss ce --seed 1") == 0, "a classifier of 3");
+    write_file(tr, "a,b,c\n0,0,x\n0,1,y\n1,0,z\n");
+    CHECK(&t, run(&t, "test %s", tr) == 0 && has(&t.out, "confusion matrix"), "the matrix by default (%s%s)", buf_s(&t.out),
+          buf_s(&t.err));
+    CHECK(&t, run(&t, "test %s --confusion-max 2", tr) == 0 && !has(&t.out, "confusion matrix"),
+          "--confusion-max 2: no matrix for 3 outputs (%s)", buf_s(&t.out));
+    CHECK(&t, run(&t, "test %s --confusion-max 1", tr) == 1 && has(&t.err, "2 or more"), "--confusion-max 1: refused");
+    CHECK(&t, run(&t, "train %s --health-rows 0", tr) == 1 && has(&t.err, "--health-rows takes"), "--health-rows 0: refused");
+    /* set device here: this computer's */
+    CHECK(&t, run(&t, "set device cpu") == 0 && has(&t.out, "Device: cpu") && strstr(tres(t.ctx), "\"machine\": \"local\""),
+          "set device locally (%s)", tres(t.ctx));
+    CHECK(&t, run(&t, "show device") == 0 && strstr(tres(t.ctx), "\"machine\": \"local\""), "show device locally");
+    {
+        nmzc_session ss;
+        tsess(t.ctx, &ss);
+        CHECK(&t, ss.user && !ss.user[0], "the session's user here: \"\" (%s)", ss.user ? ss.user : "(null)");
+    }
+    tc_free(&t);
+}
+
+static void last_job(nmzc_ctx *c, char *out, size_t n) { /* the step's "job" */
+    const char *r = tres(c), *j = strstr(r, "\"job\": \"");
+    size_t k = 0;
+    out[0] = '\0';
+    if (!j) return;
+    for (j += 8; *j && *j != '"' && k + 1 < n; j++) out[k++] = *j;
+    out[k] = '\0';
+}
+
+/* the first string value of "KEY" in a JSON text, into out; 1 = found */
+static int json_str(const char *json, const char *key, char *out, size_t n) {
+    char pat[80];
+    const char *p;
+    size_t k = 0;
+    snprintf(pat, sizeof pat, "\"%s\": \"", key);
+    out[0] = '\0';
+    if (!json || !(p = strstr(json, pat))) return 0;
+    for (p += strlen(pat); *p && *p != '"' && k + 1 < n; p++) out[k++] = *p;
+    out[k] = '\0';
+    return k > 0;
+}
+
+/* the label of the first merged token in a `show vocab --full` listing (a line "ID  LABEL ... = L + R") */
+static void first_merged(const char *out, char *dst, size_t n) {
+    const char *l = out;
+    dst[0] = '\0';
+    for (; l && *l; l = strchr(l, '\n') ? strchr(l, '\n') + 1 : NULL) {
+        const char *e = strchr(l, '\n'), *p = l, *q;
+        size_t k = 0;
+        const char *eq = strstr(l, " = ");
+        const char *plus = eq ? strstr(eq, " + ") : NULL;
+        if (!eq || (e && eq > e) || !plus || (e && plus > e)) continue;
+        while (*p == ' ') p++;
+        if (*p < '0' || *p > '9') continue;
+        while (*p >= '0' && *p <= '9') p++;
+        while (*p == ' ') p++;
+        for (q = p; *q && *q != ' ' && *q != '\n' && k + 1 < n; q++) dst[k++] = *q;
+        dst[k] = '\0';
+        return;
+    }
+}
+
+static void test_round6a_server(void) {
+    server s;
+    tc t;
+    nmzc_session ss;
+    char dir[1100], tok_path[1200], conf[2400], text[1200], req[1200], tr[1200], v1[1200], v2[1200], lg[1200], jid[64],
+        first[256];
+    const char *tok = "client-test-r6a-token-0123456789abcdef";
+    int old; /* round 4a's server: the refusals */
+    memset(&s, 0, sizeof s);
+    snprintf(dir, sizeof dir, "%s/r6a-srv", g_dir);
+    mkdir(dir, 0700);
+    path_in(tok_path, sizeof tok_path, dir, "tokens.conf");
+    snprintf(conf, sizeof conf, "admin admin %s\n", tok);
+    write_file(tok_path, conf);
+    if (server_start(&s, "r6a-srv", NULL, NULL)) {
+        CHECK(NULL, 0, "the test server did not start (see %s/server.out)", s.dir);
+        server_stop(&s);
+        return;
+    }
+    path_in(text, sizeof text, dir, "words.txt");
+    path_in(req, sizeof req, dir, "required.txt");
+    write_words(text, 6000);
+    write_file(req, "summer skies\n");
+    tc_init(&t, "round 6a, server", dir, 0);
+    snprintf(conf, sizeof conf, "default = srv\n[srv]\nhost = 127.0.0.1:%d\ntoken = %s\nsave = server\ncompress = no\n",
+             s.port, tok);
+    write_file(t.conf, conf);
+    chmod(t.conf, 0600);
+    {
+        char *argv[] = {"client_test", NULL};
+        int shell = 0;
+        CHECK(NULL, nmzc_start(t.ctx, 1, argv, &shell) == 0, "round 6a: a session on the server");
+    }
+    old = nmzc_has(t.ctx, "tokenize") != 1;
+    printf("(round 6a, server: %s)\n", old ? "an older server: the refusals" : "this build's");
+    tsess(t.ctx, &ss);
+    CHECK(&t, ss.user && !strcmp(ss.user, "admin"), "the session's user is the server's name for the token's (%s)",
+          ss.user ? ss.user : "(null)");
+    /* devices: show is the server's, set is this computer's */
+    CHECK(&t, run(&t, "show device") == 0 && has(&t.out, "Device on server 127.0.0.1:") &&
+                  strstr(tres(t.ctx), "\"machine\": \"server\""),
+          "show device: the server's (%s)", buf_s(&t.out));
+    CHECK(&t, run(&t, "set device cpu") == 0 && has(&t.out, "Device of this computer: cpu") &&
+                  has(&t.out, "is not changed") && strstr(tres(t.ctx), "\"machine\": \"local\""),
+          "set device: this computer's, said (%s)", buf_s(&t.out));
+    CHECK(&t, run(&t, "show device") == 0 && has(&t.out, "the server's default"),
+          "and the server's device is still its own (%s)", buf_s(&t.out));
+    /* a text model there */
+    CHECK(&t, run(&t, "new text 32 16:embed 16 320:out --vocab %s --bpe 320 --seed 1 --name r6-bpe", text) == 0,
+          "a BPE model on the server (%s)", buf_s(&t.err));
+    if (old) {
+        CHECK(&t, run(&t, "tokenize the fox") == 1 && has(&t.err, "no capability tokenize"), "tokenize: refused, named");
+        CHECK(&t, run(&t, "vocab remove the --yes") == 1 && has(&t.err, "no capability vocab-review"),
+              "vocab remove: refused, named");
+        CHECK(&t, run(&t, "new text 32 16:embed 16 320:out --vocab %s --bpe 320 --required %s --name r6-req", text, req) == 1 &&
+                      has(&t.err, "no capability vocab-review"),
+              "new --required FILE: refused, named (%s)", buf_s(&t.err));
+        CHECK(&t, run(&t, "predict the --top 12") == 0 && has(&t.out, "gives the 10 most likely only"),
+              "predict TEXT --top 12: the server's ten, said (%s)", buf_s(&t.out));
+        CHECK(&t, run(&t, "batch pause r6-bpe") == 1 && has(&t.err, "no capability batch-pause"), "batch pause: refused");
+        CHECK(&t, run(&t, "load r6-bpe") == 0 && run(&t, "test %s --confusion-max 5", text) == 1 &&
+                      has(&t.err, "no capability count-options"),
+              "--confusion-max: refused (%s)", buf_s(&t.err));
+    } else {
+        CHECK(&t, run(&t, "tokenize the quick fox") == 0 && has(&t.out, "r6-bpe: 10 tokens") &&
+                      strstr(tres(t.ctx), "\"tokens\": [{\"id\": "),
+              "tokenize on the server (%s)", buf_s(&t.out));
+        CHECK(&t, run(&t, "predict the --top 3") == 0 && has(&t.out, "The 3 most likely next tokens"),
+              "predict TEXT --top 3 on the server (%s)", buf_s(&t.out));
+        CHECK(&t, run(&t, "show vocab --full") == 0 && has(&t.out, "Vocabulary of r6-bpe: 320 tokens") &&
+                      strstr(tres(t.ctx), "\"editable\": true"),
+              "show vocab --full on the server (%s)", buf_s(&t.out));
+        first_merged(buf_s(&t.out), first, sizeof first);
+        CHECK(&t, first[0] != '\0', "the first merged token there: %s", first);
+        t.confirm_answer = -1;
+        t.confirms = 0;
+        CHECK(&t, run(&t, "vocab remove %s --dry-run", first) == 0 && has(&t.out, "Would remove") && t.confirms == 0,
+              "vocab remove --dry-run on the server (%s)", buf_s(&t.err));
+        CHECK(&t, run(&t, "vocab remove %s", first) == 1 && t.confirms == 1 && has(&t.err, "nothing removed"),
+              "no one to ask: nothing removed (%s)", buf_s(&t.err));
+        t.confirm_answer = 1;
+        CHECK(&t, run(&t, "vocab remove %s --yes", first) == 0 && has(&t.out, "Removed from the vocabulary of r6-bpe"),
+              "--yes: removed on the server (%s%s)", buf_s(&t.out), buf_s(&t.err));
+        CHECK(&t, run(&t, "show vocab --full") == 0 && has(&t.out, "removed so far"), "the removal, recorded (%s)",
+              buf_s(&t.out));
+        CHECK(&t, run(&t, "new text 32 16:embed 16 320:out --vocab %s --bpe 320 --required %s --seed 1 --name r6-req", text,
+                      req) == 0 &&
+                      run(&t, "show vocab --full") == 0 && has(&t.out, "required"),
+              "new --required FILE: the tokens sent one by one (%s)", buf_s(&t.err));
+        CHECK(&t, run(&t, "train %s --epochs 1 --limit 40 --health-rows 8", text) == 0, "train --health-rows on the server (%s)",
+              buf_s(&t.err));
+        t.confirms = 0;
+        CHECK(&t, run(&t, "vocab remove %s --yes", first) == 1 && t.confirms == 0 && has(&t.err, "trained"),
+              "a trained model: refused at once, the server's words (%s)", buf_s(&t.err));
+        CHECK(&t, run(&t, "models list") == 0 && has(&t.out, "kind") && has(&t.out, "context") && has(&t.out, " text "),
+              "models list: kind, parameters, context (%s)", buf_s(&t.out));
+    }
+    /* a plan: its full version names, its metrics as a file, a pause after the running stage */
+    path_in(tr, sizeof tr, dir, "tr.csv");
+    path_in(v1, sizeof v1, dir, "v1.csv");
+    path_in(v2, sizeof v2, dir, "v2.csv");
+    write_file(tr, "a,b,y\n0,0,0\n0,1,1\n1,0,1\n1,1,0\n");
+    write_file(v1, "a,b,y\n0,0,0\n0,1,1\n1,0,1\n1,1,0\n");
+    write_file(v2, "a,b,y\n0,0,1\n0,1,0\n");
+    CHECK(&t, run(&t, "new 2 4 1 --seed 1 --name r6-plan") == 0, "a model for a plan");
+    CHECK(&t, run(&t, "train %s %s --stages --epochs 2 --val-file %s --val-file %s", tr, v1, v1, v2) == 0,
+          "a plan of two stages, two validation files (%s)", buf_s(&t.err));
+    CHECK(&t, run(&t, "status r6-plan") == 0 && has(&t.out, "r6-plan@stage1") && has(&t.out, "r6-plan@stage2"),
+          "status: the versions' full names (%s)", buf_s(&t.out));
+    {
+        char csv[1200], json[1200];
+        FILE *f;
+        char line[4096] = "";
+        path_in(csv, sizeof csv, dir, "metrics.csv");
+        path_in(json, sizeof json, dir, "metrics.json");
+        CHECK(&t, run(&t, "status r6-plan --export %s", csv) == 0 && has(&t.out, "2 stages, 4 epoch rows"),
+              "status --export CSV (%s%s)", buf_s(&t.out), buf_s(&t.err));
+        if ((f = fopen(csv, "rb")) != NULL) {
+            if (!fgets(line, sizeof line, f)) line[0] = '\0';
+            fclose(f);
+        }
+        CHECK(&t, !strncmp(line, "stage,job,version,dataset,epoch,loss", 36) && (old || strstr(line, "val_loss_2")),
+              "its header (%s)", line);
+        CHECK(&t, run(&t, "status r6-plan --export %s", json) == 0 && (f = fopen(json, "rb")) != NULL,
+              "status --export JSON");
+        if (f) {
+            size_t n = fread(line, 1, sizeof line - 1, f);
+            line[n] = '\0';
+            fclose(f);
+            CHECK(&t, strstr(line, "\"stages\": [") && strstr(line, "\"epochs\": ["), "its JSON (%.200s)", line);
+        }
+    }
+    { /* (jobs that run long enough: many rows, below a server's 10 000 rows that would cut them, at most the epochs
+       * a server allows) */
+        FILE *f;
+        int k;
+        path_in(lg, sizeof lg, dir, "long.csv");
+        if ((f = fopen(lg, "w")) != NULL) {
+            fputs("a,b,y\n", f);
+            for (k = 0; k < 8000; k++) /* (targets no function of the inputs: it never converges) */
+                fprintf(f, "%d,%d,%d\n", k & 1, (k >> 1) & 1, (int)(((unsigned)k * 2654435761u) >> 31));
+            fclose(f);
+        }
+    }
+    if (!old) {
+        char bid[32] = "";
+        const char *p;
+        CHECK(&t, run(&t, "train %s %s %s --stages --epochs 10000 --detach", lg, lg, lg) == 0, "a plan, detached");
+        CHECK(&t, run(&t, "batch pause r6-plan") == 0 && (p = strstr(buf_s(&t.out), "Paused batch ")) != NULL,
+              "batch pause MODEL (%s)", buf_s(&t.err));
+        if ((p = strstr(buf_s(&t.out), "Paused batch ")) != NULL) {
+            size_t k = 0;
+            for (p += 13; *p && *p != ' ' && k + 1 < sizeof bid; p++) bid[k++] = *p;
+            bid[k] = '\0';
+        }
+        CHECK(&t, bid[0] && run(&t, "batch show %s", bid) == 0 && has(&t.out, " paused"), "the batch's paused count (%s)",
+              buf_s(&t.out));
+        CHECK(&t, run(&t, "batch resume r6-plan") == 0 && has(&t.out, "Resumed batch b"), "batch resume MODEL (%s)",
+              buf_s(&t.err));
+        CHECK(&t, bid[0] && run(&t, "batch cancel %s", bid) == 0, "the plan cancelled (%s)", buf_s(&t.err));
+        run(&t, "jobs wait r6-plan"); /* (until its running stage has stopped) */
+    }
+    /* check before asking: a delete that a job blocks is refused before the question */
+    CHECK(&t, run(&t, "train %s --val-file %s --epochs 10000 --patience 100000 --detach", lg, v1) == 0, "a long job on r6-plan (%s)",
+          buf_s(&t.err));
+    last_job(t.ctx, jid, sizeof jid);
+    t.confirm_answer = 1;
+    t.confirms = 0;
+    {
+        int rc = run(&t, "models delete r6-plan");
+        const char *u = strstr(buf_s(&t.err), "is used by job ");
+        CHECK(&t, rc == 1 && t.confirms == 0 && u, "a delete a job blocks: refused before the question (%d asked: %s)",
+              t.confirms, buf_s(&t.err));
+        if (u) { /* (the job's id, as the refusal names it) */
+            size_t k = 0;
+            for (u += 15; *u && *u != ',' && *u != ' ' && k + 1 < sizeof jid; u++) jid[k++] = *u;
+            jid[k] = '\0';
+        }
+    }
+    { /* the same for the datasets it reads, its data and its validation data (on round 4a's server too: from the
+       * jobs list, before the question) */
+        char data[128] = "", val[128] = "";
+        CHECK(&t, jid[0] && run(&t, "jobs show %s", jid) == 0 && json_str(tres(t.ctx), "dataset", data, sizeof data) &&
+                      json_str(tres(t.ctx), "validation", val, sizeof val),
+              "the job's datasets (%s, %s)", data, val);
+        t.confirms = 0;
+        CHECK(&t, data[0] && run(&t, "datasets delete %s", data) == 1 && t.confirms == 0 && has(&t.err, "is used by"),
+              "datasets delete of its data: refused before the question (%d asked: %s)", t.confirms, buf_s(&t.err));
+        t.confirms = 0;
+        CHECK(&t, val[0] && run(&t, "datasets delete %s", val) == 1 && t.confirms == 0 && has(&t.err, "is used by"),
+              "datasets delete of its validation data: refused before the question (%d asked: %s)", t.confirms,
+              buf_s(&t.err));
+    }
+    CHECK(&t, jid[0] && run(&t, "jobs cancel %s", jid) == 0, "the job cancelled (%s)", jid);
+    { /* (1a) a job that holds more than a frame: jobs list whole on a server that splits, today's refusal on an old one */
+        size_t n = 5u << 20, k;
+        char *big = malloc(n + 200);
+        if (!big) abort();
+        int nv = 0;
+        const char *w;
+        k = (size_t)snprintf(big, 200, "train %s --epochs 1 --limit 40 --detach --sample ", text);
+        memset(big + k, 'a', n);
+        big[k + n] = '\0';
+        /* a model of characters (its samples are whole characters: valid UTF-8, whatever it makes) */
+        run(&t, "new text 32 16:embed 16 9999:out --vocab %s --name r6-chr", text);
+        if ((w = strstr(buf_s(&t.err), "write ")) != NULL) nv = atoi(w + 6);
+        CHECK(&t, nv > 0 && run(&t, "new text 32 16:embed 16 %d:out --vocab %s --name r6-chr", nv, text) == 0,
+              "a model of characters (%d: %s)", nv, buf_s(&t.err));
+        if (run(&t, "%s", big) == 0) {
+            int rc;
+            last_job(t.ctx, jid, sizeof jid);
+            rc = run(&t, "jobs list");
+            CHECK(&t, nmzc_has(t.ctx, "split-messages") == 1 ? rc == 0 && has(&t.out, "r6-chr") : rc != 0,
+                  "jobs list with a job of 5 MiB (split: %d, rc %d): %s", nmzc_has(t.ctx, "split-messages"), rc,
+                  buf_s(&t.err));
+            run(&t, "jobs cancel %s", jid);
+        } else
+            CHECK(&t, nmzc_has(t.ctx, "split-messages") != 1, "a job with a sample of 5 MiB (%s)", buf_s(&t.err));
+        free(big);
+    }
+    if (!old) { /* a BPE model's samples (its tokens can end inside a character): the jobs list still reads */
+        CHECK(&t, run(&t, "load r6-bpe") == 0 && run(&t, "train %s --epochs 2 --limit 40 --sample hello", text) == 0,
+              "a BPE model's training with --sample (%s)", buf_s(&t.err));
+        CHECK(&t, run(&t, "jobs list") == 0 && has(&t.out, "r6-bpe"), "jobs list with its samples (%s)", buf_s(&t.err));
+    }
+    tc_free(&t);
+    server_stop(&s);
+}
+
 #define TEST(f) (!g_only || strstr(#f, g_only) ? f() : (void)0)
 
 int main(int argc, char **argv) {
@@ -3365,7 +3780,9 @@ int main(int argc, char **argv) {
     TEST(test_getters_bounded);
     TEST(test_sizes_local);
     TEST(test_wide_layouts);
+    TEST(test_vocab_local); /* (round 6a) */
     if (g_server) {
+        TEST(test_round6a_server); /* (round 6a: this server's, or round 4a's refusals) */
         TEST(test_sizes_server); /* (with --server PATH of round 4a's server: the refusals; of this one: read whole) */
         TEST(test_names_server); /* (the same for the fixed limits of names and counts, round 5c) */
         TEST(test_words_server); /* (every option in every place of a line, round 5d) */

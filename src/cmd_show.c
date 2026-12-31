@@ -804,7 +804,7 @@ int cmd_show(nmzci_state *st, int argc, char **argv) {
         const nmz_vocab *v = nmz_net_vocab(st->net);
         uint64_t total = 0, mx = 1;
         int k;
-        if (!v && nmz_net_tokenizer(st->net)) return show_tokens(st);
+        if (!v && nmz_net_tokenizer(st->net)) return full ? nmzci_show_vocab_full(st) : show_tokens(st); /* (--full: one a line, the review's, round 6a) */
         if (!v) return fail("this model has no vocabulary (it is not a text model)%s", NULL);
         for (k = 0; k < v->size; k++) {
             total += v->counts[k];

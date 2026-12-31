@@ -385,6 +385,38 @@ static void project_line(const nmzp_val *p) {
     nmzci_printf("\n");
 }
 
+/* (round 6a, a server with project-info) a project's description, its storage by kind and when it was last used,
+ * under its line; `full`: every part (project show), else one line (project list) */
+static void project_detail(const nmzp_val *p, int full) {
+    const nmzp_val *u = nmzp_get(p, "usage_detail");
+    const char *desc = nmzp_get_str(p, "description");
+    long long last = int_or(p, "last_used", 0);
+    if (desc && desc[0]) nmzci_printf("      %s\n", desc); /* (the owner's words, as written) */
+    if (u && u->type == NMZP_MAP) {
+        char a[32], b[32], c[32], d[32];
+        long long models = int_or(u, "models", 0) + int_or(u, "client_models", 0);
+        long long rest = int_or(u, "jobs", 0) + int_or(u, "uploads", 0) + int_or(u, "imports", 0);
+        fmt_bytes(models, a, sizeof a);
+        fmt_bytes(int_or(u, "datasets", 0), b, sizeof b);
+        fmt_bytes(rest, c, sizeof c);
+        if (!full) nmzci_printf("      models %s, datasets %s, the rest %s", a, b, c);
+        else {
+            fmt_bytes(int_or(u, "client_models", 0), d, sizeof d);
+            nmzci_printf("      stored: models %s (of them kept for clients %s), datasets %s, the rest %s", a, d, b, c);
+            fmt_bytes(int_or(u, "jobs", 0), a, sizeof a);
+            fmt_bytes(int_or(u, "uploads", 0), b, sizeof b);
+            fmt_bytes(int_or(u, "imports", 0), d, sizeof d);
+            nmzci_printf(" (jobs' files %s, unfinished uploads %s, imports %s)", a, b, d);
+        }
+    }
+    if (nmzp_get(p, "last_used")) {
+        char when[32] = "never";
+        if (last > 0) fmt_time(last, when, sizeof when);
+        nmzci_printf("%slast used %s", u && u->type == NMZP_MAP ? "; " : "      ", when);
+    }
+    if ((u && u->type == NMZP_MAP) || nmzp_get(p, "last_used")) nmzci_printf("\n");
+}
+
 static int c_project(nmzci_state *st, int argc, char **argv) {
     req r;
     reply rp;
@@ -421,7 +453,10 @@ static int c_project(nmzci_state *st, int argc, char **argv) {
         size_t i;
         if (nmzci_remote_list(st, "projects.list", NULL, NULL, &all, &rp)) return fail_reply(st, &rp);
         nmzci_printf("Projects you can see on %s (* = your default):\n", nmzci_remote_where(st));
-        for (i = 0; i < all.count; i++) project_line(all.items[i]);
+        for (i = 0; i < all.count; i++) {
+            project_line(all.items[i]);
+            project_detail(all.items[i], 0);
+        }
         nmzci_json_begin_arr("projects");
         for (i = 0; i < all.count; i++) nmzci_remote_json_val(NULL, all.items[i]);
         nmzci_json_end_arr();
@@ -434,17 +469,36 @@ static int c_project(nmzci_state *st, int argc, char **argv) {
         if (nmzci_remote_call(st, &r, &rp)) return fail_reply(st, &rp);
         nmzci_printf("Project on %s:\n", nmzci_remote_where(st));
         project_line(rp.v);
+        project_detail(rp.v, 1);
         nmzci_remote_json_val("project", rp.v);
         nmzci_reply_free(&rp);
         return 0;
     }
+    if (!strcmp(sub, "set")) { /* (round 6a) a project's description: its owner's or an admin's */
+        const char *desc = take(&argc, argv, "--description", 1);
+        if (argc != 3 || !desc)
+            return nmzci_fail("usage: project set NAME --description TEXT (\"\" clears it)%s", "");
+        if (!has_cap(st, "project-info", "project set --description")) return 1;
+        begin(&r, "projects.set");
+        nmzp_mw_kstr(&r.w, "name", argv[2]);
+        nmzp_mw_kstr(&r.w, "description", desc);
+        if (nmzci_remote_call(st, &r, &rp)) return fail_reply(st, &rp);
+        if (desc[0]) nmzci_printf("Project %s on %s: description set.\n", argv[2], nmzci_remote_where(st));
+        else nmzci_printf("Project %s on %s: description cleared.\n", argv[2], nmzci_remote_where(st));
+        nmzci_json_str("project", argv[2]);
+        nmzci_json_str("description", desc);
+        nmzci_reply_free(&rp);
+        return 0;
+    }
     if (!strcmp(sub, "create")) {
-        const char *owner = take(&argc, argv, "--owner", 1);
-        if (argc < 3) return nmzci_fail("usage: project create NAME [--owner USER]%s", "");
+        const char *owner = take(&argc, argv, "--owner", 1), *desc = take(&argc, argv, "--description", 1);
+        if (argc < 3) return nmzci_fail("usage: project create NAME [--owner USER] [--description TEXT]%s", "");
         if (nmzci_old_name(st, "the project name", argv[2])) return 1; /* (a server before no-fixed-limits: at most 64) */
+        if (desc && desc[0] && !has_cap(st, "project-info", "project create --description")) return 1;
         begin(&r, "projects.create");
         nmzp_mw_kstr(&r.w, "name", argv[2]);
         if (owner) nmzp_mw_kstr(&r.w, "owner", owner);
+        if (desc && desc[0]) nmzp_mw_kstr(&r.w, "description", desc);
         if (nmzci_remote_call(st, &r, &rp)) return fail_reply(st, &rp);
         nmzci_printf("Created project %s on %s (owner %s). `project use %s` works in it.\n", argv[2], nmzci_remote_where(st),
                str_or(rp.v, "owner", "?"), argv[2]);
@@ -462,7 +516,7 @@ static int c_project(nmzci_state *st, int argc, char **argv) {
         nmzci_reply_free(&rp);
         return 0;
     }
-    return nmzci_fail("usage: project create|list|show|delete|use ... (got '%s')", sub);
+    return nmzci_fail("usage: project create|list|show|set|delete|use ... (got '%s')", sub);
 }
 
 static int c_grant(nmzci_state *st, int argc, char **argv, int revoke) {
@@ -713,6 +767,7 @@ static int list_jobs(nmzci_state *st, const char *state, const char *batch, cons
         if (cursor) nmzp_mw_kstr(&r.w, "cursor", cursor);
         if (nmzci_remote_call(st, &r, &rp)) {
             free(cursor);
+            nmzci_json_end_arr(); /* (the step's JSON stays whole: the jobs so far, then the error) */
             return fail_reply(st, &rp);
         }
         if (first) { /* the count is of the jobs the filters let through (each filter whole) */
@@ -794,8 +849,8 @@ static int job_op(nmzci_state *st, const char *op, const char *id, const char *v
         }
         else if (nmzp_get_str(rp.v, "waiting")) nmzci_printf("           waiting %s\n", nmzp_get_str(rp.v, "waiting"));
         if (nmzp_get(rp.v, "error") && !nmzp_is_nil(nmzp_get(rp.v, "error")))
-            nmzci_printf("           %s: %s\n", str_or(nmzp_get(rp.v, "error"), "name", "?"),
-                   str_or(nmzp_get(rp.v, "error"), "message", ""));
+            nmzci_printf("           error: %s\n", str_or(nmzp_get(rp.v, "error"), "message",
+                                                      str_or(nmzp_get(rp.v, "error"), "name", "?"))); /* (its words) */
         if (nmzp_get_str(rp.v, "batch")) nmzci_printf("           in batch %s\n", nmzp_get_str(rp.v, "batch"));
         for (t = 0; tv && t < tv->n; t++)
             nmzci_printf("%s%s%s", t ? "," : "           tags: ", nmzp_str(tv->items[t]) ? nmzp_str(tv->items[t]) : "",
@@ -811,6 +866,21 @@ static int job_op(nmzci_state *st, const char *op, const char *id, const char *v
             nmzci_printf("           result: %lld epoch%s, loss %g", int_or(res, "epochs", 0), CLI_S(int_or(res, "epochs", 0)), loss);
             if (bs > 0 && acc > 1) nmzci_printf(", batch %lld x %lld = %lld an update", bs, acc, bs * acc);
             nmzci_printf("\n");
+            { /* (round 6a, val-per-file) each validation dataset's loss at the best epoch, with its name */
+                const nmzp_val *vl = nmzp_get(res, "val_losses"), *va = nmzp_get(res, "val_accuracies");
+                const nmzp_val *names = nmzp_get(rp.v, "validations");
+                size_t q;
+                for (q = 0; vl && vl->type == NMZP_ARRAY && q < vl->n; q++) {
+                    double l = NAN, a = NAN;
+                    const char *nm = names && names->type == NMZP_ARRAY && q < names->n ? nmzp_str(names->items[q]) : NULL;
+                    nmzp_num(vl->items[q], &l);
+                    if (va && va->type == NMZP_ARRAY && q < va->n) nmzp_num(va->items[q], &a);
+                    if (nm) nmzci_printf("           validation %s: loss %.6g", nm, l);
+                    else nmzci_printf("           validation file %zu: loss %.6g", q + 1, l);
+                    if (!isnan(a)) nmzci_printf(", accuracy %.1f%%", 100.0 * a);
+                    nmzci_printf("\n");
+                }
+            }
         }
         else if (!strcmp(type, "predict"))
             nmzci_printf("           result: %lld row%s (`jobs output %s --out FILE` fetches %s)\n", int_or(res, "rows", 0),
@@ -1165,9 +1235,13 @@ static int c_jobs(nmzci_state *st, int argc, char **argv) {
 
 /* ", N held for room in the queue" when a batch has jobs past the queue's limits */
 static const char *held_words(const nmzp_val *b, char *buf, size_t n) {
-    long long h = int_or(nmzp_get(b, "counts"), "held", 0);
+    long long h = int_or(nmzp_get(b, "counts"), "held", 0), p = int_or(b, "paused", 0);
+    size_t k;
     buf[0] = '\0';
     if (h > 0) snprintf(buf, n, ", %lld held for room in the queue", h);
+    k = strlen(buf);
+    if (p > 0 && k < n) /* (round 6a, batch-pause) waiting jobs held back until `batch resume` (or the server's own) */
+        snprintf(buf + k, n - k, ", %lld paused", p);
     return buf;
 }
 
@@ -1219,7 +1293,7 @@ static int read_batches(nmzci_state *st, long long limit, nmzci_pages *out, int 
 
 static void batch_line(const nmzp_val *b) {
     long long done = int_or(b, "done", 0), total = int_or(b, "total", 0);
-    char when[32], held[64];
+    char when[32], held[96];
     fmt_time(int_or(b, "created", 0), when, sizeof when);
     nmzci_printf("  %-8s %-11s jobs %lld/%lld finished%s, %lld/%lld%s mini-batches  %s  %s%s%s\n", str_or(b, "id", "?"),
            str_or(b, "state", "?"), int_or(b, "jobs_finished", 0), int_or(b, "jobs", 0), held_words(b, held, sizeof held),
@@ -1252,7 +1326,61 @@ static int batch_cancel_one(nmzci_state *st, const char *id) {
     return list_jobs(st, NULL, id, NULL, 0, LLONG_MAX, "Its jobs"); /* (every one: 1000 at most before) */
 }
 
-#define BATCH_USAGE "usage: batch create [LABEL] | batch list [--limit N] | batch show|cancel|delete B..."
+/* (round 6a, batch-pause) batch pause|resume B|MODEL: after the running stage of a plan nothing more of it starts,
+ * until resumed. MODEL: the plan of that model that has not ended (as `jobs wait MODEL` finds it) */
+static int is_batch_id(const char *s) {
+    if (s[0] != 'b' || !s[1]) return 0;
+    for (s++; *s; s++)
+        if (*s < '0' || *s > '9') return 0;
+    return 1;
+}
+
+static int batch_hold(nmzci_state *st, const char *arg, int pause) {
+    req r;
+    reply rp;
+    char *batch = NULL;
+    const char *of = NULL;
+    const nmzp_val *ids;
+    size_t i, n;
+    if (!is_batch_id(arg)) { /* a model: its plan */
+        nmzp_val *jobs = NULL;
+        if (nmzci_plan_find(st, arg, "", &batch, &jobs, &rp)) {
+            free(batch);
+            return fail_reply(st, &rp);
+        }
+        nmzp_val_free(jobs);
+        if (!batch || !batch[0]) {
+            free(batch);
+            return nmzci_fail_hint("model %s has no plan that has not ended", arg,
+                                   "`status MODEL` lists its jobs; `batch pause B` takes a batch's id");
+        }
+        of = arg;
+    }
+    begin(&r, pause ? "batches.pause" : "batches.resume");
+    nmzp_mw_kstr(&r.w, "id", batch ? batch : arg);
+    if (nmzci_remote_call(st, &r, &rp)) {
+        free(batch);
+        return fail_reply(st, &rp);
+    }
+    ids = nmzp_get(rp.v, pause ? "paused" : "resumed");
+    n = ids && ids->type == NMZP_ARRAY ? ids->n : 0;
+    nmzci_printf("%s batch %s%s%s%s on %s: %zu waiting job%s%s", pause ? "Paused" : "Resumed", batch ? batch : arg,
+                 of ? " (the plan of model " : "", of ? of : "", of ? ")" : "", nmzci_remote_where(st), n,
+                 n == 1 ? "" : "s", n ? " (" : "");
+    for (i = 0; i < n; i++) nmzci_printf("%s%s", i ? " " : "", nmzp_str(ids->items[i]) ? nmzp_str(ids->items[i]) : "?");
+    nmzci_printf("%s\n", n ? ")" : "");
+    if (pause)
+        nmzci_printf("A stage that is running finishes; then the batch waits until `batch resume %s`.\n",
+                     of ? of : batch ? batch : arg);
+    nmzci_json_str("batch", batch ? batch : arg);
+    if (of) nmzci_json_str("model", of);
+    nmzci_remote_json_val(pause ? "paused" : "resumed", ids);
+    nmzci_reply_free(&rp);
+    free(batch);
+    return 0;
+}
+
+#define BATCH_USAGE "usage: batch create [LABEL] | batch list [--limit N] | batch show|cancel|delete B... | batch pause|resume B|MODEL..."
 
 /* batch: a queue's batch of jobs (never the mini-batch size, --batch) */
 static int c_batch(nmzci_state *st, int argc, char **argv) {
@@ -1304,6 +1432,12 @@ static int c_batch(nmzci_state *st, int argc, char **argv) {
     }
     if (argc < 3) return nmzci_fail(BATCH_USAGE "%s", "");
     if (!strcmp(sub, "delete")) return delete_jobs(st, argc - 2, argv + 2, 1);
+    if (!strcmp(sub, "pause") || !strcmp(sub, "resume")) {
+        int k, bad = 0;
+        if (!has_cap(st, "batch-pause", !strcmp(sub, "pause") ? "batch pause" : "batch resume")) return 1;
+        for (k = 2; k < argc; k++) bad |= batch_hold(st, argv[k], !strcmp(sub, "pause"));
+        return bad;
+    }
     if (!strcmp(sub, "show"))
         return each_id(st, argc - 2, argv + 2, batch_show_one, "batch(es)", "batches", "shown") == argc - 2 ? 0 : 1;
     if (!strcmp(sub, "cancel"))
@@ -1328,7 +1462,7 @@ static int progress_status(nmzci_state *st, int argc, char **argv) {
     for (i = 0; i < all.count; i++) {
         const nmzp_val *b = all.items[i];
         long long done = int_or(b, "done", 0), total = int_or(b, "total", 0);
-        char held[64];
+        char held[96];
         nmzci_printf("  batch %-6s %-11s jobs %lld/%lld finished%s, %lld/%lld%s mini-batches%s%s\n", str_or(b, "id", "?"),
                str_or(b, "state", "?"), int_or(b, "jobs_finished", 0), int_or(b, "jobs", 0),
                held_words(b, held, sizeof held), done, total, int_or(b, "total_unknown", 0) ? "+" : "",
@@ -1356,10 +1490,14 @@ static int c_store(nmzci_state *st, int argc, char **argv, int models) {
             if (cursor) nmzp_mw_kstr(&r.w, "cursor", cursor);
             if (nmzci_remote_call(st, &r, &rp)) {
                 free(cursor);
+                nmzci_json_end_arr(); /* (the step's JSON stays whole) */
                 return fail_reply(st, &rp);
             }
             if (first) nmzci_printf("%s in %s on %s (%lld):\n", models ? "Models" : "Datasets", nmzci_remote_project(st), nmzci_remote_where(st),
                               int_or(rp.v, "total", 0));
+            if (first && models && int_or(rp.v, "total", 0) > 0) /* (round 6a) the columns' names: Kind, Parameters, Context */
+                nmzci_printf("  %-28s %-7s %-5s %-10s %-10s %-10s %-7s %-14s %s\n", "name", "storage", "ver", "size", "kind",
+                             "parameters", "context", "owner", "updated");
             first = 0;
             it = nmzp_get(rp.v, "items");
             for (i = 0; it && i < it->n; i++) {
@@ -1378,8 +1516,13 @@ static int c_store(nmzci_state *st, int argc, char **argv, int models) {
                     int wo = 0; /* (round 5e) an older version kept with its weights only (weights-only-versions) */
                     if (nmzp_get_str(x, "job")) snprintf(by, sizeof by, "  made by %.24s", nmzp_get_str(x, "job"));
                     nmzp_get_bool(x, "weights_only", &wo);
-                    nmzci_printf("  %-28s %-7s v%-4lld %-10s %-14s %s%s%s%s\n", str_or(x, "name", "?"), str_or(x, "storage", "?"),
-                           int_or(x, "version", 0), size, str_or(x, "owner", "?"), when, exp, by, wo ? "  weights only" : "");
+                    char params[32] = "-", ctx[24] = "-";
+                    if (int_or(x, "params", 0) > 0) nmzci_fmt_count(int_or(x, "params", 0), params, sizeof params);
+                    if (int_or(x, "context", 0) > 0) snprintf(ctx, sizeof ctx, "%lld", int_or(x, "context", 0));
+                    /* (kind and context: a server with model-summary; a recurrent text model's context: any, "-") */
+                    nmzci_printf("  %-28s %-7s v%-4lld %-10s %-10s %-10s %-7s %-14s %s%s%s%s\n", str_or(x, "name", "?"),
+                                 str_or(x, "storage", "?"), int_or(x, "version", 0), size, str_or(x, "kind", "-"), params,
+                                 ctx, str_or(x, "owner", "?"), when, exp, by, wo ? "  weights only" : "");
                 }
                 else
                     nmzci_printf("  %-28s %-10s %-10s %-14s %s%s\n", str_or(x, "name", "?"), str_or(x, "format", "?"), size,
@@ -1765,10 +1908,11 @@ static int show_server_full(nmzci_state *st) {
 static int c_status(nmzci_state *st, int argc, char **argv) {
     reply rp;
     nmzci_pages all;
+    const char *export = take(&argc, argv, "--export", 1), *format = take(&argc, argv, "--format", 1);
     const char *model = argc > 1 ? argv[1] : NMZCI_S(st->remote.model);
     const nmzp_val **mine;
     long long n = 0, i;
-    int stage = 0;
+    int stage = 0, vw = 7;
     if (!model || !model[0]) return nmzci_fail("usage: status [MODEL] (the current model by default)%s", NULL);
     if (nmzci_remote_list(st, "jobs.list", NULL, NULL, &all, &rp)) return fail_reply(st, &rp); /* every page */
     mine = all.items; /* (the model's are kept in their place, from the first) */
@@ -1777,14 +1921,28 @@ static int c_status(nmzci_state *st, int argc, char **argv) {
         nmzp_get_bool(all.items[i], "model_gone", &gone);
         if (!gone && !strcmp(str_or(all.items[i], "model", ""), model)) mine[n++] = all.items[i];
     }
+    if (export || format) { /* (round 6a) the stages' metrics as a file (cmd_plan.c) */
+        int rc = export ? nmzci_status_export(st, model, mine, n, export, format)
+                        : nmzci_fail("--format goes with --export FILE (csv or json)%s", "");
+        nmzci_pages_free(&all);
+        return rc;
+    }
     nmzci_printf("Model %s on %s: %lld job%s\n", model, nmzci_remote_where(st), n, n == 1 ? "" : "s");
-    if (n) nmzci_printf("  %-7s %-7s %-10s %-10s %-24s %-11s %s\n", "stage", "job", "type", "version", "dataset", "state", "progress");
+    { /* (round 6a) the versions' full names, MODEL@LABEL: the column as wide as the longest */
+        long long q;
+        vw = 7;
+        for (q = 0; q < n; q++) {
+            const char *v = nmzp_get_str(mine[q], "version_saved");
+            if (v && (int)strlen(v) > vw) vw = (int)strlen(v);
+        }
+    }
+    if (n) nmzci_printf("  %-7s %-7s %-10s %-*s %-24s %-11s %s\n", "stage", "job", "type", vw, "version", "dataset", "state", "progress");
     nmzci_json_str("model", model);
     nmzci_json_begin_arr("stages");
     for (i = n - 1; i >= 0; i--) {
         const nmzp_val *j = mine[i], *sg = nmzp_get(j, "stage");
         const char *state = str_or(j, "state", "?"), *type = str_or(j, "type", "train");
-        const char *saved = nmzp_get_str(j, "version_saved"), *at = saved ? strchr(saved, '@') : NULL;
+        const char *saved = nmzp_get_str(j, "version_saved");
         long long done = int_or(j, "done", 0), total = int_or(j, "total", 0);
         double el = 0;
         char prog[64], num[24] = "-";
@@ -1792,7 +1950,7 @@ static int c_status(nmzci_state *st, int argc, char **argv) {
         if (nmzp_get(sg, "k")) snprintf(num, sizeof num, "%lld/%lld", int_or(sg, "k", 0), int_or(sg, "n", 0)); /* of its plan */
         else if (!strcmp(type, "train")) snprintf(num, sizeof num, "%d", stage);
         nmzp_get_num(nmzp_get(j, "progress"), "elapsed_s", &el);
-        nmzci_printf("  %-7s %-7s %-10s %-10s %-24.24s %-11s %s\n", num, str_or(j, "id", "?"), type, at ? at : "-",
+        nmzci_printf("  %-7s %-7s %-10s %-*s %-24.24s %-11s %s\n", num, str_or(j, "id", "?"), type, vw, saved ? saved : "-",
                str_or(j, "dataset", "?"), state, job_progress(j, prog, sizeof prog));
         if (!nmzci_json_enabled()) {
             const nmzp_val *rs = nmzp_get(j, "resumed");

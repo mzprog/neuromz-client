@@ -296,10 +296,19 @@ static char *dup_n(const char *s, size_t n) {
     return d;
 }
 
-static void set_error(const char *msg, size_t mn, const char *hint, size_t hn) {
+static void set_error(const char *msg, size_t mn, const char *hint, size_t hn, const char *code) {
     if (CX->jerr_msg) return; /* the first one: what went wrong first */
     CX->jerr_msg = dup_n(msg, mn);
     CX->jerr_hint = hint ? dup_n(hint, hn) : NULL;
+    CX->jerr_code = code && *code ? dup_n(code, strlen(code)) : NULL;
+}
+
+/* (round 6a) the error object's "code": the server's own code of the error (its name, "conflict", "not_found"),
+ * for programs; the text says it in words, without it */
+static void put_code(sbuf *b, const char *code) {
+    if (!code || !*code) return;
+    sb_puts(b, ", \"code\": ");
+    sb_str(b, code, strlen(code));
 }
 
 int nmzci_json_lines(void) { return CX->json_on == CLI_JSON_LINES; }
@@ -307,7 +316,7 @@ int nmzci_json_lines(void) { return CX->json_on == CLI_JSON_LINES; }
 /* an error outside every step (the command line, client.conf): the run's error */
 void nmzci_json_run_error(const char *msg, const char *hint) {
     CX->jall_ok = 0;
-    set_error(msg, strlen(msg), hint, hint ? strlen(hint) : 0); /* (kept in text mode too: the run's result) */
+    set_error(msg, strlen(msg), hint, hint ? strlen(hint) : 0, NULL); /* (kept in text mode too: the run's result) */
 }
 
 /* after a command: its step. The text it printed is not kept (the fields say it); from its stderr the
@@ -351,15 +360,17 @@ void nmzci_json_step(const char *name, int rc, const char *err_text) {
     if (rc != 0) {
         static const char k_failed[] = "the command failed";
         if (!em) em = k_failed, emn = sizeof k_failed - 1;
+        const char *code = CX->failure.reached && CX->failure.name[0] ? CX->failure.name : NULL;
         sb_puts(&b, ", \"error\": {\"message\": ");
         sb_str(&b, em, emn);
         if (eh) {
             sb_puts(&b, ", \"hint\": ");
             sb_str(&b, eh, ehn);
         }
+        put_code(&b, code);
         sb_puts(&b, "}");
         CX->jall_ok = 0;
-        set_error(em, emn, eh, ehn);
+        set_error(em, emn, eh, ehn, code);
     }
     sb_puts(&b, "}");
     if (CX->json_on == CLI_JSON_LINES) { /* a stream: the step now, on its own line */
@@ -414,6 +425,7 @@ void nmzci_json_finish(const nmzci_state *st, int rc) {
                 sb_puts(&b, ", \"hint\": ");
                 sb_str(&b, CX->jerr_hint, strlen(CX->jerr_hint));
             }
+            put_code(&b, CX->jerr_code);
             sb_puts(&b, "}}");
             nmzci_printf("%s\n", b.p);
         }
@@ -430,7 +442,8 @@ void nmzci_json_finish(const nmzci_state *st, int rc) {
     CX->jsteps.n = CX->jsteps.cap = 0;
     free(CX->jerr_msg);
     free(CX->jerr_hint);
-    CX->jerr_msg = CX->jerr_hint = NULL;
+    free(CX->jerr_code);
+    CX->jerr_msg = CX->jerr_hint = CX->jerr_code = NULL;
 }
 
 /* the run's object (malloc'd); timings: NEUROMZ_TIMING's, taken (they are written once) */
@@ -506,6 +519,7 @@ char *nmzci_json_run_object(const nmzci_state *st, int rc, int timings) {
             sb_puts(&b, ", \"hint\": ");
             sb_str(&b, CX->jerr_hint, strlen(CX->jerr_hint));
         }
+        put_code(&b, CX->jerr_code);
         sb_puts(&b, "}");
     }
     sb_puts(&b, "}");
@@ -517,7 +531,7 @@ char *nmzci_json_run_object(const nmzci_state *st, int rc, int timings) {
  * the object with "steps": [] (its steps left out). malloc'd, ended by a newline */
 char *nmzci_json_stopped_object(const nmzci_state *st, int lines, const char *message) {
     sbuf b = {NULL, 0, 0};
-    char *run, *msg = CX->jerr_msg, *hint = CX->jerr_hint, *steps = CX->jsteps.p;
+    char *run, *msg = CX->jerr_msg, *hint = CX->jerr_hint, *code = CX->jerr_code, *steps = CX->jsteps.p;
     if (!message) message = "stopped";
     if (lines == 1) {
         sb_puts(&b, "{\"ok\": false, \"stopped\": true, \"error\": {\"message\": ");
@@ -526,12 +540,13 @@ char *nmzci_json_stopped_object(const nmzci_state *st, int lines, const char *me
         return b.p;
     }
     CX->jerr_msg = (char *)message;
-    CX->jerr_hint = NULL;
+    CX->jerr_hint = CX->jerr_code = NULL;
     if (lines == 2) CX->jsteps.p = NULL;
     run = nmzci_json_run_object(st, 1, 0);
     CX->jsteps.p = steps;
     CX->jerr_msg = msg;
     CX->jerr_hint = hint;
+    CX->jerr_code = code;
     if (!run) return NULL;
     sb_puts(&b, "{\"ok\": false, \"stopped\": true");
     sb_puts(&b, run + strlen("{\"ok\": false"));
@@ -579,6 +594,15 @@ void nmzci_json_epoch(const nmz_epoch_info *e) {
     nmzci_json_float("lr", e->learning_rate);
     nmzci_json_bool("improved", e->improved);
     if (e->measured_in_training) nmzci_json_bool("measured_in_training", 1); /* (2.3.0) */
+    if (e->val_part_loss && e->n_val_parts > 0) { /* (round 6a) each validation file's, in their order */
+        int k;
+        nmzci_json_begin_arr("val_losses");
+        for (k = 0; k < e->n_val_parts; k++) nmzci_json_num(NULL, e->val_part_loss[k]);
+        nmzci_json_end_arr();
+        nmzci_json_begin_arr("val_accuracies");
+        for (k = 0; k < e->n_val_parts; k++) nmzci_json_num(NULL, e->val_part_accuracy ? e->val_part_accuracy[k] : NAN);
+        nmzci_json_end_arr();
+    }
     if (e->val_auc && e->n_val_auc > 0) { /* the epoch's AUC per bce output */
         int64_t k;
         nmzci_json_begin_arr("val_auc");

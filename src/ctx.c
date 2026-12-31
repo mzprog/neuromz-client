@@ -457,6 +457,7 @@ void nmzc_destroy(nmzc_ctx *ctx) {
     free(ctx->jbuf);
     free(ctx->jerr_msg);
     free(ctx->jerr_hint);
+    free(ctx->jerr_code);
     free(ctx->last_out);
     free(ctx->last_err);
     free(ctx->last_step);
@@ -930,6 +931,11 @@ static void session_now(nmzc_ctx *ctx, nmzc_session *s) {
     s->quit = st->quit;
     s->history = ctx->started ? ctx->history : NMZCI_HISTORY;
     s->server_line = st->remote.active ? dupt(nmzci_remote_server(st)) : NULL;
+    { /* (round 6a) the user as the server knows them: its WELCOME's, else a password login's own name */
+        const nmzp_client *c = (const nmzp_client *)st->remote.client;
+        const char *u = c && c->user && c->user[0] ? c->user : NMZCI_S(st->remote.user);
+        s->user = dupt(st->remote.active ? u : "");
+    }
 }
 
 static void session_copy(nmzc_session *to, const nmzc_session *from) {
@@ -939,6 +945,7 @@ static void session_copy(nmzc_session *to, const nmzc_session *from) {
     to->file = dupt(from->file);
     to->marker = dupt(from->marker);
     to->server_line = dupt(from->server_line);
+    to->user = dupt(from->user ? from->user : "");
 }
 
 void nmzc_session_free(nmzc_session *s) {
@@ -948,6 +955,7 @@ void nmzc_session_free(nmzc_session *s) {
     freet(&s->file);
     freet(&s->marker);
     freet(&s->server_line);
+    freet(&s->user);
 }
 
 /* the failure as it stands (the caller entered the context) */
@@ -1154,6 +1162,13 @@ static void tell_transfer(nmzc_ctx *c, int now) {
     p.size = c->transfer_size;
     p.file = c->transfer_file ? c->transfer_file : "";
     p.elapsed = t - c->transfer_start;
+    { /* (round 6a) the time left at the pace so far, once a second of it and some bytes have gone */
+        long long moved = c->transfer_done - c->transfer_from;
+        if (c->transfer_size > 0 && moved > 0 && p.elapsed >= 1.0 && c->transfer_done <= c->transfer_size)
+            p.left = p.elapsed * (double)(c->transfer_size - c->transfer_done) / (double)moved;
+        if (c->transfer_size > 0 && c->transfer_done >= c->transfer_size) p.left = 0;
+        if (c->transfer_size > 0) p.fraction = (double)c->transfer_done / (double)c->transfer_size;
+    }
     nmzci_progress(&p);
 }
 
@@ -1166,6 +1181,7 @@ void nmzci_transfer_begin(int transfer, const char *file, long long size, long l
     }
     c->transfer_size = size;
     c->transfer_done = done;
+    c->transfer_from = done;
     c->transfer_start = nmzci_now();
     tell_transfer(c, 1);
 }

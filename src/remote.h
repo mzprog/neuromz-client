@@ -89,6 +89,16 @@ void nmzci_pages_free(nmzci_pages *p);
 int nmzci_plan_find(nmzci_state *st, const char *model, const char *batch_in, char **batch, nmzp_val **out, /* *batch:
                     * malloc'd, whole, NULL or "" = none; the caller frees it */
                     reply *fail);
+/* (round 6a) a job that has not ended and works on the model (an older server's delete, checked before it asks):
+ * its id into *job (malloc'd; NULL: none). 0 = ok; 1 = *fail is why not */
+int nmzci_model_busy(nmzci_state *st, const char *model, char **job, reply *fail);
+/* the same for a dataset: a job whose data or validation data names it ("dataset", "datasets", "validation",
+ * "validations" of the jobs list, round 4a's too) */
+int nmzci_dataset_busy(nmzci_state *st, const char *dataset, char **job, reply *fail);
+/* cmd_plan.c (round 6a): status MODEL --export FILE: the stages' every epoch as CSV or JSON. mine: the model's jobs,
+ * newest first (the stages when it has no plan) */
+int nmzci_status_export(nmzci_state *st, const char *model, const nmzp_val *const *mine, long long n_mine,
+                        const char *path, const char *format);
 /* waiting jobs in the order they start, as `jobs queue` shows them: by their "order" */
 void nmzci_queue_sort(const nmzp_val **jobs, size_t n);
 /* the error, with the server, user and project it came from; returns 1 */

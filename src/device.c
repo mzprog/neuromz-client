@@ -20,7 +20,12 @@ int nmzci_device_set(nmzci_state *st, const char *name, int by_user) {
     snprintf(st->device, sizeof st->device, "%s", name);
     st->device_set = by_user;
     st->device_ready = 0;
+    st->device_here = 0; /* (--device on a server: asked of it; `set device` sets this after) */
     return 0;
+}
+
+const char *nmzci_server_device(const nmzci_state *st) {
+    return st->device_set && !st->device_here ? st->device : NULL;
 }
 
 int nmzci_device_apply(nmzci_state *st) {
@@ -86,6 +91,7 @@ int nmzci_show_device(nmzci_state *st) {
         nmzci_printf("Device: %s, not usable (above)\n", requested(st));
         nmzci_json_str("device", requested(st));
         nmzci_json_bool("ready", 0);
+        nmzci_json_str("machine", "local");
         if (!nmzci_full()) return 0;
     } else if (!nmzci_full()) { /* the device and whether it is ready; the rest with --full */
         why = nmzci_device_describe(st, value, sizeof value, &tag);
@@ -94,6 +100,7 @@ int nmzci_show_device(nmzci_state *st) {
         nmzci_json_str("device", value);
         nmzci_json_bool("ready", 1);
         nmzci_json_str("requested", requested(st));
+        nmzci_json_str("machine", "local");
         return 0;
     } else {
         why = nmzci_device_describe(st, value, sizeof value, &tag);
@@ -102,6 +109,7 @@ int nmzci_show_device(nmzci_state *st) {
         nmzci_json_str("device", value);
         nmzci_json_bool("ready", 1);
         nmzci_json_str("requested", requested(st));
+        nmzci_json_str("machine", "local");
         memset(&di, 0, sizeof di);
         nmz_backend_info(&di);
         if (di.mem_total) {

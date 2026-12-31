@@ -37,6 +37,12 @@ void nmzci_print_epoch(const nmz_epoch_info *info, int ce, int has_val, double t
     else nmzci_print_acc(has_val ? info->val_accuracy : info->accuracy);
     if (info->clipped_batches) nmzci_printf("  clipped %" PRId64, (int64_t)info->clipped_batches);
     nmzci_printf("   lr %-8.3g %8s\n", (double)info->learning_rate, CLI_DUR(nmzci_now() - t0));
+    if (has_val && info->val_part_loss && info->n_val_parts > 1) { /* (round 6a) each validation file's */
+        int k;
+        nmzci_printf("           val per file:");
+        for (k = 0; k < info->n_val_parts; k++) nmzci_printf("  %d) %.5g", k + 1, info->val_part_loss[k]);
+        nmzci_printf("\n");
+    }
     nmzci_flush(NMZC_OUT);
 }
 
@@ -226,6 +232,7 @@ typedef struct progress {
     double ckpt_t;          /* the last one (or the start) */
     int ckpt_said;          /* the first one was said */
     nmzci_out_metrics kept; /* the kept epoch's AUC and accuracy per output (validation) */
+    nmzci_out_metrics vparts; /* (round 6a) and each validation file's loss and accuracy */
     int64_t n_batches;  /* an epoch's (the batch callback's) */
     nmz_net *net;          /* the health checks (NULL: none) */
     const nmz_dataset *ds; /* their rows: the first ones of the training data */
@@ -349,6 +356,7 @@ static int on_epoch(const nmz_epoch_info *info, void *user) {
     nmzci_prog_epoch(&p->line, info);
     health_check(p, info->epoch); /* the collapse warnings */
     nmzci_keep_output_metrics(info, &p->kept);
+    nmzci_keep_val_parts(info, &p->vparts);
     if (!nmzci_stopped() && p->ckpt && ((p->ckpt_epochs > 0 && info->epoch % p->ckpt_epochs == 0) || checkpoint_due(p)))
         checkpoint(p, info->epoch, p->n_batches, p->n_batches);
     if (!nmzci_stopped() && p->sample) print_sample(p, info->epoch);
@@ -400,6 +408,46 @@ void nmzci_keep_output_metrics(const nmz_epoch_info *info, nmzci_out_metrics *m)
         m->auc[k] = info->val_auc[k];
         m->acc[k] = info->val_output_accuracy ? info->val_output_accuracy[k] : NAN;
     }
+}
+
+/* (round 6a) each validation file's loss and accuracy (auc = loss, acc = accuracy) of the epoch whose weights are
+ * kept: the best validation loss's (an epoch that improved; the first one until one does) */
+void nmzci_keep_val_parts(const nmz_epoch_info *info, nmzci_out_metrics *m) {
+    int64_t k;
+    if (!info->val_part_loss || info->n_val_parts < 1 || (!info->improved && m->n)) return;
+    if (info->n_val_parts > m->cap) {
+        size_t n = (size_t)info->n_val_parts;
+        double *a = n <= SIZE_MAX / 2 / sizeof *a ? realloc(m->auc, 2 * n * sizeof *a) : NULL;
+        if (!a) return;
+        m->auc = a;
+        m->acc = a + n;
+        m->cap = info->n_val_parts;
+    }
+    m->n = info->n_val_parts;
+    for (k = 0; k < m->n; k++) {
+        m->auc[k] = info->val_part_loss[k];
+        m->acc[k] = info->val_part_accuracy ? info->val_part_accuracy[k] : NAN;
+    }
+}
+
+/* the kept epoch's loss per validation file, a line each (names[k], or "file K"); --json val_losses, val_accuracies */
+void nmzci_print_val_parts(const char *const *names, int n_names, const nmzci_out_metrics *m) {
+    int64_t k;
+    if (m->n < 1) return;
+    nmzci_printf("  validation per file (the kept epoch):\n");
+    for (k = 0; k < m->n; k++) {
+        char num[32];
+        snprintf(num, sizeof num, "file %" PRId64, k + 1);
+        nmzci_printf("    %-24s loss %.6g", k < n_names && names[k] ? names[k] : num, m->auc[k]);
+        if (!isnan(m->acc[k])) nmzci_printf(", accuracy %.1f%%", 100.0 * m->acc[k]);
+        nmzci_printf("\n");
+    }
+    nmzci_json_begin_arr("val_losses");
+    for (k = 0; k < m->n; k++) nmzci_json_num(NULL, m->auc[k]);
+    nmzci_json_end_arr();
+    nmzci_json_begin_arr("val_accuracies");
+    for (k = 0; k < m->n; k++) nmzci_json_num(NULL, m->acc[k]);
+    nmzci_json_end_arr();
 }
 
 void nmzci_out_metrics_free(nmzci_out_metrics *m) {
@@ -493,6 +541,7 @@ static int train_body(nmzci_state *st, int argc, char **argv) {
     const char *val_file = NULL, *norm_from = NULL, *groups = NULL, *spec;
     const char **val_files = NULL; /* --val-file, repeated (any number) */
     int n_val_files = 0;
+    int64_t *val_rows = NULL; /* (round 6a) the rows of each, for their losses (nmz_train_opts.val_part_rows) */
     char *val_names = NULL, *val_what = NULL;
     char **specs = NULL, **files = NULL;
     nmzci_data_opts d;
@@ -502,6 +551,7 @@ static int train_body(nmzci_state *st, int argc, char **argv) {
     int interrupted = 0;
     int64_t total = 0, every = 0, step0 = 0;
     int64_t ckpt_minutes = CX->checkpoint_minutes; /* client.conf's checkpoint_minutes (30) */
+    int64_t health_rows = 256; /* (round 6a) --health-rows N: the rows the collapse checks read (it was a fixed 256) */
     uint64_t seed = 1;
     nmz_status s;
     memset(&pr, 0, sizeof pr);
@@ -578,6 +628,12 @@ static int train_body(nmzci_state *st, int argc, char **argv) {
                 const char *v = nmzci_opt_value(argc, argv, &i);
                 if (!v || !nmzci_parse_int(v, 1, INT_MAX, &every)) { /* (epochs) */
                     if (v) fail("--every needs a positive integer, got '%s'", v);
+                    goto out;
+                }
+            } else if (!strcmp(argv[i], "--health-rows")) {
+                const char *v = nmzci_opt_value(argc, argv, &i);
+                if (!v || !nmzci_parse_int(v, 1, INT64_MAX, &health_rows)) {
+                    if (v) fail("--health-rows takes a number of rows, 1 or more, got '%s'", v);
                     goto out;
                 }
             } else if (!strcmp(argv[i], "--sample")) {
@@ -660,6 +716,14 @@ static int train_body(nmzci_state *st, int argc, char **argv) {
                 lib_fail("--val-file");
                 bad = 1;
             }
+            if (!bad && (val_rows = calloc((size_t)n_val_files, sizeof *val_rows)) != NULL) {
+                int64_t sum = 0; /* (round 6a) each file's rows: its loss of the one validation pass */
+                for (q = 0; q < n_val_files; q++) sum += val_rows[q] = vs[q]->n_samples;
+                if (sum == vds->n_samples) {
+                    o.val_part_rows = val_rows;
+                    o.n_val_parts = n_val_files;
+                }
+            }
             for (q = 0; vs && q < n_val_files; q++) nmz_dataset_free(vs[q]);
             free(vs);
             if (bad) goto out;
@@ -705,7 +769,8 @@ static int train_body(nmzci_state *st, int argc, char **argv) {
     if (n_files == 1 && parts[0]->time_steps == 0 && !nmz_net_is_sequence(st->net)) { /* the collapse checks */
         pr.net = st->net;
         pr.ds = parts[0];
-        pr.rows = o.batch_size > 0 && o.batch_size < 256 ? o.batch_size : 256; /* the training batch's buffers serve */
+        pr.rows = o.batch_size > 0 && o.batch_size < health_rows ? o.batch_size : health_rows; /* the training batch's
+                                                                                                * buffers serve */
         pr.every = o.max_epochs >= 10 ? o.max_epochs / 10 : 1;
     }
     nmz_net_normalization(st->net, &fitted_before, NULL, NULL, NULL);
@@ -846,6 +911,7 @@ static int train_body(nmzci_state *st, int argc, char **argv) {
         free(acc);
     }
     nmzci_print_output_metrics(pr.kept.auc, pr.kept.acc, pr.kept.n);
+    if (n_val_files > 1) nmzci_print_val_parts(val_files, n_val_files, &pr.vparts);
     nmzci_device_memory_report();
     nmzci_json_train(&res, n_files, total);
     rc = 0;
@@ -860,6 +926,8 @@ out:
     free(val_what);
     free(pr.ckpt);
     nmzci_out_metrics_free(&pr.kept);
+    nmzci_out_metrics_free(&pr.vparts);
+    free(val_rows);
     nmz_train_opts_free(&o); /* (a --lr-steps's lists: the options own them since the library's 2.3.0) */
     return rc;
 }
@@ -987,6 +1055,8 @@ int cmd_test(nmzci_state *st, int argc, char **argv) {
     int i, n_cls, rc = 1;
     int64_t n_out;
     int64_t batch = 0; /* --batch N: the rows (sequences) of a pass; 0 = the library's */
+    int64_t cmax = 100; /* (round 6a) --confusion-max N: the most outputs a matrix is made for; 100 as on a server
+                         * (here it was a fixed 20, there a fixed 100: one default for both) */
     float *y = NULL;
     nmzci_data_opts d;
     nmzci_data_defaults(&d);
@@ -1002,6 +1072,12 @@ int cmd_test(nmzci_state *st, int argc, char **argv) {
         }
         if (!strcmp(argv[i], "--limit")) {
             if (!nmzci_parse_limit(argc, argv, &i, &d.limit)) return 1;
+            continue;
+        }
+        if (!strcmp(argv[i], "--confusion-max")) {
+            const char *v = nmzci_opt_value(argc, argv, &i);
+            if (!v || !nmzci_parse_int(v, 2, INT_MAX, &cmax)) /* (the classes' names are read by an int) */
+                return v ? fail("--confusion-max takes a number of outputs, 2 or more, got '%s'", v) : 1;
             continue;
         }
         if (!strcmp(argv[i], "--out")) {
@@ -1077,10 +1153,10 @@ int cmd_test(nmzci_state *st, int argc, char **argv) {
             nmzci_print_output_accuracy(spec, "output_accuracy", oa, no < nout ? no : nout);
             free(oa);
         }
-    } else if (!is_forecast_loss(st->net) && n_out > 1 && n_out <= 20 && isfinite(acc) && ds->n_outputs == n_out &&
+    } else if (!is_forecast_loss(st->net) && n_out > 1 && n_out <= cmax && isfinite(acc) && ds->n_outputs == n_out &&
                (y = malloc(sizeof(float) * (size_t)n_out)) != NULL) {
         /* a confusion matrix for a classifier only: regression (accuracy n/a) has no classes to confuse */
-        /* (n_out <= 20 here: the classes are ints) */
+        /* (n_out <= --confusion-max, an int: the classes are ints) */
         int64_t *cm = calloc((size_t)(n_out * n_out), sizeof *cm), r;
         int c;
         float *xr = malloc((size_t)ds->n_inputs * sizeof *xr + 1); /* a row (cut now from lazy windows) */

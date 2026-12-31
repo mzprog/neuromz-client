@@ -71,9 +71,9 @@ wrong, 130 stopped while following a server's job (the job goes on).
 |---|---|
 | `char *nmzc_result(ctx)` | the last command's result, the JSON object of the program's `--json` step (`{"step": "train", "ok": true, ...}`, `error`, `notes`); in text mode too. Malloc'd, the caller's to free (since round 5d: it was the context's text, valid until the next command); it waits for another thread's call |
 | `char *nmzc_result_text(ctx, stream)` | under `--json`/`--jsonl`, the last command's text, which is kept and not written; malloc'd, as `nmzc_result`'s |
-| `void nmzc_failure_get(ctx, &f)` | why the last command failed, in parts: `failed`, `message` (its first error, without `error: `), and when a server answered (`reached`) its `code`, `name`, `server_message`, the `job` it is about and `retry_after_s` (a locked login; an `int64_t` since round 5c, it was a `long`). `message`, `server_message` and `job` are whole (never NULL) and the caller's copies since round 5d: `nmzc_failure_free(&f)` frees them (they were the context's, valid until its next command; `job` was `job[32]`). It does not wait for another thread's call: then the failure of the last call that ended |
+| `void nmzc_failure_get(ctx, &f)` | why the last command failed, in parts: `failed`, `message` (its first error, without `error: `; since round 6a a server's error is `on server HOST:PORT: ` and the server's own words, without its error's name), and when a server answered (`reached`) its `code`, `name` (also the `code` of the step's `error` object in `--json`, round 6a), `server_message`, the `job` it is about and `retry_after_s` (a locked login; an `int64_t` since round 5c, it was a `long`). `message`, `server_message` and `job` are whole (never NULL) and the caller's copies since round 5d: `nmzc_failure_free(&f)` frees them (they were the context's, valid until its next command; `job` was `job[32]`). It does not wait for another thread's call: then the failure of the last call that ended |
 | `char *nmzc_run_json(ctx, rc)` | the run's whole object so far, as `--json` writes it at the end (malloc'd) |
-| `void nmzc_session_get(ctx, &s)` | the session: `remote`, `host`, `port`, `model` (on the server), `file`, `has_model`, `unsaved` (local), `json`, `interactive`, `echo`, `marker`, `quit`, `server_line`; its texts are the caller's copies since round 5d: `nmzc_session_free(&s)` frees them |
+| `void nmzc_session_get(ctx, &s)` | the session: `remote`, `host`, `port`, `user`, `model` (on the server), `file`, `has_model`, `unsaved` (local), `json`, `interactive`, `echo`, `marker`, `quit`, `server_line`; its texts are the caller's copies since round 5d: `nmzc_session_free(&s)` frees them. `user` (round 6a) is the name the server knows the user by (its WELCOME's, else a password login's profile user), "" when not known yet and locally; never a token. The CLI's shell prompt is `USER@HOST>` and `USER@HOST[MODEL]>` from it (no port) |
 
 ## Events (`nmzc_event`)
 
@@ -100,7 +100,10 @@ is not by epochs (`show importance`) has `epoch` 0 and its phase as `pass 3 of 8
 
 `NMZC_PROGRESS_BYTES` is a file on its way, whatever `nmzc_options.progress` says: `transfer`
 (`NMZC_TRANSFER_READING` read for its SHA-256, `SENDING`, `RECEIVING`), `done` and `size` (its bytes so far, from
-where a resumed transfer began, and in all; 0: not known), `file`, `elapsed`. A `stop` callback that says stop
+where a resumed transfer began, and in all; 0: not known), `file`, `elapsed`, and since round 6a `fraction`
+(`done`/`size`, 0..1) and `left` (the seconds left at the pace of this transfer so far, from its first second on;
+-1 before, 0 at the end). The CLI draws them on the terminal's line: `uploading FILE  3.1 MiB of 12 MiB (26%)
+40 s left`. A `stop` callback that says stop
 during a sending or a receiving breaks it off (the command fails with `the upload of FILE was stopped`, and the
 same command goes on from what arrived, where the server can: an upload is broken off by closing the connection, so
 that the server keeps what it received, where an ABORT would tell it the upload is given up); `nmzc_request_stop` does not, as a terminal's Ctrl-C ends the program.

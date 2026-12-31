@@ -79,14 +79,16 @@ typedef struct nmzc_progress {
     int now;           /* 1: a change worth showing at once (a new phase or epoch); 0: one of many */
     int64_t epoch;     /* the epoch running, 1-based (0: not known; a long before 2.0.0's round 5c) */
     int max_epochs;    /* the run's epochs (0: not known) */
-    double fraction;   /* the part of the run done, 0..1 (it never goes back) */
+    double fraction;   /* the part of the run done, 0..1 (it never goes back; NMZC_PROGRESS_BYTES, round 6a: of the
+                        * file, 0 when its size is not known) */
     const char *phase; /* what the epoch is at: "training 45%", "validating 45%", "saving"; "" between epochs */
     const char *lead;  /* a plan's "stage 6/87  ", else "" */
     const char *text;  /* NMZC_PROGRESS_TEXT: the text */
     int timed;         /* NMZC_PROGRESS_TEXT: show the time since the start after it */
     double loss, val;  /* the last epoch's losses (NaN: none yet) */
     double elapsed;    /* seconds since the run began */
-    double left;       /* seconds left at the pace so far (-1: not known yet) */
+    double left;       /* seconds left at the pace so far (-1: not known yet; NMZC_PROGRESS_BYTES too, since 2.0.0's
+                        * round 6a: the file's rest at its pace so far, after its first second) */
     double after;      /* a plan's stages after this run, in seconds (-1: none) */
     int transfer;      /* NMZC_PROGRESS_BYTES: NMZC_TRANSFER_* */
     long long done, size; /* NMZC_PROGRESS_BYTES: the bytes of the file so far (from where a resumed transfer
@@ -260,6 +262,9 @@ typedef struct nmzc_session {
     char *server_line;   /* remote: "server HOST:PORT (PROFILE)", as a run names its server (NULL: local) */
     int64_t history;     /* client.conf's history: the lines a shell's line editor keeps (default 200; 2.0.0's round 5a; an int
                           * before round 5d) */
+    char *user;          /* remote (2.0.0's round 6a): the name the server knows the user by (its WELCOME's: the account's,
+                          * or the token's user) once connected, else the profile's user of a password login; "" = not
+                          * known yet (a token's, before the first connection), never NULL. Never a token */
 } nmzc_session;
 /* From any thread. Its texts are the caller's: free them with nmzc_session_free (since 2.0.0's round 5d: they were the
  * context's own, changed by the next command). A thread that asks while another one's call runs is told the session

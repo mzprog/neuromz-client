@@ -38,6 +38,11 @@ typedef struct follow {
     nmzci_out_metrics kept; /* the kept epoch's val_auc and val_output_accuracy (every output) */
     double *ev_auc, *ev_acc; /* the epoch event's (malloc'd: ev_cap outputs) */
     size_t ev_cap;
+    double *ev_vl, *ev_va;          /* (round 6a) the epoch event's val_losses, val_accuracies (ev_vcap files) */
+    size_t ev_vcap;
+    nmzci_out_metrics vparts;       /* and the kept epoch's */
+    const char *const *val_names;   /* the validation files, as named (the caller's; NULL: "file K") */
+    int n_val_names;
     long long batch, accumulate; /* the result's mini-batch and mini-batches an update */
     const char *sample;          /* train --sample: its prime (its texts come as "sample" events) */
     const char *job;             /* its id (NMZC_EVENT_JOB) */

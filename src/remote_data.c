@@ -205,7 +205,9 @@ int nmzci_server_error(nmzci_state *st, const reply *rp) {
         return 1;
     }
     nmzci_note_failure(rp->e.code, rp->e.name, nmzp_error_message(&rp->e), nmzp_error_job(&rp->e), rp->e.retry_after_s);
-    nmzci_eprintf("error: %s: %s: %s\n", nmzci_remote_where(st), rp->e.name, nmzci_with_files(nmzp_error_message(&rp->e)));
+    /* (round 6a) the server's words alone: its error's code (rp->e.name) is for programs, in --json's error object and
+     * nmzc_failure_get, not in the text */
+    nmzci_eprintf("error: %s: %s\n", nmzci_remote_where(st), nmzci_with_files(nmzp_error_message(&rp->e)));
     if (nmzp_error_job(&rp->e)[0])
         nmzci_eprintf("  (job %s: `jobs show %s` tells what became of it)\n", nmzp_error_job(&rp->e), nmzp_error_job(&rp->e));
     if (rp->e.code == NMZP_E_CONFLICT && strstr(nmzp_error_message(&rp->e), "overwrite"))

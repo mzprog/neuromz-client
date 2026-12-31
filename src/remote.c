@@ -63,7 +63,7 @@ static void gpu_driver_arg(nmzci_state *st, nmzp_mw *w) {
 }
 
 void nmzci_device_arg(nmzci_state *st, nmzp_mw *w) {
-    if (st->device_set) nmzp_mw_kstr(w, "device", st->device);
+    if (nmzci_server_device(st)) nmzp_mw_kstr(w, "device", nmzci_server_device(st));
     gpu_driver_arg(st, w);
 }
 
@@ -114,10 +114,29 @@ static int r_new(nmzci_state *st, int argc, char **argv) {
             if (nmzci_remote_data(st, argv[++i], 0, 1, &ds)) goto out;
             nmzp_mw_str(&r.w, "--vocab");
             nmzp_mw_str(&r.w, ds);
+        } else if (!strcmp(a, "--required") && i + 1 < argc) { /* (round 6a) a file of this computer: read here, its
+                                                                 * tokens sent one by one (a server's --required NAME
+                                                                 * would name one of its datasets) */
+            char **toks = NULL;
+            int nt = 0, k;
+            if (nmz_bpe_required_read(argv[++i], &toks, &nt) != NMZ_OK) {
+                nmzci_fail("--required: %s", nmz_last_error()); /* (the library's sentence names the file) */
+                goto out;
+            }
+            if (nt && nmzci_need_cap(st, "vocab-review", "new --required FILE")) {
+                nmz_bpe_required_free(toks, nt);
+                goto out;
+            }
+            for (k = 0; k < nt; k++) {
+                nmzp_mw_str(&r.w, "--require");
+                nmzp_mw_str(&r.w, toks[k]);
+            }
+            nmz_bpe_required_free(toks, nt);
         } else if (!strcmp(a, "--device") || !strncmp(a, "--device=", 9)) {
             const char *v = a[8] == '=' ? a + 9 : nmzci_opt_value(argc, argv, &i);
             if (!v || nmzci_device_set(st, v, 1)) goto out;
         } else {
+            if (!strcmp(a, "--require") && nmzci_need_cap(st, "vocab-review", "new --require")) goto out;
             nmzp_mw_str(&r.w, a);
         }
     }
@@ -473,6 +492,10 @@ void nmzci_follow_free(follow *s) {
     free(s->ev_auc);
     s->ev_auc = s->ev_acc = NULL;
     s->ev_cap = 0;
+    free(s->ev_vl);
+    s->ev_vl = s->ev_va = NULL;
+    s->ev_vcap = 0;
+    nmzci_out_metrics_free(&s->vparts);
 }
 
 static int on_event(void *user, const char *event, long long seq, const nmzp_val *j) {
@@ -602,7 +625,31 @@ static int on_event(void *user, const char *event, long long seq, const nmzp_val
                 info.val_output_accuracy = ac ? s->ev_acc : NULL;
             }
         }
+        { /* (round 6a, val-per-file) each validation file's loss and accuracy */
+            const nmzp_val *vl = nmzp_get(j, "val_losses"), *va = nmzp_get(j, "val_accuracies");
+            size_t q;
+            if (vl && vl->type == NMZP_ARRAY && vl->n && vl->n > s->ev_vcap) {
+                double *g = vl->n <= (size_t)INT_MAX && vl->n <= SIZE_MAX / 2 / sizeof *g
+                                ? realloc(s->ev_vl, 2 * vl->n * sizeof *g) : NULL;
+                if (g) {
+                    s->ev_vl = g;
+                    s->ev_va = g + vl->n;
+                    s->ev_vcap = vl->n;
+                }
+            }
+            if (vl && vl->type == NMZP_ARRAY && vl->n && vl->n <= s->ev_vcap) {
+                info.n_val_parts = (int)vl->n;
+                for (q = 0; q < vl->n; q++) {
+                    double a = NAN, c = NAN;
+                    s->ev_vl[q] = nmzp_num(vl->items[q], &a) ? a : NAN;
+                    s->ev_va[q] = va && va->type == NMZP_ARRAY && q < va->n && nmzp_num(va->items[q], &c) ? c : NAN;
+                }
+                info.val_part_loss = s->ev_vl;
+                info.val_part_accuracy = s->ev_va;
+            }
+        }
         nmzci_keep_output_metrics(&info, &s->kept);
+        nmzci_keep_val_parts(&info, &s->vparts);
         nmzci_json_epoch(&info);
         nmzci_prog_epoch(&s->line, &info);
     }
@@ -678,6 +725,8 @@ static const char *const k_known_caps[] = {
     "train-updates",  "job-phases",     "checkpoint-minutes", "train-plans", "train-accumulate", "train-resume",
     "train-sample",   "test-batch",       "model-copy",     "jobs-prune",      "importance-groups", "output-accuracy",
     "class-match",    "diffusion",        "datasets-delete-many", "delete-preview", /* (round 5e) */
+    "split-messages", "tokenize",         "vocab-review",   "model-summary",   "batch-pause",       "project-info",
+    "val-per-file",   "count-options",    /* (round 6a) */
     NULL};
 
 char *nmzci_server_lacks(nmzci_state *st, int *count) {
@@ -1297,7 +1346,7 @@ static void train_sizes(nmzci_state *st, req *r, int argc, char **argv, int i) {
 }
 
 static int r_train(nmzci_state *st, int argc, char **argv) {
-    const char *val = NULL, *device = st->device_set ? st->device : NULL, *norm_from = NULL, *groups = NULL;
+    const char *val = NULL, *device = nmzci_server_device(st), *norm_from = NULL, *groups = NULL;
     const char **vals = NULL; /* every --val-file, joined by the server (any number; a server before no-fixed-limits:
                                * at most 64, PROTOCOL §12.4 validations) */
     int n_vals = 0;
@@ -1310,6 +1359,7 @@ static int r_train(nmzci_state *st, int argc, char **argv) {
     int no_split = 0, plans = 0, split = 0; /* a server's plans (train-plans): the data cut to fit, by default */
     const char *sample = NULL;              /* --sample TEXT: the model's continuation of it after each epoch */
     int64_t sample_length = 0;
+    int64_t health_rows = 0; /* (round 6a) --health-rows N: the rows of the collapse checks (0: the server's, 256) */
     const char *as = NULL;     /* --as NAME: a copy of the model, named NAME, is trained (and current from then on) */
     const char *label = NULL;  /* --label LABEL: the result also as the read-only version MODEL@LABEL */
     const char *ckpt = NULL;   /* --checkpoint-every N (epochs) or 30m, 2h */
@@ -1363,6 +1413,15 @@ static int r_train(nmzci_state *st, int argc, char **argv) {
                 free(specs);
                 free((void *)vals);
                 return v ? nmzci_fail("--sample-length needs a positive number of characters, got '%s'", v) : 1;
+            }
+        }
+        else if (!strcmp(a, "--health-rows")) {
+            const char *v = nmzci_opt_value(argc, argv, &i);
+            if (!v || !nmzci_parse_int(v, 1, INT64_MAX, &health_rows)) {
+                nmzp_buf_free(&r.b);
+                free(specs);
+                free((void *)vals);
+                return v ? nmzci_fail("--health-rows takes a number of rows, 1 or more, got '%s'", v) : 1;
             }
         }
         else if (!strcmp(a, "--as") && i + 1 < argc) as = argv[++i]; /* a new model: the trained copy */
@@ -1596,6 +1655,11 @@ static int r_train(nmzci_state *st, int argc, char **argv) {
         nmzp_mw_kbool(&r.w, "stages", stages);
         nmzp_mw_kbool(&r.w, "split", split);
     }
+    if (health_rows > 0) {
+        if (nmzci_need_cap(st, "count-options", "--health-rows")) goto fail;
+        nmzci_req_size(st, &r, "--health-rows", health_rows);
+        nmzp_mw_kint(&r.w, "health_rows", health_rows);
+    }
     if (sample) {
         if (nmzci_need_cap(st, "train-sample", "--sample")) goto fail;
         nmzp_mw_kstr(&r.w, "sample", sample);
@@ -1719,6 +1783,8 @@ static int r_train(nmzci_state *st, int argc, char **argv) {
     s.every = every > INT_MAX ? INT_MAX : every > 0 ? (int)every : 1;
     s.quiet = quiet;
     s.sample = sample;
+    s.val_names = vals; /* (the files as given: their losses, one by one) */
+    s.n_val_names = n_vals;
     s.job = jid;
     s.t0 = nmzci_now();
     s.loss = s.acc = s.vloss = s.vacc = s.psnr = s.vpsnr = NAN;
@@ -1789,6 +1855,7 @@ static int r_train(nmzci_state *st, int argc, char **argv) {
         te.where = nmzci_remote_on(st, NULL);
         nmzci_print_train_summary(&te);
         nmzci_print_output_metrics(s.kept.auc, s.kept.acc, s.kept.n);
+        nmzci_print_val_parts(s.val_names, s.n_val_names, &s.vparts); /* (round 6a: several validation files) */
     }
     if (s.peak > 0 && nmzci_verbose()) nmzci_printf("  GPU memory: %.*f MiB at most for this job's tensors (on the server)\n", s.peak < 10 ? 1 : 0, s.peak);
     st->remote.fetched = 0;
@@ -2763,7 +2830,7 @@ static int show_device_remote(nmzci_state *st) {
     }
     b = nmzp_get(rp.v, "backends");
     if (!nmzci_full()) { /* the device and whether it is ready; the backends, GPU states and drivers: --full */
-        const char *dev = st->device_set ? st->device : nmzp_get_str(rp.v, "default_device");
+        const char *dev = nmzci_server_device(st) ? nmzci_server_device(st) : nmzp_get_str(rp.v, "default_device");
         const char *why = NULL, *what = NULL;
         int ready = 0;
         for (i = 0; b && i < b->n; i++) {
@@ -2774,16 +2841,20 @@ static int show_device_remote(nmzci_state *st) {
                 what = nmzp_get_str(b->items[i], "device");
             }
         }
-        if (ready) nmzci_printf("Device: %s, ready (%s%s%s)\n", dev ? dev : "?", st->device_set ? "" : "the server's default: ",
-                          what ? what : "", "");
-        else nmzci_printf("Device: %s, not usable: %s\n", dev ? dev : "?", why ? why : "?");
+        /* (round 6a) which machine: the server's (`set device` is this computer's) */
+        if (ready) nmzci_printf("Device on %s: %s, ready (%s%s)\n", nmzci_remote_where(st), dev ? dev : "?",
+                                nmzci_server_device(st) ? "asked by --device: " : "the server's default: ", what ? what : "");
+        else nmzci_printf("Device on %s: %s, not usable: %s\n", nmzci_remote_where(st), dev ? dev : "?", why ? why : "?");
         nmzci_json_str("device", dev);
         nmzci_json_bool("ready", ready);
+        nmzci_json_str("machine", "server");
         nmzci_reply_free(&rp);
         return 0;
     }
-    nmzci_printf("Device on %s: %s (the server's default; --device or `set device` asks for another)\n",
-           nmzci_remote_where(st), nmzp_get_str(rp.v, "default_device"));
+    nmzci_printf("Device on %s: %s (the server's default; --device D with a command asks the server for another; "
+                 "`set device` is this computer's)\n",
+                 nmzci_remote_where(st), nmzp_get_str(rp.v, "default_device"));
+    nmzci_json_str("machine", "server");
     for (i = 0; b && i < b->n; i++) {
         const nmzp_val *x = b->items[i];
         int av = 0;
@@ -3093,20 +3164,20 @@ static int cmp_stage(const void *a, const void *b) {
 /* a finished stage in one line: its version, its losses, its time (*secs, when it succeeded) */
 static int stage_end_line(nmzci_state *st, const stage_job *sj, long long n, double *secs) {
     reply rp;
-    const char *state, *saved, *at;
+    const char *state, *saved;
     const nmzp_val *res;
     double loss = NAN, val = NAN, el = 0;
     int ok;
     if (job_status(st, sj->id, &rp)) return 1;
     state = nmzp_get_str(rp.v, "state") ? nmzp_get_str(rp.v, "state") : "?";
     saved = nmzp_get_str(rp.v, "version_saved");
-    at = saved ? strchr(saved, '@') : NULL;
     res = nmzp_get(rp.v, "result");
     nmzp_get_num(res, "loss", &loss);
     nmzp_get_num(res, "val_loss", &val);
     nmzp_get_num(nmzp_get(rp.v, "progress"), "elapsed_s", &el);
     ok = !strcmp(state, "succeeded");
-    nmzci_printf("  stage %lld/%lld  %-7s %-10s %s", sj->k, n, sj->id, at ? at : "-", state);
+    nmzci_printf("  stage %lld/%lld  %-7s %s  %s", sj->k, n, sj->id, saved ? saved : "-", state); /* (round 6a: its whole
+                                                                                                * name, MODEL@LABEL) */
     if (!isnan(loss)) nmzci_printf("  loss %.6g", loss);
     if (!isnan(val)) nmzci_printf("  val %.6g", val);
     if (ok) {
@@ -3311,6 +3382,7 @@ int nmzci_remote_jobs_wait(nmzci_state *st, int n, char **ids, int count) {
             te.secs = s.secs >= 0 ? s.secs : nmzci_now() - s.t0;
             te.where = nmzci_remote_on(st, NULL);
             nmzci_print_train_summary(&te);
+            nmzci_print_val_parts(NULL, 0, &s.vparts); /* (round 6a: several validation datasets, numbered) */
             if (NMZCI_S(s.out)[0]) nmzci_printf("  trained model: %s\n", s.out);
             ok++;
         } else if (!strcmp(s.type, "predict")) {
@@ -3585,6 +3657,8 @@ int nmzci_remote_run(nmzci_state *st, int argc, char **argv, int *handled) {
         nmzci_args_free(&pa);
         return rc;
     }
+    if (!strcmp(c, "tokenize")) return nmzci_cmd_tokenize(st, argc, argv); /* (round 6a: cmd_vocab.c) */
+    if (!strcmp(c, "vocab")) return nmzci_cmd_vocab(st, argc, argv);
     if (!strcmp(c, "load")) return r_load(st, argc, argv);
     if (!strcmp(c, "save")) return r_save(st, argc, argv);
     if (!strcmp(c, "train")) return r_train(st, argc, argv);
@@ -3622,6 +3696,11 @@ int nmzci_remote_run(nmzci_state *st, int argc, char **argv, int *handled) {
         int a;
         if (!strcmp(view, "device")) return show_device_remote(st);
         if (!strcmp(view, "storage")) return nmzci_remote_show_storage(st, argc, argv);
+        if (!strcmp(view, "vocab") && nmzci_full()) { /* (round 6a) a server's listing, page after page */
+            int rc = nmzci_r_show_vocab_full(st, handled);
+            if (*handled) return rc;
+            *handled = 1;
+        }
         if (!nmzci_need_model(st) || nmzci_fetch(st)) return 1; /* the structure: names, shapes, vocabulary, classes */
         if (!strcmp(view, "weights") || !strcmp(view, "--weights")) { /* the values it prints, no more */
             int every = 0;

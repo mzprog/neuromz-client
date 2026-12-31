@@ -16,7 +16,7 @@
 
 int nmzci_r_test(nmzci_state *st, int argc, char **argv) {
     const char *spec = NULL, *out_path = NULL;
-    int64_t limit = 0, batch = 0;
+    int64_t limit = 0, batch = 0, cmax = 0; /* cmax: --confusion-max (0: the server's own, 100) */
     int i, header = -1, kind, img_out;
     const char *ds = NULL;
     req r;
@@ -42,6 +42,10 @@ int nmzci_r_test(nmzci_state *st, int argc, char **argv) {
             const char *v = nmzci_opt_value(argc, argv, &i);
             if (!v || !nmzci_parse_int(v, 1, INT64_MAX, &batch)) /* (any; a server before no-fixed-limits: below) */
                 return v ? nmzci_fail("--batch needs a positive number of rows (sequences) a pass, got '%s'", v) : 1;
+        } else if (!strcmp(argv[i], "--confusion-max")) { /* (round 6a) the most outputs a confusion matrix is made for */
+            const char *v = nmzci_opt_value(argc, argv, &i);
+            if (!v || !nmzci_parse_int(v, 2, INT64_MAX, &cmax))
+                return v ? nmzci_fail("--confusion-max takes a number of outputs, 2 or more, got '%s'", v) : 1;
         } else if (!strcmp(argv[i], "--header") || !strcmp(argv[i], "--no-header")) header = !strcmp(argv[i], "--header");
         else if (nmzci_is_option(argv[i])) return nmzci_fail("unknown option '%s' for test", argv[i]);
         else spec = argv[i];
@@ -57,6 +61,7 @@ int nmzci_r_test(nmzci_state *st, int argc, char **argv) {
     if (d.noise > 0 && d.diffusion) return nmzci_fail("--noise: a diffusion model draws its own noise (--seed N picks it)%s", "");
     if (d.noise > 0 && !img_out) return nmzci_fail("--noise is for an image-output model (C:out)%s", "");
     if (batch > 0 && ((nmzci_remote_client(st) && nmzci_fetch_caps(st)) || nmzci_need_cap(st, "test-batch", "test --batch"))) return 1;
+    if (cmax > 0 && nmzci_need_cap(st, "count-options", "test --confusion-max")) return 1;
     if (batch > 1000000) { /* (a server before no-fixed-limits: 1 to 1000000 rows a pass) */
         char *what = nmzci_aprintf("--batch %" PRId64, batch);
         int bad = nmzci_old_limit(st, what ? what : "--batch", batch, 1000000, "a test pass of at most 1000000 rows");
@@ -97,6 +102,10 @@ int nmzci_r_test(nmzci_state *st, int argc, char **argv) {
     nmzci_req_size(st, &r, "--limit", limit);
     if (limit > 0) nmzp_mw_kint(&r.w, "limit", limit);
     if (batch > 0) nmzp_mw_kint(&r.w, "batch", batch);
+    if (cmax > 0) {
+        nmzci_req_size(st, &r, "--confusion-max", cmax);
+        nmzp_mw_kint(&r.w, "confusion_max", cmax);
+    }
     if (header >= 0) nmzp_mw_kbool(&r.w, "header", header);
     nmzci_device_arg(st, &r.w);
     if (nmzci_remote_call(st, &r, &rp) != 0) {
@@ -303,7 +312,7 @@ int nmzci_r_predict(nmzci_state *st, int argc, char **argv) {
     seq = nmzci_is_sequence(&info);
     ce = nmzci_cross_entropy(&info);
     nmzci_reply_free(&info);
-    if (seq) return nmzci_fail("predict takes numbers; for a text model use `generate` (or `trace --text`)%s", NULL);
+    if (seq) return nmzci_r_predict_text(st, argc, argv); /* (round 6a) a text model's most likely next units */
     if (argc == 3 && !strcmp(argv[1], "--rows")) return r_predict_rows(st, argv[2], ce);
     for (i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--sample") && i + 1 < argc) sample = atoll(argv[++i]);

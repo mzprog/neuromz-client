@@ -93,6 +93,8 @@ typedef struct nmzci_state {
     char device[8];     /* requested: "auto" (the default), "cpu", "cuda" */
     int device_set;     /* given with --device / set device               */
     int device_ready;   /* the library has selected it                    */
+    int device_here;    /* (round 6a) `set device` on a server: the device is this computer's, not asked of the server
+                         * (--device asks it again) */
     nmzci_remote remote;  /* remote mode (remote.c)                          */
 } nmzci_state;
 
@@ -420,6 +422,14 @@ int nmzci_glob_all(const char *pattern, char ***out, int *n); /* folders too */
 /* cmd_train.c: every row's predictions as CSV (%.9g), "-" = stdout */
 int nmzci_write_predictions(nmzci_state *st, const char *path, const nmz_dataset *ds, const float *y, int header,
                           int with_targets);
+/* cmd_vocab.c (round 6a): tokenize, predict TEXT --top N, show vocab --full, vocab remove (here and on a server) */
+int nmzci_cmd_tokenize(nmzci_state *st, int argc, char **argv);
+int nmzci_cmd_vocab(nmzci_state *st, int argc, char **argv);
+int nmzci_predict_text(nmzci_state *st, int argc, char **argv);   /* a local text model's next units */
+int nmzci_r_predict_text(nmzci_state *st, int argc, char **argv); /* a server's */
+int nmzci_show_vocab_full(nmzci_state *st);                       /* a local BPE model's every token */
+int nmzci_r_show_vocab_full(nmzci_state *st, int *handled);       /* a server's (vocab-review; else *handled 0) */
+
 /* cmd_show.c: an importance result, printed and in --json (local and remote) */
 void nmzci_print_importance(const nmz_importance *imp, const char *data);
 /* util.c: an output value as both modes print it (%.6g; JSON and files: full precision) */
@@ -466,6 +476,8 @@ char *nmzci_abspath(const char *path);                 /* malloc'd; the path its
 
 /* device.c: where networks compute (--device auto|cpu|cuda) */
 int nmzci_device_set(nmzci_state *st, const char *name, int by_user); /* 0 ok, 1 bad name */
+/* (round 6a) the device a request asks of the server: --device's, not `set device`'s (this computer's); NULL: none */
+const char *nmzci_server_device(const nmzci_state *st);
 /* select the requested backend if not done yet (before a command computes) */
 int nmzci_device_apply(nmzci_state *st);
 /* the selected device for a settings line: value "cuda", tag "[auto]" or
@@ -562,6 +574,9 @@ typedef struct nmzci_out_metrics {
 } nmzci_out_metrics;
 void nmzci_keep_output_metrics(const nmz_epoch_info *info, nmzci_out_metrics *m);
 void nmzci_out_metrics_free(nmzci_out_metrics *m);
+/* (round 6a) each validation file's loss and accuracy of the kept epoch (auc = loss, acc = accuracy), and their lines */
+void nmzci_keep_val_parts(const nmz_epoch_info *info, nmzci_out_metrics *m);
+void nmzci_print_val_parts(const char *const *names, int n_names, const nmzci_out_metrics *m);
 void nmzci_print_output_accuracy(const char *what, const char *key, const double *acc, int64_t n);
 void nmzci_print_output_metrics(const double *auc, const double *acc, int64_t n);
 /* cmd_train.c: the epoch line of train (shared with remote training) */

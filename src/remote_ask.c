@@ -90,6 +90,49 @@ static nmzp_val *array_of(nmzp_val **items, size_t n) {
     return a;
 }
 
+/* a job reads the dataset: its data or its validation data names it (one file, or each of several) */
+static int names_set(const nmzp_val *j, const char *one, const char *many, const char *dataset) {
+    const nmzp_val *a = nmzp_get(j, many);
+    size_t k;
+    if (nmzp_get_str(j, one) && !strcmp(nmzp_get_str(j, one), dataset)) return 1;
+    for (k = 0; a && a->type == NMZP_ARRAY && k < a->n; k++)
+        if (nmzp_str(a->items[k]) && !strcmp(nmzp_str(a->items[k]), dataset)) return 1;
+    return 0;
+}
+
+static int uses_dataset(const nmzp_val *j, const char *dataset) {
+    return names_set(j, "dataset", "datasets", dataset) || names_set(j, "validation", "validations", dataset);
+}
+
+/* the first job that has not ended and that `on` says works on name: its id into *job (malloc'd; NULL: none) */
+static int busy(nmzci_state *st, int (*on)(const nmzp_val *j, const char *name), const char *name, char **job,
+                reply *fail) {
+    size_t i, k;
+    *job = NULL;
+    for (i = 0; i < sizeof k_unended / sizeof k_unended[0] && !*job; i++) {
+        nmzci_pages p;
+        if (nmzci_remote_list(st, "jobs.list", state_args, (void *)k_unended[i], &p, fail)) return 1;
+        for (k = 0; k < p.page_count && !*job; k++) {
+            const nmzp_val *it = nmzp_get(p.pages[k].v, "items");
+            size_t q;
+            for (q = 0; it && q < it->n && !*job; q++)
+                if (on(it->items[q], name) && !ended(nmzp_get_str(it->items[q], "state")) &&
+                    nmzp_get_str(it->items[q], "id"))
+                    *job = nmzci_strdup(nmzp_get_str(it->items[q], "id"));
+        }
+        nmzci_pages_free(&p);
+    }
+    return 0;
+}
+
+int nmzci_model_busy(nmzci_state *st, const char *model, char **job, reply *fail) {
+    return busy(st, is_on, model, job, fail);
+}
+
+int nmzci_dataset_busy(nmzci_state *st, const char *dataset, char **job, reply *fail) {
+    return busy(st, uses_dataset, dataset, job, fail);
+}
+
 int nmzci_plan_find(nmzci_state *st, const char *model, const char *batch_in, char **batch, nmzp_val **out, reply *fail) {
     nmzp_val **all = NULL, **kept;
     size_t count = 0, i, k = 0;
