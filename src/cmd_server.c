@@ -1570,7 +1570,7 @@ static int c_store(nmzci_state *st, int argc, char **argv, int models) {
         else nmzci_printf("Model %s: %" PRId64 " block%s added, version %lld on %s\n", name, add, add == 1 ? "" : "s",
                     int_or(nmzp_get(rp.v, "model"), "version", 0), nmzci_remote_where(st));
         nmzci_remote_print_summary(rp.v);
-        if (!as && !strcmp(NMZCI_S(st->remote.model), name)) st->remote.fetched = 0; /* the session's model is the new version */
+        if (!as && !strcmp(NMZCI_S(st->remote.model), name)) st->remote.fetched = 0, st->remote_serial++; /* the session's model is the new version */
         nmzci_json_str("model", as ? as : name);
         nmzci_reply_free(&rp);
         return 0;
@@ -1604,7 +1604,7 @@ static int c_store(nmzci_state *st, int argc, char **argv, int models) {
                 free(st->remote.model);
                 st->remote.model = now;
             }
-            st->remote.fetched = 0;
+            st->remote.fetched = 0, st->remote_serial++;
         }
         nmzci_json_str("model", argv[3]);
         nmzci_remote_json_val("renamed", rn);

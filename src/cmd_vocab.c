@@ -94,6 +94,8 @@ static char *label_bytes(const unsigned char *b, size_t len) {
     return o;
 }
 
+char *nmzci_label_bytes(const unsigned char *b, size_t len) { return label_bytes(b, len); }
+
 /* a unit of a local model as the views show it, whole (malloc'd; NULL: no memory) */
 static char *label_id(const nmz_net *net, int id) {
     size_t ln = nmz_net_unit_label_size(net, id, nmzci_print_is_ascii());
@@ -111,6 +113,8 @@ static void hex_json(const char *k, const unsigned char *b, size_t len) {
     nmzci_json_str(k, hex);
     free(hex);
 }
+
+void nmzci_json_hex(const char *k, const unsigned char *b, size_t len) { hex_json(k, b, len); }
 
 /* the display width of a UTF-8 label (characters) */
 static int width_of(const char *s) {
@@ -269,12 +273,12 @@ typedef struct next_unit {
     char *label;
 } next_unit;
 
-static void print_next(const char *text, const next_unit *nx, int n, int asked, int tokens, const char *note) {
+static void print_next(const char *text, const next_unit *nx, int n, int64_t asked, int tokens, const char *note) {
     int k;
     nmzci_printf("The %d most likely next %s after \"%s\":\n", n,
                  tokens ? (n == 1 ? "token" : "tokens") : (n == 1 ? "character" : "characters"), text);
     nmzci_json_str("text", text);
-    nmzci_json_int("top", asked);
+    nmzci_json_int("top", asked); /* (as asked: any number, round 6b; it was cut at INT32_MAX) */
     nmzci_json_begin_arr("next");
     for (k = 0; k < n; k++) {
         nmzci_printf("  %4d  %s%*s %6.2f%%\n", k + 1, nx[k].label ? nx[k].label : "?",
@@ -286,7 +290,8 @@ static void print_next(const char *text, const next_unit *nx, int n, int asked, 
         nmzci_json_end_obj();
     }
     nmzci_json_end_arr();
-    if (note) nmzci_printf("note: %s\n", note);
+    nmzci_flush(NMZC_OUT); /* (the list before the note on a terminal) */
+    if (note) nmzci_eprintf("note: %s\n", note); /* (a message: --json has it in the step's notes, round 6b) */
 }
 
 static int by_p(const void *a, const void *b) { /* the most likely first; a NaN last; equal: the lower id */
@@ -304,7 +309,7 @@ static int take_top(int *argc, char **argv, int64_t *top) {
     for (i = 1; i < *argc; i++) {
         if (strcmp(argv[i], "--top")) continue;
         if (i + 1 >= *argc || !nmzci_parse_int(argv[i + 1], 1, INT64_MAX, top))
-            return nmzci_fail("--top takes a whole number of units, 1 or more, got '%s'", i + 1 < *argc ? argv[i + 1] : "");
+            return nmzci_fail("--top takes any whole number of units, 1 or more, got '%s'", i + 1 < *argc ? argv[i + 1] : "");
         for (k = i; k + 2 < *argc; k++) argv[k] = argv[k + 2];
         *argc -= 2;
         i--;
@@ -374,7 +379,7 @@ int nmzci_predict_text(nmzci_state *st, int argc, char **argv) {
         }
         free(all);
     }
-    print_next(text, nx, (int)m, (int)(top < INT32_MAX ? top : INT32_MAX), nmz_net_tokenizer(st->net) != NULL, NULL);
+    print_next(text, nx, (int)m, top, nmz_net_tokenizer(st->net) != NULL, NULL);
     rc = 0;
 out:
     for (k = 0; nx && k < m; k++) free(nx[k].label);
@@ -443,7 +448,7 @@ int nmzci_r_predict_text(nmzci_state *st, int argc, char **argv) {
             }
             n++;
         }
-        print_next(text, nx, n, (int)(top < INT32_MAX ? top : INT32_MAX), tokens, note);
+        print_next(text, nx, n, top, tokens, note);
         rc = 0;
     } else
         rc = nmzci_fail("the server's answer has no next units%s", "");
@@ -892,6 +897,7 @@ static int remove_local(nmzci_state *st, int n, char **tokens, int dry, int yes)
         goto out;
     }
     st->dirty = 1;
+    st->net_serial++; /* (another vocabulary: a text begun with generate --top is not continued) */
     free(head);
     head = nmzci_aprintf("Removed %d token%s; %d new one%s fill%s their places:\n", n_going, n_going == 1 ? "" : "s",
                          n_added, n_added == 1 ? "" : "s", n_added == 1 ? "s" : "");
@@ -1022,7 +1028,7 @@ static int remove_remote(nmzci_state *st, int n, char **tokens, int dry, int yes
     if (nmzp_get_str(rp.v, "note")) nmzci_printf("note: %s\n", nmzp_get_str(rp.v, "note")); /* (the server's words) */
     nmzci_json_int("size", size);
     nmzci_json_int("target", target);
-    st->remote.fetched = 0; /* (the structure the views read: changed) */
+    st->remote.fetched = 0, st->remote_serial++; /* (the structure the views read: changed) */
     nmzci_reply_free(&rp);
     return 0;
 }

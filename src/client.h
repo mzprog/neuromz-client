@@ -96,6 +96,10 @@ typedef struct nmzci_state {
     int device_here;    /* (round 6a) `set device` on a server: the device is this computer's, not asked of the server
                          * (--device asks it again) */
     nmzci_remote remote;  /* remote mode (remote.c)                          */
+    uint64_t net_serial;  /* (round 6b) counts the models `net` has been, and changes of its vocabulary: a text
+                           * begun on one (generate --top, nmzc_steps) is not continued on another */
+    uint64_t remote_serial; /* (round 6b) the same for the server's model of the session: counts its changes here
+                             * (load, new, train, vocab remove, rename, delete, another server) */
 } nmzci_state;
 
 /* options.c: the global options, anywhere on the command line */
@@ -285,6 +289,7 @@ typedef struct nmzci_gen_dest {
 int nmzci_gen_dest_option(nmzci_gen_dest *d, const char *opt, const char *val); /* 1: --out or --run taken */
 int nmzci_gen_dest_check(const nmzci_gen_dest *d, int64_t count);                   /* 0, or 1 with the error printed */
 int nmzci_gen_dest_put(nmzci_gen_dest *d, int n, const char *prime, const char *text); /* 0, or 1: the file failed */
+int nmzci_gen_dest_putn(nmzci_gen_dest *d, int n, const char *prime, const char *text, size_t n_text); /* text: n_text bytes */
 int nmzci_gen_dest_end(nmzci_gen_dest *d); /* --json's "outputs"; 1 when a file or a --run failed */
 void nmzci_gen_window_note(int64_t window);  /* the text goes past the model's context window (nmz_gen_window): said */
 void nmzci_gen_stopped(void);            /* after Ctrl-C (nmzci_ctrl_c): said (--json: "interrupted") */
@@ -429,6 +434,13 @@ int nmzci_predict_text(nmzci_state *st, int argc, char **argv);   /* a local tex
 int nmzci_r_predict_text(nmzci_state *st, int argc, char **argv); /* a server's */
 int nmzci_show_vocab_full(nmzci_state *st);                       /* a local BPE model's every token */
 int nmzci_r_show_vocab_full(nmzci_state *st, int *handled);       /* a server's (vocab-review; else *handled 0) */
+/* a unit's bytes as the views show them (a server's bytes, round 6a's way: ␣ a space, ⏎ a line break, \xNN a byte
+ * that is no whole character; ASCII when the output is): malloc'd, NULL = no memory */
+char *nmzci_label_bytes(const unsigned char *b, size_t len);
+void nmzci_json_hex(const char *k, const unsigned char *b, size_t len); /* --json: bytes as lowercase hex */
+/* cmd_steps.c (round 6b): generate TEXT --top N, a text built one unit at a time (here and on a server) */
+int nmzci_has_top(int argc, char **argv); /* --top is one of the words */
+int nmzci_generate_top(nmzci_state *st, int argc, char **argv);
 
 /* cmd_show.c: an importance result, printed and in --json (local and remote) */
 void nmzci_print_importance(const nmz_importance *imp, const char *data);
@@ -451,6 +463,7 @@ void nmzci_json_enable(int on);
 void nmzci_json_reset(void);
 void nmzci_json_depth_free(void); /* (the context ends) */
 void nmzci_json_str(const char *k, const char *v); /* k NULL inside arrays */
+void nmzci_json_strn(const char *k, const char *v, size_t n); /* n bytes: a NUL byte is \u0000 (round 6b) */
 void nmzci_json_num(const char *k, double v);
 void nmzci_json_timing(double at, double step, const char *what); /* NEUROMZ_TIMING with --json */
 void nmzci_json_float(const char *k, float v);

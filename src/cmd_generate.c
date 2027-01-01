@@ -201,6 +201,11 @@ static char *fill(const char *pattern, int64_t n, const char *file) {
 }
 
 int nmzci_gen_dest_put(nmzci_gen_dest *d, int n, const char *prime, const char *text) {
+    return nmzci_gen_dest_putn(d, n, prime, text, text ? strlen(text) : 0);
+}
+
+/* the same, the text's n_text bytes (a NUL byte among them too, round 6b) */
+int nmzci_gen_dest_putn(nmzci_gen_dest *d, int n, const char *prime, const char *text, size_t n_text) {
     char *file = NULL, **files;
     int *codes, rc = 0, code = -1;
     if (!d->out && !d->run) return 0;
@@ -210,7 +215,7 @@ int nmzci_gen_dest_put(nmzci_gen_dest *d, int n, const char *prime, const char *
     if (codes) d->codes = codes;
     if (!files || !codes) return nmzci_fail("out of memory%s", "");
     if (d->out) { /* the text as generated: the prime and what follows (--continuation: what follows) */
-        size_t a = prime ? strlen(prime) : 0, b = text ? strlen(text) : 0;
+        size_t a = prime ? strlen(prime) : 0, b = text ? n_text : 0;
         FILE *f = NULL;
         if (!(file = fill(d->out, n, NULL))) return nmzci_fail("out of memory%s", "");
         if (nmzci_make_parents(file) || !(f = nmzci_fopen(file, "wb")) || fwrite(prime ? prime : "", 1, a, f) != a ||
@@ -466,6 +471,7 @@ int cmd_generate(nmzci_state *st, int argc, char **argv) {
     double d;
     uint64_t seed = nmzci_gen_seed(); /* --seed N: the same text again */
     char **seen = NULL, **stops = NULL, *prime_buf = NULL; /* (stops: any number since the library's 2.3.0) */
+    size_t *seen_n = NULL;                                 /* (the items' bytes, round 6b) */
     float *image = NULL; /* --image FILE: a join model's (--resize: of another size, fitted) */
     const char *image_file = NULL;
     int resize = 0;
@@ -473,6 +479,7 @@ int cmd_generate(nmzci_state *st, int argc, char **argv) {
     int n_stops = 0;
     nmzci_gen_dest dest;
     memset(&dest, 0, sizeof dest);
+    if (nmzci_has_top(argc, argv)) return nmzci_generate_top(st, argc, argv); /* (round 6b) unit by unit, chosen */
     if (!need_net(st)) return 1;
     if (nmz_net_diffusion(st->net, NULL)) return generate_diffusion(st, argc, argv);
     if (nmz_net_image_output(st->net, NULL, NULL, NULL)) return generate_image(st, argc, argv);
@@ -637,6 +644,7 @@ int cmd_generate(nmzci_state *st, int argc, char **argv) {
     nmzci_catch_ctrl_c(1); /* Ctrl-C stops the generation, not the program */
     if ((!v || !v->items) && count <= 1) { /* one running text: streamed as it comes, the model's cache kept */
         char *out = NULL;
+        size_t n_body = 0; /* (its bytes: a NUL byte among them is no end, round 6b) */
         nmz_status s;
         g.seed = seed;
         if (!nmzci_json_enabled() && !dest.out) { /* streamed to the screen (--out: to the file, at the end) */
@@ -648,27 +656,30 @@ int cmd_generate(nmzci_state *st, int argc, char **argv) {
             rc = lib_fail("generate");
             goto out;
         }
-        s = nmz_gen_session_generate(st->gen, &g, &out, NULL);
+        s = nmz_gen_session_generate_n(st->gen, &g, &out, NULL, &n_body);
         if (s != NMZ_OK) {
             if (!nmzci_json_enabled() && !prime_pending) nmzci_printf("\n"); /* after a text already printed */
             rc = lib_fail("generate");
             goto out;
         }
         { /* the step's text (also when it was written as it came: a program reads the step) */
-            size_t pl = continuation || !g.prime ? 0 : strlen(g.prime), ol = strlen(out);
-            char *text = malloc(pl + ol + 1);
+            size_t pl = continuation || !g.prime ? 0 : strlen(g.prime);
+            char *text = malloc(pl + n_body + 1);
             if (text) {
                 memcpy(text, g.prime ? g.prime : "", pl);
-                memcpy(text + pl, out, ol + 1);
+                memcpy(text + pl, out, n_body);
+                text[pl + n_body] = '\0';
             }
-            nmzci_json_str("text", text ? text : out); /* the prime and what follows (--continuation: what follows) */
+            /* the prime and what follows (--continuation: what follows) */
+            if (text) nmzci_json_strn("text", text, pl + n_body);
+            else nmzci_json_strn("text", out, n_body);
             free(text);
         }
         if (!nmzci_json_enabled() && !dest.out) {
             if (prime_pending) nmzci_put_text(prime_pending, strlen(prime_pending)); /* nothing was generated */
             nmzci_printf("\n");
         }
-        rc = nmzci_gen_dest_put(&dest, 1, continuation ? NULL : g.prime, out);
+        rc = nmzci_gen_dest_putn(&dest, 1, continuation ? NULL : g.prime, out, n_body);
         nmzci_json_int("cached_tokens", nmz_gen_session_reused(st->gen));
         nmzci_timing("generate: %" PRId64 " positions of the prime from the session's cache", nmz_gen_session_reused(st->gen));
         free(out);
@@ -676,14 +687,19 @@ int cmd_generate(nmzci_state *st, int argc, char **argv) {
     }
     if (!v || !v->items) { /* running texts: one passage per seed, all generated at once */
         char **outs;
+        size_t *nb; /* each text's bytes (a NUL byte among them is no end, round 6b) */
         g.seed = seed;
         outs = calloc((size_t)count, sizeof *outs);
-        if (!outs) {
+        nb = calloc((size_t)count, sizeof *nb);
+        if (!outs || !nb) {
+            free(outs);
+            free(nb);
             rc = fail("out of memory%s", NULL);
             goto out;
         }
-        if (nmz_net_generate_batch(st->net, &g, (int)count, outs, NULL) != NMZ_OK) {
+        if (nmz_net_generate_batch_n(st->net, &g, (int)count, outs, NULL, nb) != NMZ_OK) {
             free(outs);
+            free(nb);
             rc = lib_fail("generate");
             goto out;
         }
@@ -692,18 +708,19 @@ int cmd_generate(nmzci_state *st, int argc, char **argv) {
             if (!dest.out) { /* on the screen (--out: in its files) */
                 nmzci_printf("--- seed %llu\n", (unsigned long long)(seed + (uint64_t)i));
                 if (!continuation && g.prime) nmzci_put_text(g.prime, strlen(g.prime));
-                nmzci_put_text(outs[i], strlen(outs[i]));
+                nmzci_put_text(outs[i], nb[i]);
                 nmzci_printf("\n");
             }
-            if (!rc) rc = nmzci_gen_dest_put(&dest, i + 1, continuation ? NULL : g.prime, outs[i]);
+            if (!rc) rc = nmzci_gen_dest_putn(&dest, i + 1, continuation ? NULL : g.prime, outs[i], nb[i]);
             nmzci_json_begin_obj(NULL);
             nmzci_json_int("seed", (long long)(seed + (uint64_t)i));
-            nmzci_json_str("text", outs[i]);
+            nmzci_json_strn("text", outs[i], nb[i]);
             nmzci_json_end_obj();
             free(outs[i]);
         }
         nmzci_json_end_arr();
         free(outs);
+        free(nb);
         goto out;
     }
     /* items (names): stop at the end-of-item token, keep distinct ones. Rows
@@ -713,7 +730,10 @@ int cmd_generate(nmzci_state *st, int argc, char **argv) {
     if (!count) count = 10;
     g.stop_at_end = 1;
     seen = calloc((size_t)count, sizeof *seen);
-    if (!seen) {
+    seen_n = calloc((size_t)count, sizeof *seen_n);
+    if (!seen || !seen_n) {
+        free(seen);
+        free(seen_n);
         rc = fail("out of memory%s", NULL);
         goto out;
     }
@@ -721,20 +741,25 @@ int cmd_generate(nmzci_state *st, int argc, char **argv) {
     while (made < count && attempts < most && !nmzci_stopped()) {
         int need = (int)count - made, rows = need, k, r; /* repeated rounds replace duplicates */
         char **outs;
+        size_t *nb; /* each item's bytes (round 6b) */
         if (rows > 1024) rows = 1024; /* (a pass of the library at a time: 1024 rows, as many passes as it takes) */
         if (rows > most - attempts) rows = (int)(most - attempts);
         outs = calloc((size_t)rows, sizeof *outs);
+        nb = calloc((size_t)rows, sizeof *nb);
         g.seed = seed + (uint64_t)attempts;
-        if (!outs || nmz_net_generate_batch(st->net, &g, rows, outs, NULL) != NMZ_OK) {
+        if (!outs || !nb || nmz_net_generate_batch_n(st->net, &g, rows, outs, NULL, nb) != NMZ_OK) {
             for (k = 0; k < made; k++) free(seen[k]);
             free(seen);
-            rc = outs ? lib_fail("generate") : fail("out of memory%s", NULL);
+            free(seen_n);
+            rc = outs && nb ? lib_fail("generate") : fail("out of memory%s", NULL);
             free(outs);
+            free(nb);
             goto out;
         }
         if (nmzci_stopped()) { /* stopped: this round's items are cut short */
             for (r = 0; r < rows; r++) free(outs[r]);
             free(outs);
+            free(nb);
             break;
         }
         for (r = 0; r < rows; r++) {
@@ -747,32 +772,39 @@ int cmd_generate(nmzci_state *st, int argc, char **argv) {
                 continue;
             }
             attempts++;
-            len = strlen(out);
+            len = nb[r];
             if (len && out[len - 1] == '\n') out[--len] = '\0';
-            for (k = 0; k < made && !dup; k++) dup = !strcmp(seen[k], out);
+            for (k = 0; k < made && !dup; k++) dup = seen_n[k] == len && !memcmp(seen[k], out, len);
             known = !len ? 0 : item_known(st->net, data, g.prime, out);
             if (!len || dup || (new_only && known)) {
                 free(out);
                 continue;
             }
+            seen_n[made] = len;
             seen[made++] = out;
-            if (!dest.out) nmzci_printf("  %2d. %s%s%s\n", made, g.prime ? g.prime : "", out, known ? "   (in the training data)" : "");
-            if (nmzci_gen_dest_put(&dest, made, continuation ? NULL : g.prime, out)) {
+            if (!dest.out) {
+                nmzci_printf("  %2d. %s", made, g.prime ? g.prime : "");
+                nmzci_put_text(out, len);
+                nmzci_printf("%s\n", known ? "   (in the training data)" : "");
+            }
+            if (nmzci_gen_dest_putn(&dest, made, continuation ? NULL : g.prime, out, len)) {
                 rc = 1;
                 count = made; /* no more: the file could not be written */
             }
             if (made == 1) nmzci_json_begin_arr("items");
             nmzci_json_begin_obj(NULL);
-            nmzci_json_str("text", out);
+            nmzci_json_strn("text", out, len);
             nmzci_json_bool("known", known);
             nmzci_json_end_obj();
         }
         free(outs);
+        free(nb);
     }
     if (made > 0) nmzci_json_end_arr();
     if (made < count && !nmzci_stopped()) nmzci_printf("(only %d distinct item(s) after %lld attempts)\n", made, attempts);
     for (i = 0; i < made; i++) free(seen[i]);
     free(seen);
+    free(seen_n);
 out:
     if (nmzci_stopped()) nmzci_gen_stopped();
     nmzci_catch_ctrl_c(0);

@@ -1188,6 +1188,7 @@ int nmzci_fetch(nmzci_state *st) {
     nmzci_gen_session_drop(st);
     nmz_net_free(st->net);
     st->net = net;
+    st->net_serial++;
     st->remote.fetched = (int64_t)v;
     return 0;
 }
@@ -1291,7 +1292,7 @@ void nmzci_remote_json_val(const char *k, const nmzp_val *v) {
     case NMZP_BOOL: nmzci_json_bool(k, v->b); break;
     case NMZP_INT: nmzci_json_int(k, v->i); break;
     case NMZP_FLOAT: nmzci_json_num(k, v->f); break;
-    case NMZP_STR: nmzci_json_str(k, v->s); break;
+    case NMZP_STR: nmzci_json_strn(k, v->s, v->len); break; /* (its bytes all: a NUL is \u0000) */
     case NMZP_BIN: nmzci_json_int(k, (long long)v->len); break; /* bytes: their count */
     case NMZP_ARRAY:
         nmzci_json_begin_arr(k);

@@ -54,13 +54,14 @@ static void putf(const char *fmt, ...) {
 }
 
 /* a JSON string: UTF-8, control characters escaped. A byte that is not part of valid UTF-8 (a text cut inside a
- * character, as a byte-level BPE model can generate) becomes U+FFFD, so the output stays valid JSON */
-static void put_str(const char *s) {
+ * character, as a byte-level BPE model can generate) becomes U+FFFD, so the output stays valid JSON. Its len bytes
+ * all: a NUL byte in it is \u0000, not its end (round 6b) */
+static void put_strn(const char *s, size_t len) {
     uint32_t *cps = NULL;
     size_t n = 0, i;
     char u[5];
-    if (!s) s = "";
-    if (nmz_utf8_decode(s, strlen(s), &cps, &n, NULL) != NMZ_OK) n = 0;
+    if (!s) s = "", len = 0;
+    if (nmz_utf8_decode(s, len, &cps, &n, NULL) != NMZ_OK) n = 0;
     puts_("\"");
     for (i = 0; i < n; i++) {
         uint32_t c = cps[i];
@@ -82,6 +83,8 @@ static void put_str(const char *s) {
     puts_("\"");
     free(cps);
 }
+
+static void put_str(const char *s) { put_strn(s, s ? strlen(s) : 0); }
 
 /* room for depth d (0 = the top); 0 = there is */
 static int depth_room(int d) {
@@ -142,6 +145,13 @@ void nmzci_json_depth_free(void) {
 void nmzci_json_str(const char *k, const char *v) {
     key(k);
     if (v) put_str(v);
+    else puts_("null");
+}
+
+/* a text of n bytes, which may hold a NUL byte (a generated text: \u0000 in the JSON) */
+void nmzci_json_strn(const char *k, const char *v, size_t n) {
+    key(k);
+    if (v) put_strn(v, n);
     else puts_("null");
 }
 

@@ -166,7 +166,7 @@ static int r_new(nmzci_state *st, int argc, char **argv) {
         (void)nmzci_set_str(&st->remote.model, name);
         free(st->remote.from_file);
         st->remote.from_file = NULL;
-        st->remote.fetched = 0;
+        st->remote.fetched = 0, st->remote_serial++;
         nmzci_remote_print_summary(rp.v);
         if (nmzp_get_str(m, "storage") && !strcmp(nmzp_get_str(m, "storage"), "client"))
             nmzci_printf("(model %s is kept for this client: `save FILE` keeps it)\n", name);
@@ -226,7 +226,7 @@ static int load_file_as(nmzci_state *st, const char *file, const char *name, cha
                 nmzp_get_int(rp.v, "version", &version);
                 (void)nmzci_set_str(&st->remote.model, name);
                 nmzci_set_str(&st->remote.from_file, file); /* (without memory: --json's model names no file) */
-                st->remote.fetched = 0;
+                st->remote.fetched = 0, st->remote_serial++;
                 if (nmzci_verbose())
                     nmzci_printf("Using model %s on %s: the same file as %s (version %lld, not uploaded again).\n", name,
                            nmzci_remote_where(st), file, version);
@@ -265,7 +265,7 @@ static int load_file_as(nmzci_state *st, const char *file, const char *name, cha
     nmzci_reply_free(&rp);
     (void)nmzci_set_str(&st->remote.model, name);
     nmzci_set_str(&st->remote.from_file, file); /* (without memory: --json's model names no file) */
-    st->remote.fetched = 0;
+    st->remote.fetched = 0, st->remote_serial++;
     if (nmzci_verbose()) nmzci_printf("Uploaded %s to %s as model %s (version %lld).\n", file, nmzci_remote_where(st), name, version);
     else if (!st->oneshot) nmzci_printf("Loaded %s as model %s (uploaded, version %lld)\n", file, name, version);
     nmzci_json_str("file", file);
@@ -311,7 +311,7 @@ static int r_load(nmzci_state *st, int argc, char **argv) {
     (void)nmzci_set_str(&st->remote.model, argv[1]);
     free(st->remote.from_file);
     st->remote.from_file = NULL;
-    st->remote.fetched = 0;
+    st->remote.fetched = 0, st->remote_serial++;
     nmzp_get_int(rp.v, "params", &p);
     nmzp_get_int(rp.v, "version", &v);
     if (nmzci_verbose()) nmzci_printf("Using model %s on %s (%lld parameters, version %lld).\n", argv[1], nmzci_remote_where(st), p, v);
@@ -727,6 +727,7 @@ static const char *const k_known_caps[] = {
     "class-match",    "diffusion",        "datasets-delete-many", "delete-preview", /* (round 5e) */
     "split-messages", "tokenize",         "vocab-review",   "model-summary",   "batch-pause",       "project-info",
     "val-per-file",   "count-options",    /* (round 6a) */
+    "predict-ids",    /* (round 6b) */
     NULL};
 
 char *nmzci_server_lacks(nmzci_state *st, int *count) {
@@ -1740,7 +1741,7 @@ static int r_train(nmzci_state *st, int argc, char **argv) {
             nmzci_json_end_arr();
             if (as) { /* the first stage trains the copy: the current model from now on */
                 (void)nmzci_set_str(&st->remote.model, as);
-                st->remote.fetched = 0;
+                st->remote.fetched = 0, st->remote_serial++;
             }
             nmzci_reply_free(&rp);
             if (!ok) rc = nmzci_fail("out of memory%s", NULL);
@@ -1763,7 +1764,7 @@ static int r_train(nmzci_state *st, int argc, char **argv) {
     if (as) { /* the copy is the current model from now on: it is the one trained */
         if (!nmzci_json_enabled()) nmzci_printf("Model %s: a copy of %s, trained by job %s\n", as, NMZCI_S(st->remote.model), jid);
         (void)nmzci_set_str(&st->remote.model, as);
-        st->remote.fetched = 0;
+        st->remote.fetched = 0, st->remote_serial++;
     }
     if (n_files == 1 && nmzci_verbose())
         nmzci_printf("Training model %s on %s: job %s, dataset %s%s%s\n", NMZCI_S(st->remote.model), nmzci_remote_where(st), jid, ds,
@@ -1858,7 +1859,7 @@ static int r_train(nmzci_state *st, int argc, char **argv) {
         nmzci_print_val_parts(s.val_names, s.n_val_names, &s.vparts); /* (round 6a: several validation files) */
     }
     if (s.peak > 0 && nmzci_verbose()) nmzci_printf("  GPU memory: %.*f MiB at most for this job's tensors (on the server)\n", s.peak < 10 ? 1 : 0, s.peak);
-    st->remote.fetched = 0;
+    st->remote.fetched = 0, st->remote_serial++;
     {
         nmz_train_result tr;
         memset(&tr, 0, sizeof tr);
@@ -2684,7 +2685,7 @@ static int r_import_files(nmzci_state *st, const char *path, const char *named, 
         (void)nmzci_set_str(&st->remote.model, name);
         free(st->remote.from_file);
         st->remote.from_file = NULL;
-        st->remote.fetched = 0;
+        st->remote.fetched = 0, st->remote_serial++;
         nmzci_printf("Imported %s as %s on %s: %s parameters, context %lld tokens\n", path, name, nmzci_remote_where(st),
                nmzci_fmt_count(params, size, sizeof size), ctx);
         if (dq) nmzci_printf("Weights dequantised to float32 from %s.\n", dq);
@@ -3681,7 +3682,7 @@ int nmzci_remote_run(nmzci_state *st, int argc, char **argv, int *handled) {
     if (!strcmp(c, "clear")) {
         free(st->remote.model);
         st->remote.model = NULL;
-        st->remote.fetched = 0;
+        st->remote.fetched = 0, st->remote_serial++;
         nmzci_replace_net(st, NULL, NULL);
         nmzci_printf("No model selected on %s.\n", nmzci_remote_where(st));
         return 0;

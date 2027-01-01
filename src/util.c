@@ -191,6 +191,7 @@ void nmzci_replace_net(nmzci_state *st, nmz_net *net, const char *path) {
     nmzci_gen_session_drop(st);
     nmz_net_free(st->net);
     st->net = net;
+    st->net_serial++;
     nmzci_set_path(st, path);
     st->dirty = path == NULL;
 }

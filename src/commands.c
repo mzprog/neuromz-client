@@ -20,6 +20,7 @@ void nmzci_state_free(nmzci_state *st) {
     nmzci_gen_session_drop(st);
     nmz_net_free(st->net);
     st->net = NULL;
+    st->net_serial++;
     nmzci_set_path(st, NULL);
 }
 
@@ -1438,7 +1439,7 @@ static const cmd k_cmds[] = {
      "  program ships another version. `preset save NAME ARGS...` writes one (e.g. `preset save tiny 2 8:relu 1\n"
      "  --loss bce`); `preset restore [NAME]` writes the shipped ones (or one) again, replacing yours."},
     {"generate", cmd_generate,
-     "generate [TEXT | --file FILE] [--image FILE [--resize]] [--length N] [--temperature X] [--end TEXT] [--stop TEXT ...] [--top-k K] [--top-p P] [--repetition-penalty R] [--seed N] [--count N] [--data FILE] [--new-only] [--context N] [--no-cache] [--continuation] [--escape] [--out FILE] [--run CMD]",
+     "generate [TEXT | --file FILE] [--image FILE [--resize]] [--length N] [--temperature X] [--end TEXT] [--stop TEXT ...] [--top-k K] [--top-p P] [--repetition-penalty R] [--seed N] [--count N] [--data FILE] [--new-only] [--context N] [--no-cache] [--continuation] [--escape] [--out FILE] [--run CMD]  |  generate [TEXT | --file FILE] --top N [--escape]",
      "Continue TEXT (generate \"hello\"; --file FILE: the text of a file). The model stores its length,\n"
      "  temperature and end (new --length N --temperature X --end TEXT, or `set length N`, `set temperature X`,\n"
      "  `set end TEXT`); --length, --temperature and --end here apply to this run only. There is no default\n"
@@ -1475,7 +1476,8 @@ static const cmd k_cmds[] = {
      "  --resize: an image of another size is fitted (`help new join`).\n"
      "  An image output (C:out): generate --image IN.png --out OUT.png [--resize] writes the image it gives.\n"
      "  A diffusion model: generate \"TEXT\" --out img.png [--steps 50] [--guidance 3] [--seed N] [--count N]\n"
-     "  (`help new diffusion`)."},
+     "  (`help new diffusion`).\n"
+     "  --top N: you pick each unit from the N likeliest (`help generate top`)."},
     {"chat", cmd_chat, "chat [--say TEXT ...] [--length N] [--temperature X] [--top-k K] [--seed S]",
      "A conversation with a text model (characters or BPE tokens) in the format it was trained on, stored with\n"
      "  the model: set chat-user \"User said:\\n\" chat-agent \"Agent said:\\n\" (or new ... --chat-user TEXT\n"
@@ -1544,7 +1546,7 @@ static const cmd k_cmds[] = {
      "  e.g. set lr 0.005 batch 16, set temperature 0.5 end \"_done_\"."},
     {"reinit", cmd_reinit, "reinit [SEED]", "Start over with new random weights (without SEED, a random seed; printed, so the weights can be made again)."},
     {"clear", cmd_clear, "clear", "Unload the current network."},
-    {"help", cmd_help, "help [COMMAND]  |  help new TYPE", "Show help: the commands, one in full, or new's layers and options for a type of\n  network (numbers, image, series, text, join, diffusion)."},
+    {"help", cmd_help, "help [COMMAND]  |  help new TYPE  |  help generate top", "Show help: the commands, one in full, or new's layers and options for a type of\n  network (numbers, image, series, text, join, diffusion)."},
     {"version", cmd_version, "version [--full]", "The program's version; --full: the builds of the program, library and protocol."},
     {"options", cmd_options, "options", "The global options (-m, -o, --json, --verbose, --profile, ...); the same as `help options`."},
     {"quit", cmd_quit, "quit", "Leave the shell (also: exit, Ctrl-D)."},
@@ -1726,6 +1728,23 @@ static const struct {
      "  It prints what was freed. `show device` then says the GPU was released and why."},
 };
 
+
+/* (round 6b) `help generate top`: generate TEXT --top N, the text chosen one unit at a time */
+static const char k_generate_top_usage[] = "generate [TEXT | --file FILE] --top N [--escape]";
+static const char k_generate_top_help[] =
+    "Build the text one unit (a character, or a token of a BPE model) at a time, chosen by you: it shows the\n"
+    "  text so far and the N most likely next units, numbered, each with its probability (at temperature 1;\n"
+    "  a space is shown as ␣ and a line break as ⏎, as `tokenize` shows them). Type a number and that unit is\n"
+    "  added, and the list for the next one follows; 0, the input's end (Ctrl-D) or Ctrl-C ends it and prints\n"
+    "  the whole text. An empty line asks again; a number that is not in the list is refused and asked again.\n"
+    "  The numbers come from the terminal, or one a line from standard input:\n"
+    "      printf '1\\n3\\n0\\n' | neuromz -m story.nmz generate Once --top 5\n"
+    "  The text is kept as the model's units: TEXT is cut once, as `tokenize` cuts it, and each chosen unit is\n"
+    "  added (never cut again); with no TEXT it begins where generate begins, after the model's end of a text.\n"
+    "  Nothing is drawn, so --temperature, --top-k, --top-p, --length, --stop, --end, --seed, --count and the\n"
+    "  other options of a drawn text are refused with --top; --escape prints the text on one line. --json:\n"
+    "  one step when it ends (top, prime, text, ids, chosen, next). On a server each choice goes to the server\n"
+    "  and its list comes back (capability predict-ids: an older server cannot, and the program says so).";
 
 /* `help new TYPE`: a type's layers and options, then the options of every type */
 static const struct {
@@ -1921,7 +1940,15 @@ static const char k_options_help[] =
 void nmzci_print_help(const char *topic, const char *sub) {
     size_t i;
     const char *group = "";
-    if (sub) { /* help new TYPE: the only command with pages of its own */
+    if (sub && topic && !strcmp(topic, "generate") && (!strcmp(sub, "top") || !strcmp(sub, "--top"))) {
+        nmzci_printf("usage: %s\n%s\n", k_generate_top_usage, k_generate_top_help); /* (round 6b) */
+        nmzci_json_str("command", topic);
+        nmzci_json_str("type", "top");
+        nmzci_json_str("usage", k_generate_top_usage);
+        nmzci_json_str("details", k_generate_top_help);
+        return;
+    }
+    if (sub) { /* help new TYPE: the command with pages of its own (and help generate top) */
         for (i = 0; topic && !strcmp(topic, "new") && i < sizeof k_new_help / sizeof k_new_help[0]; i++)
             if (!strcmp(k_new_help[i].name, sub)) {
                 nmzci_printf("usage: %s\n%s\n%s", k_new_help[i].usage, k_new_help[i].help, k_new_options_help);
@@ -1984,7 +2011,7 @@ void nmzci_print_help(const char *topic, const char *sub) {
 
 static int cmd_help(nmzci_state *st, int argc, char **argv) {
     (void)st;
-    if (argc > 3) return fail("usage: help [COMMAND]  |  help new TYPE%s", NULL);
+    if (argc > 3) return fail("usage: help [COMMAND]  |  help new TYPE  |  help generate top%s", NULL);
     CX->help_failed = 0;
     nmzci_print_help(argc >= 2 ? argv[1] : NULL, argc == 3 ? argv[2] : NULL);
     return CX->help_failed;

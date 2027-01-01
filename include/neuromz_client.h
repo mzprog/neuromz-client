@@ -102,6 +102,10 @@ typedef struct nmzc_progress {
 #define NMZC_STOP_REPEATS 3  /* importance: it ends with the repeats it finished (asking again does no more) */
 #define NMZC_STOP_DETACH 4   /* following a server's job: the job goes on there; `message` says how to follow it
                               * again, and the command returns 130 */
+#define NMZC_STOP_CHOICE 5   /* (since 2.0.0's round 6b) the command waits for the user's choice (generate TEXT --top N
+                              * reads a number with read_line): a stop ends the choosing with the text built so far. A
+                              * terminal's program lets Ctrl-C break off the wait for the line (read_line returns NULL,
+                              * or a line, which is not used) */
 
 typedef struct nmzc_event {
     int kind; /* NMZC_EVENT_* */
@@ -389,6 +393,55 @@ NMZC_API int nmzc_plan(nmzc_ctx *ctx, const char *project, const char *model, co
                        struct nmzp_val **jobs);
 /* Waiting jobs (their maps, as jobs.list gives them) into the order in which they start, as `jobs queue` shows them. */
 NMZC_API void nmzc_queue_order(const struct nmzp_val **jobs, size_t n);
+
+/* ------------------------------------------------------------ a text built one unit at a time
+ *
+ * (Since 2.0.0's round 6b) What `generate TEXT --top N` does, a call per choice: a program shows the text so far and the
+ * N most likely next units of a text model (characters or tokens) with their probabilities, and the user picks one.
+ * On this computer (the session's model, on its device) or on a server (its model, by models.predict with the ids:
+ * capability predict-ids; an older server is refused in a sentence that says so). The text is kept as unit ids: the
+ * prime is cut once, as `tokenize` cuts it, then each chosen id is appended (never cut again from the text). An empty
+ * prime begins with the model's end of a text, as generate begins (not part of the text).
+ *
+ * The calls that ask the model (start, choose, top) return 0, or 1 when they are refused or fail: nmzc_failure_get says
+ * why, as the command says it (a server's own words in server_message, as it wrote them), and the text and the list
+ * are as they were. They take the context's lock as a command does; the getters read the object's own memory, valid
+ * until its next start, choose, top or end. One thread uses an object at a time; end it before nmzc_destroy. */
+typedef struct nmzc_unit {
+    int id;                     /* its id in the model's vocabulary or tokenizer */
+    const char *label;          /* as `tokenize` shows it (UTF-8): a space ␣, a line break ⏎, \xNN a byte that is no
+                                 * whole character */
+    const unsigned char *bytes; /* the bytes it adds to the text (a token's, a character's UTF-8) */
+    size_t n_bytes;
+    double p; /* its probability after the text, at temperature 1 (0..1) */
+} nmzc_unit;
+typedef struct nmzc_steps nmzc_steps;
+/* A text begun with prime (UTF-8; NULL or "": none) on the session's model; top: the candidates in each list (1 or more;
+ * no bound but the vocabulary, which may give fewer). *out: the object (NULL when it failed) */
+NMZC_API int nmzc_steps_start(nmzc_ctx *ctx, const char *prime, int64_t top, nmzc_steps **out);
+/* the candidate `id` of the list added to the text; the list for the next unit made. A unit that is not in the list is
+ * refused */
+NMZC_API int nmzc_steps_choose(nmzc_steps *s, int id);
+/* the list made again with another number of candidates (the text as it is) */
+NMZC_API int nmzc_steps_top(nmzc_steps *s, int64_t top);
+/* the text so far: the prime and the chosen units' bytes, NUL-terminated (*n its bytes; a byte-level token may end it
+ * inside a character) */
+NMZC_API const char *nmzc_steps_text(const nmzc_steps *s, size_t *n);
+/* the list for the next unit, the likeliest first (equal ones: the smaller id first) */
+NMZC_API const nmzc_unit *nmzc_steps_candidates(const nmzc_steps *s, size_t *n);
+/* the text's unit ids: the prime's, then the chosen ones */
+NMZC_API const int *nmzc_steps_ids(const nmzc_steps *s, size_t *n);
+/* the units chosen so far */
+NMZC_API int64_t nmzc_steps_count(const nmzc_steps *s);
+/* 1 once a choose or top was refused because the model changed since the start (on either side: loaded again,
+ * trained, its vocabulary edited, here or on the server); every later call is refused the same way (begin again:
+ * nmzc_steps_end, nmzc_steps_start). 0 otherwise: a refusal or failure then (a timeout, say) leaves the text as it
+ * was, to try again (round 6b) */
+NMZC_API int nmzc_steps_is_stale(const nmzc_steps *s);
+/* 1: the model reads tokens (BPE), 0: characters */
+NMZC_API int nmzc_steps_tokens(const nmzc_steps *s);
+/* the end: freed (NULL: nothing) */
+NMZC_API void nmzc_steps_end(nmzc_steps *s);
 
 /* ------------------------------------------------------------ the client configuration */
 

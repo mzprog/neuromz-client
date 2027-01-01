@@ -88,7 +88,10 @@ wrong, 130 stopped while following a server's job (the job goes on).
 What a stop does (`stop`): `NMZC_STOP_TRAIN` training ends after its mini-batch with the model as it
 is; `NMZC_STOP_GENERATE` a generation ends with what it made; `NMZC_STOP_REPEATS` importance ends
 with the groups it finished; `NMZC_STOP_DETACH` following a server's job ends (the command writes
-`message` and returns 130), the job goes on there. A stop asked before stoppable work begins is
+`message` and returns 130), the job goes on there; `NMZC_STOP_CHOICE` (round 6b) the command waits for the
+user's choice (`generate TEXT --top N` reads a number with `read_line`): a stop ends the choosing with the text
+built so far. A terminal's program lets Ctrl-C break off that read (the CLI: its SIGINT handler without
+`SA_RESTART`, so `read_line` returns; what it read is not used). A stop asked before stoppable work begins is
 forgotten when it begins.
 
 `nmzc_progress`: `what` (`NMZC_PROGRESS_LINE` where the run is, `NMZC_PROGRESS_TEXT` a line of text,
@@ -141,6 +144,35 @@ what went wrong in `nmzc_failure_get`, as a command says it, and writes nothing.
 | `nmzc_queue_order(jobs, n)` | jobs in the queue's order, as `jobs queue` sorts them (an `order` that is NaN counts as 0) |
 | `nmzc_preset_list`, `nmzc_preset_args`, `nmzc_preset_save`, `nmzc_preset_delete`, `nmzc_preset_restore`, `nmzc_shipped_preset` | the presets, as the `preset` command keeps them (the shipped ones written first); `nmzc_preset_args`'s -1 (no such preset, not a preset name) is in `nmzc_failure_get` since round 5c. Round 5d: a preset's `name` and `summary` are whole and malloc'd (`nmzc_preset_list_free`), `nmzc_preset_args` gives the summary as `char **` (malloc'd), and a preset's name is of any length (it was at most 64 characters) |
 | `nmzc_devices_get(ctx, &d)` | what `show device --full` tells, with the context's own settings (its texts whole and the library's, readable to the program's end, since 2.3.0) |
+
+### A text built one unit at a time (round 6b)
+
+What `generate TEXT --top N` does, a call per choice, for a program that shows the list itself (NeuroMZ Lab's
+list to click): the N most likely next units of a text model (characters or BPE tokens), here on the session's
+model and device (the library's `nmz_net_next_units`) or on a server (`models.predict` with the ids, capability
+`predict-ids`; an older server is refused, saying so). The text is kept as unit ids: the prime is cut once, as
+`tokenize` cuts it, and each chosen id is appended. An empty prime begins after the model's end of a text, as
+`generate` begins (that unit is not part of the text).
+
+| | |
+|---|---|
+| `nmzc_steps_start(ctx, prime, top, &s)` | begin with `prime` (NULL or "": none) and `top` candidates a list (1 or more; no bound but the vocabulary); `*s` the object |
+| `nmzc_steps_choose(s, id)` | the candidate `id` added; the next list made. An id that is not in the list is refused |
+| `nmzc_steps_top(s, top)` | the list made again with another count (the text as it is) |
+| `nmzc_steps_text(s, &n)` | the text so far: the prime and the chosen units' bytes (NUL-terminated; `n` bytes; a byte-level token may end it inside a character) |
+| `nmzc_steps_candidates(s, &n)` | the list, the likeliest first: `nmzc_unit` `id`, `label` (as `tokenize` shows it: `␣` a space, `⏎` a line break, `\xNN`), `bytes` and `n_bytes` (what it adds to the text), `p` (0..1, at temperature 1) |
+| `nmzc_steps_ids(s, &n)`, `nmzc_steps_count(s)`, `nmzc_steps_tokens(s)` | the text's ids (the prime's, then the chosen), the units chosen, 1 for tokens (0 characters) |
+| `nmzc_steps_is_stale(s)` | 1 once a `choose` or `top` was refused because the model changed since `start` (either side); every later call is refused so: begin again. 0 otherwise: a failure then (a timeout) can be tried again |
+| `nmzc_steps_end(s)` | freed (before `nmzc_destroy`) |
+
+`start`, `choose` and `top` return 0, or 1 when refused or failed: `nmzc_failure_get` says why as the command
+says it (a server's own words in `server_message`), and the text and the list stay as they were. They take the
+context's lock as a command does; the getters read the object's memory, good until its next `start`, `choose`,
+`top` or `end`. One thread uses an object at a time. A change of the model since `start`, on either side (here
+`load`, `new`, `clear`, `vocab remove`; on a server `load NAME`, also of the same name, `new`, `train`, `vocab
+remove`, a rename or a delete through this context, another server or profile), is refused on the next `choose`
+or `top`: "the session's model is no longer the one this text began with: begin it again". On a server nothing
+is downloaded (an empty prime: the server begins after the model's end of a text, as here).
 
 The commands that read a server's list (`projects list`, `jobs queue`, `status`, `jobs wait`, `batch list`,
 `show progress-status`, `user list`) read every page it sends, with no cap.

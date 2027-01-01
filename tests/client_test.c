@@ -106,6 +106,8 @@ typedef struct tc {
     int connects;
     char connect_host[256];
     int connect_port;
+    int stop_on_read;       /* (round 6b) read_line asks the context to stop at its Nth call, and gives no line (a
+                             * terminal's Ctrl-C while generate --top waits for a number) */
     int confirm_answer;     /* the confirm callback's answer: 1 yes, 0 no, -1 no one to ask (the default) */
     int confirms;           /* how often it was asked, and the last question */
     char confirm_q[160];
@@ -202,6 +204,10 @@ static char *on_read_line(void *user) {
     tc *t = user;
     const char *l = t->lines ? t->lines[t->next_line] : NULL;
     char *d;
+    if (t->stop_on_read && t->next_line + 1 >= t->stop_on_read) {
+        nmzc_request_stop(t->ctx);
+        return NULL;
+    }
     if (!l) return NULL;
     t->next_line++;
     if ((d = malloc(strlen(l) + 1)) != NULL) strcpy(d, l);
@@ -3503,6 +3509,201 @@ static void first_merged(const char *out, char *dst, size_t n) {
     }
 }
 
+/* ------------------------------------------------------------ round 6b: a text built one unit at a time
+ *
+ * generate TEXT --top N: the list, a number a line (read_line), a wrong one asked again, 0, the input's end and a
+ * stop (Ctrl-C) end it with the text; the options of a drawn text refused; --json's shape; and nmzc_steps_* (Lab's
+ * calls): the same list as predict TEXT --top, a choice, another count, the refusals. Here on a BPE and a character
+ * model, and on a server (this build's: the same list as the downloaded model gives here; round 4a's: refused). */
+
+static int json_ids(const char *res, const char *key, int *ids, int max) { /* the "id"s of an array of objects */
+    char pat[64];
+    const char *p, *end;
+    int n = 0;
+    snprintf(pat, sizeof pat, "\"%s\": [", key);
+    if (!(p = strstr(res, pat))) return -1;
+    p += strlen(pat);
+    end = strstr(p, "]");
+    while (n < max && (p = strstr(p, "\"id\": ")) != NULL && (!end || p < end)) {
+        ids[n++] = atoi(p + 6);
+        p += 6;
+    }
+    return n;
+}
+
+static void steps_checks(tc *t, const char *what, const char *prime, int tokens) {
+    static const char *const lines1[] = {"1", "x", "", "99", "2", "0", NULL};
+    static const char *const lines_eof[] = {"1", NULL};
+    static const char *const lines0[] = {"0", NULL};
+    nmzc_steps *s = NULL;
+    const nmzc_unit *c;
+    size_t n = 0, tl = 0, k, ni = 0;
+    const char *text;
+    int pid[8], np = 0, ok = 1;
+    nmzc_failure f;
+    t->lines = lines1;
+    t->next_line = 0;
+    memset(t->stoppable_on, 0, sizeof t->stoppable_on);
+    memset(t->stoppable_off, 0, sizeof t->stoppable_off);
+    CHECK(t, run(t, "generate \"%s\" --top 3", prime) == 0 && has(&t->out, "The text so far: ") &&
+                  has(&t->out, "Next (1-3, or 0 to end): ") && has(&t->out, "     1. ") &&
+                  has(&t->out, tokens ? "(2 tokens chosen)" : "(2 characters chosen)"),
+          "%s: generate --top 3, two chosen, then 0 (%s%s)", what, buf_s(&t->out), buf_s(&t->err));
+    CHECK(t, has(&t->err, "'x' is not one of the numbers: type 1 to 3") && has(&t->err, "'99' is not one") &&
+                  strstr(tres(t->ctx), "\"notes\": [\"'x' is not one"),
+          "%s: a wrong number refused in a sentence and asked again (%s)", what, buf_s(&t->err));
+    CHECK(t, t->next_line == 6, "%s: every line read, the empty one asked again (%d)", what, t->next_line);
+    CHECK(t, strstr(tres(t->ctx), "\"top\": 3") && strstr(tres(t->ctx), "\"chosen\": [{\"choice\": 1, \"id\": ") &&
+                  strstr(tres(t->ctx), "{\"choice\": 2, \"id\": ") && strstr(tres(t->ctx), "\"next\": [{\"id\": ") &&
+                  strstr(tres(t->ctx), "\"bytes\": \"") && strstr(tres(t->ctx), "\"ids\": [") &&
+                  strstr(tres(t->ctx), tokens ? "\"units\": \"tokens\"" : "\"units\": \"characters\"") &&
+                  !strstr(tres(t->ctx), "\"interrupted\""),
+          "%s: --json's top, chosen, next, ids, units (%s)", what, tres(t->ctx));
+    CHECK(t, t->stoppable_on[NMZC_STOP_CHOICE] == 1 && t->stoppable_off[NMZC_STOP_CHOICE] == 1,
+          "%s: the choosing is stoppable (NMZC_STOP_CHOICE)", what);
+    t->lines = lines_eof;
+    t->next_line = 0;
+    CHECK(t, run(t, "generate \"%s\" --top 2", prime) == 0 && has(&t->out, tokens ? "(1 token chosen)" : "(1 character chosen)"),
+          "%s: the input's end ends it with the text (%s)", what, buf_s(&t->out));
+    t->lines = lines0;
+    t->next_line = 0;
+    CHECK(t, run(t, "generate \"%s\" --top 2", prime) == 0 && has(&t->out, tokens ? "(0 tokens chosen):\n" : "(0 characters chosen):\n") &&
+                  has(&t->out, prime),
+          "%s: 0 at once: the prime alone (%s)", what, buf_s(&t->out));
+    t->lines = lines1;
+    t->next_line = 0;
+    t->stop_on_read = 2; /* (Ctrl-C at the second question) */
+    CHECK(t, run(t, "generate \"%s\" --top 3", prime) == 0 && has(&t->out, "Stopped (Ctrl-C)") &&
+                  has(&t->out, tokens ? "(1 token chosen)" : "(1 character chosen)") &&
+                  strstr(tres(t->ctx), "\"interrupted\": true"),
+          "%s: a stop ends it with the text so far (%s)", what, buf_s(&t->out));
+    t->stop_on_read = 0;
+    CHECK(t, run(t, "generate \"%s\" --top 3 --temperature 2", prime) == 1 && has(&t->err, "--temperature does not apply with --top"),
+          "%s: --temperature refused with --top (%s)", what, buf_s(&t->err));
+    CHECK(t, run(t, "generate \"%s\" --top 3 --length 5", prime) == 1 && has(&t->err, "--length does not apply with --top") &&
+                  run(t, "generate \"%s\" --top 3 --seed 1", prime) == 1 && run(t, "generate \"%s\" --top-k 2 --top 3", prime) == 1 &&
+                  run(t, "generate \"%s\" --top 3 --stop x", prime) == 1,
+          "%s: --length, --seed, --top-k, --stop refused with --top", what);
+    CHECK(t, run(t, "generate \"%s\" --top 0", prime) == 1 && has(&t->err, "--top takes any whole number") &&
+                  run(t, "generate \"%s\" --top x", prime) == 1 && run(t, "generate \"%s\" --top", prime) == 1,
+          "%s: --top 0, x and none refused", what);
+    /* the calls for a program: the list predict TEXT --top gives */
+    CHECK(t, run(t, "predict %s --top 4", prime) == 0 && (np = json_ids(tres(t->ctx), "next", pid, 8)) == 4,
+          "%s: predict TEXT --top 4 (%s)", what, tres(t->ctx));
+    CHECK(t, nmzc_steps_start(t->ctx, prime, 4, &s) == 0 && s, "%s: nmzc_steps_start", what);
+    if (!s) return;
+    c = nmzc_steps_candidates(s, &n);
+    for (k = 0; k < n; k++) {
+        ok &= c[k].label && c[k].label[0] && c[k].n_bytes > 0 && c[k].p >= 0 && c[k].p <= 1 && (k == 0 || c[k].p <= c[k - 1].p);
+        ok &= np == 4 && c[k].id == pid[k];
+    }
+    CHECK(t, n == 4 && ok, "%s: four candidates, labels, bytes, the likeliest first, predict's list (%zu)", what, n);
+    text = nmzc_steps_text(s, &tl);
+    CHECK(t, tl == strlen(prime) && !strcmp(text, prime) && nmzc_steps_count(s) == 0 && nmzc_steps_tokens(s) == tokens,
+          "%s: the text so far is the prime (%s)", what, text);
+    {
+        nmzc_unit u = c[1];
+        unsigned char b[64];
+        size_t bn = u.n_bytes < sizeof b ? u.n_bytes : sizeof b;
+        int id = u.id;
+        memcpy(b, u.bytes, bn);
+        CHECK(t, nmzc_steps_choose(s, id) == 0 && nmzc_steps_count(s) == 1, "%s: the second candidate chosen", what);
+        text = nmzc_steps_text(s, &tl);
+        CHECK(t, tl == strlen(prime) + bn && !memcmp(text + strlen(prime), b, bn), "%s: its bytes added to the text", what);
+        nmzc_steps_ids(s, &ni);
+        CHECK(t, ni >= 2 && nmzc_steps_ids(s, &ni)[ni - 1] == id, "%s: its id last of the text's (%zu)", what, ni);
+    }
+    CHECK(t, nmzc_steps_choose(s, -5) == 1, "%s: an id that is not a candidate: refused", what);
+    tfail(t->ctx, &f);
+    CHECK(t, f.failed && strstr(f.message, "is not one of the candidates") && nmzc_steps_count(s) == 1,
+          "%s: ... said, nothing changed (%s)", what, f.message);
+    CHECK(t, nmzc_steps_top(s, 2) == 0 && (nmzc_steps_candidates(s, &n), n == 2), "%s: another count: 2 (%zu)", what, n);
+    CHECK(t, nmzc_steps_top(s, 0) == 1 && (nmzc_steps_candidates(s, &n), n == 2), "%s: a count of 0 refused", what);
+    CHECK(t, nmzc_steps_top(s, 1000000) == 0 && (nmzc_steps_candidates(s, &n), n > 2 && n < 1000000),
+          "%s: a count past the vocabulary: all of it (%zu)", what, n);
+    nmzc_steps_end(s);
+    nmzc_steps_end(NULL);
+}
+
+static void test_steps_local(void) {
+    static const char *const lines[] = {"1", "0", NULL};
+    tc t;
+    char dir[1100], text[1200], names[1200];
+    nmzc_steps *s = NULL;
+    snprintf(dir, sizeof dir, "%s/steps", g_dir);
+    mkdir(dir, 0700);
+    path_in(text, sizeof text, dir, "words.txt");
+    path_in(names, sizeof names, dir, "names.txt");
+    write_words(text, 6000);
+    write_file(names, "anna\nbob\ncarl\ndave\nemma\nfrank\n");
+    tc_init(&t, "steps, local", dir, 0);
+    CHECK(&t, run(&t, "generate the --top 3") == 1 && has(&t.err, "no model"), "no model: refused (%s)", buf_s(&t.err));
+    CHECK(&t, nmzc_steps_start(t.ctx, "the", 3, &s) == 1 && !s && nmzc_steps_is_stale(NULL) == 0,
+          "no model: nmzc_steps_start refused");
+    CHECK(&t, run(&t, "new text 32 16:embed 16 320:out --vocab %s --bpe 320 --seed 1", text) == 0, "a BPE model (%s)",
+          buf_s(&t.err));
+    steps_checks(&t, "BPE", "the quick", 1);
+    { /* (round 6b) the byte token 0x00: the text holds it whole, and --json writes it as \u0000 */
+        nmzc_steps *z = NULL;
+        const nmzc_unit *c = NULL;
+        size_t n = 0, k, len = 0;
+        long zi = -1;
+        char num[32];
+        const char *zl[3];
+        CHECK(&t, nmzc_steps_start(t.ctx, "the", 1000000000000LL, &z) == 0 && (c = nmzc_steps_candidates(z, &n)) && n == 320,
+              "--top past the vocabulary: every unit listed (%zu)", n);
+        for (k = 0; c && k < n; k++)
+            if (c[k].n_bytes == 1 && c[k].bytes[0] == 0) zi = (long)k;
+        CHECK(&t, zi >= 0 && nmzc_steps_choose(z, c[zi].id) == 0 && memcmp(nmzc_steps_text(z, &len), "the\0", 4) == 0 &&
+                      len == 4,
+              "the byte 0x00 chosen: the text holds it (%zu bytes)", len);
+        nmzc_steps_end(z);
+        snprintf(num, sizeof num, "%ld", zi + 1);
+        zl[0] = num;
+        zl[1] = "0";
+        zl[2] = NULL;
+        t.lines = zl;
+        t.next_line = 0;
+        CHECK(&t, run(&t, "generate the --top 1000000000000") == 0 && strstr(tres(t.ctx), "\"text\": \"the\\u0000\"") &&
+                      strstr(tres(t.ctx), "\"top\": 1000000000000"),
+              "... and the step's text has it as \\u0000 (%s)", tres(t.ctx));
+        t.lines = NULL;
+        CHECK(&t, run(&t, "predict the --top 3000000000") == 0 && strstr(tres(t.ctx), "\"top\": 3000000000"),
+              "predict --top past 2^31: the JSON's top as asked");
+    }
+    CHECK(&t, run(&t, "new text 32 16:embed 16 14:out --vocab %s --seed 1", names) == 0, "a character model (%s)", buf_s(&t.err));
+    steps_checks(&t, "characters", "an", 0);
+    CHECK(&t, run(&t, "generate zq --top 3") == 1 && has(&t.err, "not in the model's vocabulary"),
+          "a character the model lacks: the library's sentence (%s)", buf_s(&t.err));
+    t.lines = lines;
+    t.next_line = 0;
+    CHECK(&t, run(&t, "generate --top 2") == 0 && strstr(tres(t.ctx), "\"prime\": \"\"") &&
+                  strstr(tres(t.ctx), "\"chosen\": [{\"choice\": 1"),
+          "no text: it begins after the end of a text (%s)", tres(t.ctx));
+    CHECK(&t, nmzc_steps_start(t.ctx, NULL, 2, &s) == 0 && nmzc_steps_text(s, NULL)[0] == '\0' &&
+                  (nmzc_steps_ids(s, NULL), 1),
+          "nmzc_steps_start with no prime");
+    {
+        size_t ni = 9;
+        nmzc_steps_ids(s, &ni);
+        CHECK(&t, ni == 0, "... the text has no ids yet (%zu)", ni);
+    }
+    CHECK(&t, s && !nmzc_steps_is_stale(s), "not stale while the model is the one it began with");
+    CHECK(&t, s && run(&t, "new 2 4 1 --seed 1") == 0 && nmzc_steps_choose(s, nmzc_steps_candidates(s, NULL)[0].id) == 1,
+          "the session's model changed: the next choice refused");
+    CHECK(&t, nmzc_steps_is_stale(s) == 1 && nmzc_steps_top(s, 3) == 1 && nmzc_steps_is_stale(s) == 1,
+          "... stale (nmzc_steps_is_stale), and every later call refused");
+    {
+        nmzc_failure f;
+        tfail(t.ctx, &f);
+        CHECK(&t, strstr(f.message, "no longer the one this text began with") != NULL, "... saying so (%s)", f.message);
+    }
+    nmzc_steps_end(s);
+    CHECK(&t, run(&t, "generate --top 3") == 1 && has(&t.err, "needs a text model"), "a model of numbers: refused (%s)",
+          buf_s(&t.err));
+    tc_free(&t);
+}
+
 static void test_round6a_server(void) {
     server s;
     tc t;
@@ -3560,8 +3761,19 @@ static void test_round6a_server(void) {
         CHECK(&t, run(&t, "new text 32 16:embed 16 320:out --vocab %s --bpe 320 --required %s --name r6-req", text, req) == 1 &&
                       has(&t.err, "no capability vocab-review"),
               "new --required FILE: refused, named (%s)", buf_s(&t.err));
-        CHECK(&t, run(&t, "predict the --top 12") == 0 && has(&t.out, "gives the 10 most likely only"),
-              "predict TEXT --top 12: the server's ten, said (%s)", buf_s(&t.out));
+        CHECK(&t, run(&t, "predict the --top 12") == 0 && has(&t.err, "gives the 10 most likely only"),
+              "predict TEXT --top 12: the server's ten, said (%s)", buf_s(&t.err));
+        CHECK(&t, strstr(tres(t.ctx), "\"notes\": [\"") && strstr(tres(t.ctx), "gives the 10 most likely only"),
+              "... and the note in the step's notes (--json) (%s)", tres(t.ctx));
+        CHECK(&t, run(&t, "generate the --top 3") == 1 && has(&t.err, "no capability predict-ids"),
+              "generate --top: refused, the server named older (%s)", buf_s(&t.err));
+        {
+            nmzc_steps *st6 = NULL;
+            nmzc_failure f6;
+            CHECK(&t, nmzc_steps_start(t.ctx, "the", 3, &st6) == 1 && !st6, "nmzc_steps_start: refused");
+            tfail(t.ctx, &f6);
+            CHECK(&t, strstr(f6.message, "predict-ids") != NULL, "... saying why (%s)", f6.message);
+        }
         CHECK(&t, run(&t, "batch pause r6-bpe") == 1 && has(&t.err, "no capability batch-pause"), "batch pause: refused");
         CHECK(&t, run(&t, "load r6-bpe") == 0 && run(&t, "test %s --confusion-max 5", text) == 1 &&
                       has(&t.err, "no capability count-options"),
@@ -3572,6 +3784,125 @@ static void test_round6a_server(void) {
               "tokenize on the server (%s)", buf_s(&t.out));
         CHECK(&t, run(&t, "predict the --top 3") == 0 && has(&t.out, "The 3 most likely next tokens"),
               "predict TEXT --top 3 on the server (%s)", buf_s(&t.out));
+        { /* (round 6b) generate --top on the server: its list is the one this computer gives for the same model */
+            static const char *const lines[] = {"1", "2", "0", NULL};
+            char saved[1200], here[1200];
+            nmzc_steps *rs = NULL, *ls = NULL;
+            tc u;
+            int pid[8], np = 0;
+            t.lines = lines;
+            t.next_line = 0;
+            CHECK(&t, run(&t, "generate \"the quick\" --top 3") == 0 && has(&t.out, "Next (1-3, or 0 to end): ") &&
+                          has(&t.out, "(2 tokens chosen)") && strstr(tres(t.ctx), "\"chosen\": [{\"choice\": 1"),
+                  "generate --top on the server (%s%s)", buf_s(&t.out), buf_s(&t.err));
+            CHECK(&t, run(&t, "predict the quick --top 3") == 0 && (np = json_ids(tres(t.ctx), "next", pid, 8)) == 3,
+                  "predict TEXT --top 3 there (%s)", tres(t.ctx));
+            CHECK(&t, nmzc_steps_start(t.ctx, "the quick", 3, &rs) == 0 && rs, "nmzc_steps_start on the server");
+            path_in(saved, sizeof saved, dir, "r6-bpe.nmz");
+            CHECK(&t, run(&t, "save %s", saved) == 0, "the model downloaded (%s)", buf_s(&t.err));
+            path_in(here, sizeof here, dir, "here"); /* (a context of its own: no client.conf, this computer) */
+            mkdir(here, 0700);
+            tc_init(&u, "steps, the server's model here", here, 0);
+            CHECK(&u, run(&u, "load %s", saved) == 0 && nmzc_steps_start(u.ctx, "the quick", 3, &ls) == 0 && ls,
+                  "the same model here (%s)", buf_s(&u.err));
+            if (rs && ls) {
+                size_t nr = 0, nl = 0, k;
+                const nmzc_unit *cr = nmzc_steps_candidates(rs, &nr), *cl = nmzc_steps_candidates(ls, &nl);
+                int same = nr == 3 && nl == 3;
+                for (k = 0; same && k < nr; k++)
+                    same = cr[k].id == cl[k].id && cr[k].id == pid[k] && fabs(cr[k].p - cl[k].p) < 1e-6 &&
+                           cr[k].n_bytes == cl[k].n_bytes && !memcmp(cr[k].bytes, cl[k].bytes, cr[k].n_bytes) &&
+                           !strcmp(cr[k].label, cl[k].label);
+                CHECK(&t, same, "the server's list is this computer's: ids, p, bytes, labels");
+                CHECK(&t, nmzc_steps_choose(rs, cr[2].id) == 0 && nmzc_steps_choose(ls, cl[2].id) == 0, "the third chosen on both");
+                cr = nmzc_steps_candidates(rs, &nr);
+                cl = nmzc_steps_candidates(ls, &nl);
+                same = nr == nl && nr == 3 && !strcmp(nmzc_steps_text(rs, NULL), nmzc_steps_text(ls, NULL));
+                for (k = 0; same && k < nr; k++) same = cr[k].id == cl[k].id && fabs(cr[k].p - cl[k].p) < 1e-6;
+                CHECK(&t, same, "... and the next lists are the same (%s)", nmzc_steps_text(rs, NULL));
+                CHECK(&t, nmzc_steps_choose(rs, -1) == 1 && !nmzc_steps_is_stale(rs),
+                      "an id that is not a candidate: refused there too (not stale: try again)");
+            }
+            { /* no text: the server begins after the model's end of a text, as here (nothing downloaded) */
+                nmzc_steps *re = NULL, *le = NULL;
+                size_t nr = 0, nl = 0, ni = 9, k;
+                const nmzc_unit *cr, *cl;
+                int same;
+                CHECK(&t, nmzc_steps_start(t.ctx, NULL, 3, &re) == 0 && re && nmzc_steps_start(u.ctx, NULL, 3, &le) == 0 && le,
+                      "no text: begun there and here");
+                if (re && le) {
+                    cr = nmzc_steps_candidates(re, &nr);
+                    cl = nmzc_steps_candidates(le, &nl);
+                    same = nr == 3 && nl == 3 && nmzc_steps_text(re, NULL)[0] == '\0';
+                    for (k = 0; same && k < nr; k++) same = cr[k].id == cl[k].id && fabs(cr[k].p - cl[k].p) < 1e-6;
+                    nmzc_steps_ids(re, &ni);
+                    CHECK(&t, same && ni == 0, "... the same list, the text empty, no ids of its own (%zu)", ni);
+                }
+                nmzc_steps_end(re);
+                nmzc_steps_end(le);
+            }
+            { /* the byte 0x00 chosen on the server: the text holds it whole */
+                nmzc_steps *z = NULL;
+                const nmzc_unit *c = NULL;
+                size_t n = 0, k, len = 0;
+                long zi = -1;
+                CHECK(&t, nmzc_steps_start(t.ctx, "the", 1000000000000LL, &z) == 0 && (c = nmzc_steps_candidates(z, &n)) &&
+                              n == 320,
+                      "--top past the vocabulary on the server: every unit (%zu)", n);
+                for (k = 0; c && k < n; k++)
+                    if (c[k].n_bytes == 1 && c[k].bytes[0] == 0) zi = (long)k;
+                CHECK(&t, zi >= 0 && nmzc_steps_choose(z, c[zi].id) == 0 &&
+                              memcmp(nmzc_steps_text(z, &len), "the\0", 4) == 0 && len == 4,
+                      "the byte 0x00 chosen there: the text holds it (%zu bytes)", len);
+                nmzc_steps_end(z);
+            }
+            if (rs) { /* the session's model loaded again (or another one): the text begun before is not continued */
+                nmzc_failure f;
+                const nmzc_unit *c = nmzc_steps_candidates(rs, NULL);
+                CHECK(&t, run(&t, "load r6-bpe") == 0 && nmzc_steps_choose(rs, c[0].id) == 1, "after load: refused");
+                tfail(t.ctx, &f);
+                CHECK(&t, strstr(f.message, "no longer the one this text began with") != NULL, "... saying so (%s)", f.message);
+                CHECK(&t, nmzc_steps_top(rs, 5) == 1 && nmzc_steps_is_stale(rs) == 1, "... nmzc_steps_top too; stale");
+            }
+            { /* the model changed on the server by someone else (another session trains it: a new revision): the
+               * next choice refused, as a change here is */
+                nmzc_steps *rv = NULL;
+                tc w;
+                char wdir[1200];
+                snprintf(wdir, sizeof wdir, "%s/other", dir);
+                mkdir(wdir, 0700);
+                tc_init(&w, "steps, another session on the server", wdir, 0);
+                snprintf(conf, sizeof conf, "default = srv\n[srv]\nhost = 127.0.0.1:%d\ntoken = %s\nsave = server\ncompress = no\n",
+                         s.port, tok);
+                write_file(w.conf, conf);
+                chmod(w.conf, 0600);
+                {
+                    char *argv[] = {"client_test", NULL};
+                    int shell = 0;
+                    CHECK(&w, nmzc_start(w.ctx, 1, argv, &shell) == 0, "another session on the server");
+                }
+                CHECK(&t, run(&t, "new text 32 16:embed 16 320:out --vocab %s --bpe 320 --seed 2 --name r6-rev", text) == 0 &&
+                              nmzc_steps_start(t.ctx, "the", 3, &rv) == 0 && rv,
+                      "a text begun there, on a model of its own (%s)", buf_s(&t.err));
+                CHECK(&w, run(&w, "load r6-rev") == 0 && run(&w, "train %s --epochs 1 --limit 40", text) == 0,
+                      "another session trains the model (%s)", buf_s(&w.err));
+                if (rv) {
+                    nmzc_failure f;
+                    CHECK(&t, !nmzc_steps_is_stale(rv) && nmzc_steps_choose(rv, nmzc_steps_candidates(rv, NULL)[0].id) == 1 &&
+                                  nmzc_steps_is_stale(rv) == 1,
+                          "the model changed on the server: the next choice refused, stale");
+                    tfail(t.ctx, &f);
+                    CHECK(&t, strstr(f.message, "no longer the one this text began with") != NULL, "... saying so (%s)",
+                          f.message);
+                }
+                nmzc_steps_end(rv);
+                tc_free(&w);
+                CHECK(&t, run(&t, "load r6-bpe") == 0, "the session's model again (%s)", buf_s(&t.err));
+            }
+            nmzc_steps_end(rs);
+            nmzc_steps_end(ls);
+            tc_free(&u);
+        }
         CHECK(&t, run(&t, "show vocab --full") == 0 && has(&t.out, "Vocabulary of r6-bpe: 320 tokens") &&
                       strstr(tres(t.ctx), "\"editable\": true"),
               "show vocab --full on the server (%s)", buf_s(&t.out));
@@ -3781,6 +4112,7 @@ int main(int argc, char **argv) {
     TEST(test_sizes_local);
     TEST(test_wide_layouts);
     TEST(test_vocab_local); /* (round 6a) */
+    TEST(test_steps_local); /* (round 6b) */
     if (g_server) {
         TEST(test_round6a_server); /* (round 6a: this server's, or round 4a's refusals) */
         TEST(test_sizes_server); /* (with --server PATH of round 4a's server: the refusals; of this one: read whole) */

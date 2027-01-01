@@ -287,7 +287,7 @@ int cmd_chat(nmzci_state *st, int argc, char **argv) {
         if (!turned) nmzci_json_begin_arr("turns"); /* --json: {user, agent, cached} per turn */
         nmzci_json_begin_obj(NULL);
         nmzci_json_str("user", line);
-        nmzci_json_str("agent", a.text ? a.text : "");
+        nmzci_json_strn("agent", a.text ? a.text : "", a.text ? a.len : 0); /* (its bytes: a NUL is \u0000) */
         nmzci_json_int("cached", reused);
         nmzci_json_end_obj();
         turned = 1;

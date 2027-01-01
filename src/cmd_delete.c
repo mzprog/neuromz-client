@@ -287,6 +287,7 @@ static void model_done(nmzci_state *st, const char *name, const nmzp_val *v, int
     if (!from && !strcmp(name, NMZCI_S(st->remote.model))) {
         free(st->remote.model);
         st->remote.model = NULL;
+        st->remote_serial++;
     }
 }
 

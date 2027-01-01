@@ -589,10 +589,12 @@ int nmzci_r_generate(nmzci_state *st, int argc, char **argv) {
     int i, k, continuation = 0, n_stops = 0, count = 0, newer = 0, stream, image = 0, resize = 0;
     uint64_t seed = nmzci_gen_seed(); /* the passages: one per seed, seed + 1, ...; --seed N: the same text again */
     int seed_given = 0;
-    char *stops[16], *prime_buf = NULL, how[96] = "";
+    char **stops = NULL, *prime_buf = NULL, how[96] = ""; /* (--stop: any number of them, round 6b) */
+    size_t cap_stops = 0;
     const char *prime = NULL;
     nmzci_gen_dest dest; /* --out and --run: this machine's, never sent */
     memset(&dest, 0, sizeof dest);
+    if (nmzci_has_top(argc, argv)) return nmzci_generate_top(st, argc, argv); /* (round 6b) unit by unit, chosen */
     if (!nmzci_need_model(st) || nmzci_need_cap(st, "generate-settings", "generate")) return 1; /* the model's length */
     {
         reply info;
@@ -671,10 +673,18 @@ again:
                                                             * option's */
             size_t len = strlen(argv[i + 1]);
             char *t = malloc(len + 1);
-            if (!t || n_stops == 16) {
+            if (t && (size_t)n_stops == cap_stops) {
+                size_t nc = cap_stops ? 2 * cap_stops : 4;
+                char **g = nc <= SIZE_MAX / sizeof *g ? realloc(stops, nc * sizeof *g) : NULL;
+                if (g) {
+                    stops = g;
+                    cap_stops = nc;
+                }
+            }
+            if (!t || (size_t)n_stops == cap_stops) {
                 free(t);
                 nmzp_buf_free(&r.b);
-                nmzci_fail("at most 16 --stop texts%s", "");
+                nmzci_fail("out of memory%s", "");
                 goto fail;
             }
             memcpy(t, argv[i + 1], len + 1);
@@ -755,7 +765,7 @@ again:
         }
         if (!rs.head || rc2 == 0) nmzci_printf("\n"); /* after the text */
         if (rc2 == 0 || nmzci_stopped()) /* the step's, as without the stream (stopped: what came until then) */
-            nmzci_json_str("text", rs.text.p ? rs.text.p : "");
+            nmzci_json_strn("text", rs.text.p ? rs.text.p : "", rs.text.p ? rs.text.n : 0); /* (a NUL: \u0000) */
         free(rs.text.p);
         if (rc2 != 0 && nmzci_stopped()) { /* stopped: said below */
             nmzp_error_clear(&e);
@@ -802,22 +812,24 @@ again:
             size_t skip = continuation && prime ? strlen(prime) : 0;
             for (n = 0; tx && n < tx->n; n++) {
                 const char *t = nmzp_str(tx->items[n]) ? nmzp_str(tx->items[n]) : "";
-                if (strlen(t) >= skip) t += skip; /* --continuation: what follows the prime */
+                size_t tl = nmzp_str(tx->items[n]) ? tx->items[n]->len : 0; /* (its bytes: a NUL byte is no end) */
+                if (tl >= skip) t += skip, tl -= skip; /* --continuation: what follows the prime */
                 if (!dest.out) { /* on the screen (--out: in its files) */
                     if (tx->n > 1) nmzci_printf("--- seed %llu\n", (unsigned long long)(seed + n)); /* as locally */
-                    nmzci_put_text(t, strlen(t));
+                    nmzci_put_text(t, tl);
                     nmzci_printf("\n");
                 }
-                if (tx->n == 1) nmzci_json_str("text", t); /* as locally */
-                if (nmzci_gen_dest_put(&dest, (int)n + 1, NULL, t)) break;
+                if (tx->n == 1) nmzci_json_strn("text", t, tl); /* as locally */
+                if (nmzci_gen_dest_putn(&dest, (int)n + 1, NULL, t, tl)) break;
             }
             if (tx && tx->n > 1) {
                 nmzci_json_begin_arr("texts");
                 for (n = 0; n < tx->n; n++) {
                     const char *t = nmzp_str(tx->items[n]) ? nmzp_str(tx->items[n]) : "";
+                    size_t tl = nmzp_str(tx->items[n]) ? tx->items[n]->len : 0;
                     nmzci_json_begin_obj(NULL);
                     nmzci_json_int("seed", (long long)(seed + n));
-                    nmzci_json_str("text", strlen(t) >= skip ? t + skip : t);
+                    nmzci_json_strn("text", tl >= skip ? t + skip : t, tl >= skip ? tl - skip : tl);
                     nmzci_json_end_obj();
                 }
                 nmzci_json_end_arr();
@@ -834,6 +846,7 @@ done_rc:
     if (st->remote.client) ((nmzp_client *)st->remote.client)->interrupt = NULL;
     if (nmzci_gen_dest_end(&dest)) k = 1;
     for (i = 0; i < n_stops; i++) free(stops[i]);
+    free(stops);
     free(prime_buf);
     return k;
 fail:
@@ -841,6 +854,7 @@ fail:
     if (st->remote.client) ((nmzp_client *)st->remote.client)->interrupt = NULL;
     nmzci_gen_dest_end(&dest);
     for (i = 0; i < n_stops; i++) free(stops[i]);
+    free(stops);
     free(prime_buf);
     return 1;
 }

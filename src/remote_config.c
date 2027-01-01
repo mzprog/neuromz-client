@@ -489,6 +489,7 @@ static int remote_setup(nmzci_state *st, const char *profile, const char *host, 
 
 int nmzci_remote_setup(nmzci_state *st, const char *profile, const char *host, const char *token, const char *user,
                        const char *project) {
+    st->remote_serial++; /* (another server, or none: a text begun on the one before is not continued) */
     return remote_setup(st, profile, host, token, user, project, 0);
 }
 
