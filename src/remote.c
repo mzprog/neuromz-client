@@ -657,11 +657,16 @@ static int on_event(void *user, const char *event, long long seq, const nmzp_val
         nmzci_prog_end(&s->line);                              /* from a weights-only version, say */
         nmzci_eprintf("note: %s\n", nmzp_get_str(j, "note"));
     }
-    if (!strcmp(event, "sample") && s->sample && nmzp_get_str(j, "text") && !nmzci_json_enabled()) { /* --sample */
+    if (!strcmp(event, "sample") && s->sample && !nmzci_json_enabled()) { /* --sample */
+        const nmzp_val *tx = nmzp_get(j, "text");
         long long ep = 0;
-        nmzp_get_int(j, "epoch", &ep);
-        nmzci_printf("  sample after epoch %lld: %s%s\n", ep, s->sample, nmzp_get_str(j, "text"));
-        nmzci_flush(NMZC_OUT);
+        if (tx && (tx->type == NMZP_STR || tx->type == NMZP_BIN)) { /* its bytes, a zero byte too (round 6c) */
+            nmzp_get_int(j, "epoch", &ep);
+            nmzci_printf("  sample after epoch %lld: %s", ep, s->sample);
+            nmzci_fwrite_out(tx->s ? tx->s : "", 1, tx->s ? tx->len : 0);
+            nmzci_printf("\n");
+            nmzci_flush(NMZC_OUT);
+        }
     }
     if (!strcmp(event, "epoch")) { /* the server's collapse warnings, each once, as local training says them */
         const nmzp_val *wa = nmzp_get(j, "warnings");
@@ -728,6 +733,7 @@ static const char *const k_known_caps[] = {
     "split-messages", "tokenize",         "vocab-review",   "model-summary",   "batch-pause",       "project-info",
     "val-per-file",   "count-options",    /* (round 6a) */
     "predict-ids",    /* (round 6b) */
+    "explore",        /* (round 6c) */
     NULL};
 
 char *nmzci_server_lacks(nmzci_state *st, int *count) {
@@ -2743,8 +2749,15 @@ int nmzci_remote_chat_turn(nmzci_state *st, const char *sid, const nmz_gen_opts 
     *reused = 0;
     begin(&r, "chat.turn");
     nmzp_mw_kstr(&r.w, "session", sid);
-    if (nmzp_utf8_valid(g->prime, strlen(g->prime))) nmzp_mw_kstr(&r.w, "prime", g->prime);
-    else nmzp_mw_kbin(&r.w, "prime", g->prime, strlen(g->prime)); /* a byte-level model's answer, as bytes */
+    { /* the history whole, a zero byte of an answer too (round 6c: it was cut there) */
+        size_t np = NMZCI_PRIME_LEN(g);
+        if (nmzp_utf8_valid(g->prime, np)) {
+            nmzp_mw_key(&r.w, "prime");
+            nmzp_mw_strn(&r.w, g->prime, np);
+        } else {
+            nmzp_mw_kbin(&r.w, "prime", g->prime, np); /* a byte-level model's answer, as bytes */
+        }
+    }
     nmzci_req_size(st, &r, "--length", g->length);
     nmzci_req_size(st, &r, "the context", g->context);
     nmzp_mw_kint(&r.w, "length", g->length);
@@ -3695,6 +3708,7 @@ int nmzci_remote_run(nmzci_state *st, int argc, char **argv, int *handled) {
     if (!strcmp(c, "show")) {
         const char *view = argc > 1 ? argv[1] : "";
         int a;
+        if (nmzci_is_explore_view(argc, argv)) return nmzci_show_explore(st, argc, argv); /* (round 6c) slices only */
         if (!strcmp(view, "device")) return show_device_remote(st);
         if (!strcmp(view, "storage")) return nmzci_remote_show_storage(st, argc, argv);
         if (!strcmp(view, "vocab") && nmzci_full()) { /* (round 6a) a server's listing, page after page */

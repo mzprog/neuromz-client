@@ -15,16 +15,18 @@
 
 /* -------------------------------------------------------------- generate */
 
-/* does `item` occur as a whole line of the file? (small files only) */
-static int line_in_file(const char *path, const char *item) {
+/* does `item` (its n bytes) occur as a whole line of the file? (small files only; round 6c: compared by their bytes,
+ * a zero byte too: strcmp ended both at the first) */
+static int line_in_file(const char *path, const char *item, size_t n_item) {
     FILE *f = nmzci_fopen(path, "rb");
     char *line;
+    size_t n = 0;
     int found = 0;
     if (!f) return 0;
-    while (!found && (line = nmzci_read_line(f)) != NULL) {
-        size_t n = strlen(line);
+    while (!found && (line = nmzci_read_line_n(f, &n)) != NULL) {
         while (n && (line[n - 1] == ' ' || line[n - 1] == '\t')) line[--n] = '\0';
-        found = !strcmp(line, item) || (!strncmp(line, "\xef\xbb\xbf", 3) && !strcmp(line + 3, item));
+        found = (n == n_item && !memcmp(line, item, n)) ||
+                (n >= 3 && !memcmp(line, "\xef\xbb\xbf", 3) && n - 3 == n_item && !memcmp(line + 3, item, n_item));
         free(line);
     }
     fclose(f);
@@ -33,16 +35,18 @@ static int line_in_file(const char *path, const char *item) {
 
 /* one training item as the model sees it: trailing blanks and a UTF-8 BOM
  * removed, the model's text normalisation applied (malloc'd, or NULL) */
-static char *item_key(const char *line, unsigned normalize, int first) {
-    size_t n = strlen(line), m = 0, i;
+static char *item_key(const char *line, size_t n, unsigned normalize, int first, size_t *n_key) {
+    size_t m = 0, i;
     uint32_t *cps = NULL;
     char *out;
-    if (first && !strncmp(line, "\xef\xbb\xbf", 3)) line += 3, n -= 3;
+    if (first && n >= 3 && !memcmp(line, "\xef\xbb\xbf", 3)) line += 3, n -= 3;
     while (n && (line[n - 1] == ' ' || line[n - 1] == '\t' || line[n - 1] == '\r')) n--;
+    *n_key = 0;
     if (!normalize) {
         if (!(out = malloc(n + 1))) return NULL;
         memcpy(out, line, n);
         out[n] = '\0';
+        *n_key = n;
         return out;
     }
     if (nmz_utf8_decode(line, n, &cps, &m, NULL) != NMZ_OK) return NULL;
@@ -56,6 +60,7 @@ static char *item_key(const char *line, unsigned normalize, int first) {
             k += (size_t)len;
         }
         out[k] = '\0';
+        *n_key = k;
     }
     free(cps);
     return out;
@@ -67,49 +72,58 @@ static char *item_key(const char *line, unsigned normalize, int first) {
 void nmzci_remember_data_source(nmzci_state *st, const char *spec) {
     const nmz_vocab *v = nmz_net_vocab(st->net);
     char *path, **items = NULL, *line;
+    size_t *lens = NULL, nl = 0, nk = 0; /* (round 6c) each item's bytes: a zero byte in one is part of it */
     int n = 0, cap = 0, ok = 1;
     FILE *f;
     if (!v || !nmz_net_is_sequence(st->net) || !nmzci_file_exists(spec)) return;
     path = nmzci_abspath(spec);
     if (v->items && (f = nmzci_fopen(spec, "rb")) != NULL) {
-        while (ok && (line = nmzci_read_line(f)) != NULL) {
-            char *key = item_key(line, v->normalize, n == 0 && cap == 0);
+        while (ok && (line = nmzci_read_line_n(f, &nl)) != NULL) {
+            char *key = item_key(line, nl, v->normalize, n == 0 && cap == 0, &nk);
             free(line);
             if (!key) {
                 ok = 0;
-            } else if (!*key) {
+            } else if (!nk) {
                 free(key);
             } else {
                 if (n == cap) {
-                    char **g = realloc(items, (size_t)(cap = cap ? 2 * cap : 256) * sizeof *g);
-                    if (!g) {
+                    int c2 = cap ? 2 * cap : 256;
+                    char **g = realloc(items, (size_t)c2 * sizeof *g);
+                    size_t *gl = g ? realloc(lens, (size_t)c2 * sizeof *gl) : NULL;
+                    if (g) items = g;
+                    if (gl) lens = gl;
+                    if (!g || !gl) {
                         free(key);
                         ok = 0;
                         break;
                     }
-                    items = g;
+                    cap = c2;
                 }
+                lens[n] = nk;
                 items[n++] = key;
             }
         }
         fclose(f);
     }
-    if (!ok || nmz_net_set_data_source(st->net, path, (const char *const *)items, ok ? n : 0) != NMZ_OK)
+    if (!ok || nmz_net_set_data_source_n(st->net, path, (const char *const *)items, lens, ok ? n : 0) != NMZ_OK)
         nmzci_printf("  (note: could not record the training data in the model)\n");
     while (n > 0) free(items[--n]);
     free(items);
+    free(lens);
     free(path);
 }
 
-/* is prime + out one of the training items? */
-static int item_known(const nmz_net *net, const char *data, const char *prime, const char *out) {
-    size_t a = prime ? strlen(prime) : 0, b = strlen(out);
+/* is prime + out (its b bytes) one of the training items? (round 6c: by their bytes, a zero byte of a byte-level
+ * model's item too; strlen ended it there) */
+static int item_known(const nmz_net *net, const char *data, const char *prime, const char *out, size_t b) {
+    size_t a = prime ? strlen(prime) : 0;
     char *full = malloc(a + b + 1);
     int known;
     if (!full) return 0;
     memcpy(full, prime ? prime : "", a);
-    memcpy(full + a, out, b + 1);
-    known = data ? line_in_file(data, full) : nmz_net_knows_item(net, full) > 0;
+    memcpy(full + a, out, b);
+    full[a + b] = '\0';
+    known = data ? line_in_file(data, full, a + b) : nmz_net_knows_item_n(net, full, a + b) > 0;
     free(full);
     return known;
 }
@@ -775,7 +789,7 @@ int cmd_generate(nmzci_state *st, int argc, char **argv) {
             len = nb[r];
             if (len && out[len - 1] == '\n') out[--len] = '\0';
             for (k = 0; k < made && !dup; k++) dup = seen_n[k] == len && !memcmp(seen[k], out, len);
-            known = !len ? 0 : item_known(st->net, data, g.prime, out);
+            known = !len ? 0 : item_known(st->net, data, g.prime, out, len);
             if (!len || dup || (new_only && known)) {
                 free(out);
                 continue;

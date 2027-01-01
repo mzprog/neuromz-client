@@ -100,7 +100,11 @@ typedef struct nmzci_state {
                            * begun on one (generate --top, nmzc_steps) is not continued on another */
     uint64_t remote_serial; /* (round 6b) the same for the server's model of the session: counts its changes here
                              * (load, new, train, vocab remove, rename, delete, another server) */
+    uint64_t net_changes;   /* (round 6c) counts the changes of `net`'s values (train, step, set, reinit, ...): a walk
+                             * through the network (nmzc_explore) begun before one is stale */
 } nmzci_state;
+/* `net` changed since it was saved (round 6c: counted, nmzci_state's net_changes) */
+#define NMZCI_CHANGED(st) ((st)->dirty = 1, (st)->net_changes++)
 
 /* options.c: the global options, anywhere on the command line */
 int nmzci_global_kind(const char *a);               /* 1 flag, 2 takes a value, 0 not global */
@@ -114,6 +118,7 @@ int nmzci_explain(void);
 
 /* line.c — no fixed-size buffers anywhere */
 char *nmzci_read_line(FILE *f);            /* malloc'd, no '\n'; NULL at EOF */
+char *nmzci_read_line_n(FILE *f, size_t *n); /* the same, *n its bytes (a zero byte in it too; round 6c) */
 int nmzci_tokenize(const char *line, char ***out, const char **err); /* count or -1 */
 void nmzci_free_tokens(char **tok, int n);
 void nmzci_expand_home(int n, char **tok); /* ~/x -> HOME/x (and @~/x): each token after the command */
@@ -441,6 +446,9 @@ void nmzci_json_hex(const char *k, const unsigned char *b, size_t len); /* --jso
 /* cmd_steps.c (round 6b): generate TEXT --top N, a text built one unit at a time (here and on a server) */
 int nmzci_has_top(int argc, char **argv); /* --top is one of the words */
 int nmzci_generate_top(nmzci_state *st, int argc, char **argv);
+/* cmd_explore.c (round 6c): show stages, show weights --stage S, show values --text T --stage S (here or on a server) */
+int nmzci_is_explore_view(int argc, char **argv);
+int nmzci_show_explore(nmzci_state *st, int argc, char **argv);
 
 /* cmd_show.c: an importance result, printed and in --json (local and remote) */
 void nmzci_print_importance(const nmz_importance *imp, const char *data);
@@ -641,6 +649,8 @@ int cmd_compare(nmzci_state *st, int argc, char **argv);
 int cmd_chat(nmzci_state *st, int argc, char **argv);
 /* a chat answer as it arrives: printed without the spaces and newlines around it (leading ones skipped, trailing
  * ones held back until more text follows); text is what was printed, the answer the history keeps */
+/* (round 6c) a prime's bytes, a zero byte in it too (nmz_gen_opts' prime_n; 0: up to its first zero byte) */
+#define NMZCI_PRIME_LEN(g) ((g)->prime_n ? (g)->prime_n : (g)->prime ? strlen((g)->prime) : 0)
 typedef struct nmzci_answer {
     char *text;
     size_t len, cap;

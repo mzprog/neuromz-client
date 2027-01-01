@@ -42,6 +42,7 @@ static char *joined_words(int argc, char **argv, int from) {
         if (i > from) strcat(s, " ");
         strcat(s, argv[i]);
     }
+    nmzci_unescape(s); /* (round 6c) \n a line break and \\ a backslash, as generate TEXT and --text read it */
     return s;
 }
 
@@ -896,7 +897,7 @@ static int remove_local(nmzci_state *st, int n, char **tokens, int dry, int yes)
         nmzci_fail("%s", nmz_last_error()); /* (the library's sentence, as written: it says what cannot go) */
         goto out;
     }
-    st->dirty = 1;
+    NMZCI_CHANGED(st);
     st->net_serial++; /* (another vocabulary: a text begun with generate --top is not continued) */
     free(head);
     head = nmzci_aprintf("Removed %d token%s; %d new one%s fill%s their places:\n", n_going, n_going == 1 ? "" : "s",

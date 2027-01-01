@@ -63,6 +63,16 @@ static const char *str_or(const nmzp_val *m, const char *k, const char *def) {
     return s ? s : def;
 }
 
+/* a text of the server's answer by its bytes (round 6c: a zero byte in it, a byte-level model's sample, was the end
+ * of it with %s): *n its bytes; NULL when there is none */
+static const char *text_of(const nmzp_val *m, const char *k, size_t *n) {
+    const nmzp_val *v = nmzp_get(m, k);
+    *n = 0;
+    if (!v || (v->type != NMZP_STR && v->type != NMZP_BIN) || !v->s) return NULL;
+    *n = v->len;
+    return v->s;
+}
+
 static long long int_or(const nmzp_val *m, const char *k, long long def) {
     long long v;
     return nmzp_get_int(m, k, &v) ? v : def;
@@ -796,16 +806,16 @@ static int list_jobs(nmzci_state *st, const char *state, const char *batch, cons
 static void sample_line(const nmzp_val *j, const char *indent, size_t max) {
     const nmzp_val *t = nmzp_get(nmzp_get(j, "sample"), "texts");
     const nmzp_val *last = t && t->type == NMZP_ARRAY && t->n ? nmzp_at(t, t->n - 1) : NULL;
-    const char *p = last ? nmzp_get_str(last, "text") : NULL;
-    size_t k;
+    size_t n = 0, k;
+    const char *p = last ? text_of(last, "text", &n) : NULL;
     if (!p) return;
     nmzci_printf("%ssample after epoch %lld: %s", indent, int_or(last, "epoch", 0), str_or(nmzp_get(j, "sample"), "prime", ""));
-    for (k = 0; p[k] && k < max; k++) {
+    for (k = 0; k < n && k < max; k++) {
         if (p[k] == '\n') nmzci_printf("%s", nmzci_char_label('\n', (char[8]){0}, 8));
         else if (p[k] == '\r' || p[k] == '\t') nmzci_putchar(' ');
         else nmzci_putchar(p[k]);
     }
-    nmzci_printf("%s\n", p[k] ? " ..." : "");
+    nmzci_printf("%s\n", k < n ? " ..." : "");
 }
 
 /* how a job was resumed after a restart, and its place in a plan */
@@ -953,9 +963,14 @@ static int job_op(nmzci_state *st, const char *op, const char *id, const char *v
     {
         const nmzp_val *t = nmzp_get(nmzp_get(rp.v, "sample"), "texts");
         size_t k;
-        for (k = 0; t && t->type == NMZP_ARRAY && k < t->n; k++) /* every sample it kept, the newest last */
-            nmzci_printf("           sample after epoch %lld: %s%s\n", int_or(nmzp_at(t, k), "epoch", 0),
-                   str_or(nmzp_get(rp.v, "sample"), "prime", ""), str_or(nmzp_at(t, k), "text", ""));
+        for (k = 0; t && t->type == NMZP_ARRAY && k < t->n; k++) { /* every sample it kept, the newest last */
+            size_t n = 0;
+            const char *x = text_of(nmzp_at(t, k), "text", &n);
+            nmzci_printf("           sample after epoch %lld: %s", int_or(nmzp_at(t, k), "epoch", 0),
+                         str_or(nmzp_get(rp.v, "sample"), "prime", ""));
+            nmzci_fwrite_out(x ? x : "", 1, n); /* (its bytes: a zero byte too) */
+            nmzci_printf("\n");
+        }
     }
     nmzci_printf("           attempt %lld, project %s, owner %s\n", int_or(rp.v, "attempt", 1), str_or(rp.v, "project", "?"),
            str_or(rp.v, "owner", "?"));

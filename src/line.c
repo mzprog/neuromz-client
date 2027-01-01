@@ -5,7 +5,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-char *nmzci_read_line(FILE *f) {
+char *nmzci_read_line(FILE *f) { return nmzci_read_line_n(f, NULL); }
+
+char *nmzci_read_line_n(FILE *f, size_t *n) {
     size_t len = 0, cap = 128;
     char *buf = malloc(cap);
     int c;
@@ -27,6 +29,7 @@ char *nmzci_read_line(FILE *f) {
     }
     if (len > 0 && buf[len - 1] == '\r') len--;
     buf[len] = '\0';
+    if (n) *n = len;
     return buf;
 }
 

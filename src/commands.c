@@ -671,7 +671,7 @@ static int run_trace_seq(nmzci_state *st, int argc, char **argv, int apply) {
     seq.grad_e = p.grad_e;
     if (print) seq_header(st, apply, a.T);
     if (print && nmz_explain_trace(p.rec, st->net, &eo, apply, &seq, nmzci_print_line, NULL) != NMZ_OK) goto lib;
-    if (apply) st->dirty = 1;
+    if (apply) NMZCI_CHANGED(st);
     if (a.out) {
         float *xf = malloc(sizeof(float) * (size_t)a.T), *tf = malloc(sizeof(float) * (size_t)a.T);
         int64_t k;
@@ -759,7 +759,7 @@ static int run_trace(nmzci_state *st, int argc, char **argv, int apply) {
     L = p.loss;
     if (print) sample_header(apply, &a);
     if (print && nmz_explain_trace(p.rec, st->net, &eo, apply, NULL, nmzci_print_line, NULL) != NMZ_OK) goto lib;
-    if (apply) st->dirty = 1;
+    if (apply) NMZCI_CHANGED(st);
     if (a.out) {
         if (print) {
             nmzci_printf("\n");
@@ -1207,7 +1207,7 @@ static int cmd_set(nmzci_state *st, int argc, char **argv) {
         lib_fail("set normalize");
         goto undo;
     }
-    st->dirty = 1;
+    NMZCI_CHANGED(st);
     if (norm) nmzci_printf("Normalization: %s%s\n", nmz_norm_name(nk), nk ? " (fitted at the next train)" : "");
     if (gs.has_length || gs.has_temperature || gs.has_end) {
         nmzci_printf("Generation: ");
@@ -1240,7 +1240,7 @@ static int cmd_reinit(nmzci_state *st, int argc, char **argv) {
     if (!need_net(st)) return 1;
     if (argc > 2 || (argc == 2 && !nmzci_parse_u64(argv[1], &seed))) return fail("usage: reinit [SEED]%s", NULL);
     if (nmz_net_reinit(st->net, seed) != NMZ_OK) return lib_fail("reinit");
-    st->dirty = 1;
+    NMZCI_CHANGED(st);
     nmzci_printf("New random weights (seed %llu); training steps and optimizer state reset.\n", (unsigned long long)seed);
     nmzci_json_int("seed", (long long)seed);
     return 0;
@@ -1314,7 +1314,7 @@ static const cmd k_cmds[] = {
      "                                                    text to image\n"
      "  Types: numbers, image, series, text, join, diffusion\n"
      "  More: help new <type>"},
-    {"show", cmd_show, "show [weights [--out FILE.csv] | filters | vocab | params | device | storage [--detail] [--user U] | gates [--text T | --data FILE] | attention [--text T | --data FILE] | sample N [--data SPEC] [--inputs SPEC] [--window W ...] | importance --data FILE [--groups SPEC|@FILE] [--repeats N] [--seed N] [--sample N]]",
+    {"show", cmd_show, "show [weights [--out FILE.csv] | stages | weights --stage S ... | values --text T --stage S ... | filters | vocab | params | device | storage [--detail] [--user U] | gates [--text T | --data FILE] | attention [--text T | --data FILE] | sample N [--data SPEC] [--inputs SPEC] [--window W ...] | importance --data FILE [--groups SPEC|@FILE] [--repeats N] [--seed N] [--sample N]]",
      "Describe the network; `storage` (on a server) is what you keep there against your quota: models,\n"
      "  datasets and jobs (--detail: each one, largest first; an admin: --user U); nothing is deleted by itself.\n"
      "  `weights` prints the parameters, the first 12 columns of each matrix (--full: every\n"
@@ -1337,7 +1337,9 @@ static const cmd k_cmds[] = {
      "  pass; repeat r uses seed --seed + r (printed), and with several targets the increase of each target's own\n"
      "  loss term is shown with its 95% interval (remotely: a job on the server; --detach, --queue-batch B).\n"
      "  --sample N: N rows at random (--limit N: the first N). A long run says its time after the first pass;\n"
-     "  Ctrl-C (or `jobs cancel` of a job) keeps the groups finished by then (each with all its repeats)."},
+     "  Ctrl-C (or `jobs cancel` of a job) keeps the groups finished by then (each with all its repeats).\n"
+     "  `stages`, `weights --stage S`, `values --text T --stage S`: the network stage by stage, each stage's\n"
+     "  weights and biases and its neurons' Input, Z and A for a text (`help show stages`)."},
     {"train", cmd_train, "train DATA... [options]",
      "Train. DATA is a CSV file (first INPUTS columns are inputs, the rest targets; a text label column\n"
      "  is one-hot encoded), a .nmzd file (`pack`), `mnist` (after `cmake --build build --target data`)\n"
@@ -1389,11 +1391,12 @@ static const cmd k_cmds[] = {
      "  with --data FILE (and no --sample): every row of the file, one line each with 9 significant digits,\n"
      "  to --out FILE or standard output (remotely: a job on the server; --detach, --queue-batch B).\n"
      "  A text model: predict TEXT gives the --top N (10) most likely next characters or tokens after TEXT, each\n"
-     "  with its probability (the words of the line, joined by spaces)."},
+     "  with its probability (the words of the line, joined by spaces; \\n is a line break, as in generate)."},
     {"tokenize", nmzci_cmd_tokenize, "tokenize TEXT",
-     "How the model's tokenizer cuts TEXT (the words of the line, joined by spaces): each token, or character of\n"
-     "  a character model, in order with its id, and their count. Special tokens' texts are those tokens, as the\n"
-     "  model reads its data; a character the vocabulary lacks has id -1. On a server the server's model is\n"
+     "How the model's tokenizer cuts TEXT (the words of the line, joined by spaces; \\n is a line break, \\\\ a\n"
+     "  backslash, as in generate): each token, or character of a character model, in order with its id, and\n"
+     "  their count. Special tokens' texts are those tokens, as the model reads its data; a character the\n"
+     "  vocabulary lacks has id -1. On a server the server's model is\n"
      "  read there (capability tokenize)."},
     {"vocab", nmzci_cmd_vocab, "vocab remove TOKEN... [--dry-run] [--yes]",
      "The review of a vocabulary that `new ... --bpe N` built, before the model trains: `show vocab --full`\n"
@@ -1746,6 +1749,36 @@ static const char k_generate_top_help[] =
     "  one step when it ends (top, prime, text, ids, chosen, next). On a server each choice goes to the server\n"
     "  and its list comes back (capability predict-ids: an older server cannot, and the program says so).";
 
+/* (round 6c) `help show stages`: the network stage by stage, as NeuroMZ Lab's network explorer draws it */
+static const char k_show_stages_usage[] =
+    "show stages | show weights --stage S [--units A-B] [--inputs C-D | --tokens C-D] | show values --text T "
+    "--stage S [--pos P] [--units A-B]   (each: [--file FILE.nmz])";
+static const char k_show_stages_help[] =
+    "Walk through the network as Lab's network explorer draws it: in stages, each a column of neurons (a layer,\n"
+    "  or a part of one: a Transformer block's layer norms, attention q, k, v, its output, its ffn layers; a\n"
+    "  dense or conv layer with the activation after it is one stage), the lines its weights.\n"
+    "  `show stages` lists them: number, name, neurons (a text model's per position), the stage it reads,\n"
+    "  its inputs, its lines (dense, one-to-one, kernel, table: an embedding's rows, none: no weights),\n"
+    "  bias, whether its values can be read, and its activation.\n"
+    "  `show weights --stage S` prints stage S's weights and biases (S: its number, or its name in quotes):\n"
+    "  --units A-B its neurons (from 1), --inputs C-D the neurons it reads (from 1), or --tokens C-D for an\n"
+    "  embedding (token ids, from 0, as `tokenize` shows them); without them the first 12 of each (--full:\n"
+    "  all). A kernel stage prints each filter's kernels, a line for each channel.\n"
+    "  `show values --text T --stage S` runs the text through the model (cut into tokens as `tokenize` cuts\n"
+    "  it; \\n is a line break) and prints, at token position --pos P (from 0; default the last), each neuron's\n"
+    "  Input (what reaches it before its own bias and activation: the weighted sum, or the value it reads),\n"
+    "  Z (after its weights and bias, before the activation) and A (after its activation; A = Z without one).\n"
+    "  A model of numbers reads a sample instead of a text: `show values X1 ... Xn --stage S`.\n"
+    "  --file FILE.nmz reads a model file slice by slice without loading it (a model too big for memory);\n"
+    "  its values need the whole model in memory once. On a server only the slice asked for comes back, the\n"
+    "  model is never downloaded (capability explore: an older server cannot, and the program says so).\n"
+    "  --json: stages (stage, name, layer, source, units, inputs, links, kernel, bias, values, activation);\n"
+    "  weights: stage, name, links, kernel, units, inputs or tokens ([first, last]), bias (when it has one),\n"
+    "  weights (a list a neuron); values: text (or inputs), tokens, pos, stage, name, activation, units,\n"
+    "  input, z, a.\n"
+    "      neuromz -m story.nmz show weights --stage 'block 1 · ffn hidden' --units 1-4 --inputs 1-8\n"
+    "      neuromz -m story.nmz show values --text \"Once upon\" --stage 7 --pos 0";
+
 /* `help new TYPE`: a type's layers and options, then the options of every type */
 static const struct {
     const char *name, *usage, *help;
@@ -1876,7 +1909,7 @@ static const struct {
     {"Models", "load", "load a model file (on a server: upload it, or name a model there)"},
     {"Models", "save", "save the model to a file (on a server: download it)"},
     {"Models", "import", "import a model made elsewhere (a checkpoint's directory or weights file)"},
-    {"Models", "show", "describe the model; its weights, filters, vocabulary, device, importance"},
+    {"Models", "show", "describe the model; its weights, filters, vocabulary, device, importance, stages"},
     {"Models", "set", "change the training settings or the device"},
     {"Models", "reinit", "start again from new random weights"},
     {"Models", "clear", "unload the model"},
@@ -1946,6 +1979,14 @@ void nmzci_print_help(const char *topic, const char *sub) {
         nmzci_json_str("type", "top");
         nmzci_json_str("usage", k_generate_top_usage);
         nmzci_json_str("details", k_generate_top_help);
+        return;
+    }
+    if (sub && topic && !strcmp(topic, "show") && (!strcmp(sub, "stages") || !strcmp(sub, "values") || !strcmp(sub, "weights"))) {
+        nmzci_printf("usage: %s\n%s\n", k_show_stages_usage, k_show_stages_help); /* (round 6c) */
+        nmzci_json_str("command", topic);
+        nmzci_json_str("type", sub);
+        nmzci_json_str("usage", k_show_stages_usage);
+        nmzci_json_str("details", k_show_stages_help);
         return;
     }
     if (sub) { /* help new TYPE: the command with pages of its own (and help generate top) */

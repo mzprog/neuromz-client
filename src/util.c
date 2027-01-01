@@ -1102,6 +1102,20 @@ void nmzci_unescape(char *s) {
     *w = '\0';
 }
 
+/* (round 6c) the same reading for a program's typed text: a copy, its length */
+char *nmzc_text_unescape(const char *typed, size_t *n) {
+    size_t len = typed ? strlen(typed) : 0;
+    char *t = malloc(len + 1);
+    if (n) *n = 0;
+    if (!t) return NULL;
+    memcpy(t, typed ? typed : "", len + 1);
+    nmzci_unescape(t);
+    if (n) *n = strlen(t); /* (a typed text has no zero byte, and no escape makes one) */
+    return t;
+}
+
+void nmzc_free(void *p) { free(p); }
+
 /* the values of the options that take text, before any command reads them: --text (trace, step,
  * gradcheck, show gates and attention, compare), --stop, --say, --end, --chat-user, --chat-agent (generate's text:
  * nmzci_generate_text) */

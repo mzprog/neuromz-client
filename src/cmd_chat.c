@@ -24,6 +24,7 @@
 
 typedef struct turn {
     char *user, *agent;
+    size_t n_user, n_agent; /* their bytes (round 6c): an answer may hold a zero byte (a byte-level model's 0x00) */
 } turn;
 
 typedef struct format {
@@ -38,35 +39,51 @@ static void turns_free(turn *t, int n) {
     }
 }
 
-/* the newline after an answer, unless the answer or the next user prefix brings one */
-static const char *after_answer(const format *f, const char *answer) {
-    size_t n = strlen(answer);
+/* the newline after an answer of n bytes, unless the answer or the next user prefix brings one */
+static const char *after_answer(const format *f, const char *answer, size_t n) {
     return (n && answer[n - 1] == '\n') || f->user[0] == '\n' ? "" : "\n";
 }
 
-/* the prompt for turns[from..n) and the new line */
-static char *build_prompt(const format *f, const turn *t, int from, int n, const char *line) {
-    size_t len = strlen(f->user) + strlen(line) + strlen(f->agent) + 4, at = 0;
+static void put(char *p, size_t *at, const char *s, size_t n) {
+    memcpy(p + *at, s, n);
+    *at += n;
+}
+
+/* the prompt for turns[from..n) and the new line: *len its bytes (round 6c: built with lengths, so that a zero byte
+ * in an answer stays in the history; it was snprintf's %s, which cut the history there) */
+static char *build_prompt(const format *f, const turn *t, int from, int n, const char *line, size_t *len) {
+    size_t nu = strlen(f->user), na = strlen(f->agent), room = nu + strlen(line) + na + 2, at = 0;
     int i;
     char *p;
-    for (i = from; i < n; i++) len += strlen(f->user) + strlen(t[i].user) + strlen(f->agent) + strlen(t[i].agent) + 4;
-    if (!(p = malloc(len))) return NULL;
-    for (i = from; i < n; i++)
-        at += (size_t)snprintf(p + at, len - at, "%s%s\n%s%s%s", f->user, t[i].user, f->agent, t[i].agent,
-                               after_answer(f, t[i].agent));
-    snprintf(p + at, len - at, "%s%s\n%s", f->user, line, f->agent);
+    for (i = from; i < n; i++) room += nu + t[i].n_user + na + t[i].n_agent + 2;
+    if (!(p = malloc(room + 1))) return NULL;
+    for (i = from; i < n; i++) {
+        const char *nl = after_answer(f, t[i].agent, t[i].n_agent);
+        put(p, &at, f->user, nu);
+        put(p, &at, t[i].user, t[i].n_user);
+        put(p, &at, "\n", 1);
+        put(p, &at, f->agent, na);
+        put(p, &at, t[i].agent, t[i].n_agent);
+        put(p, &at, nl, strlen(nl));
+    }
+    put(p, &at, f->user, nu);
+    put(p, &at, line, strlen(line));
+    put(p, &at, "\n", 1);
+    put(p, &at, f->agent, na);
+    p[at] = '\0';
+    *len = at;
     return p;
 }
 
-/* the prompt's length in the model's units: BPE tokens, or characters */
-static size_t count_units(const nmz_bpe *b, const char *s) {
+/* the prompt's length in the model's units: BPE tokens, or characters (of its n bytes) */
+static size_t count_units(const nmz_bpe *b, const char *s, size_t len) {
     int *ids = NULL;
-    size_t n = 0;
+    size_t n = 0, i;
     if (!b) {
-        for (; *s; s++) n += ((unsigned char)*s & 0xC0) != 0x80; /* UTF-8 characters */
+        for (i = 0; i < len; i++) n += ((unsigned char)s[i] & 0xC0) != 0x80; /* UTF-8 characters */
         return n;
     }
-    if (nmz_bpe_encode(b, s, strlen(s), 1, &ids, &n) != NMZ_OK) return (size_t)-1;
+    if (nmz_bpe_encode(b, s, len, 1, &ids, &n) != NMZ_OK) return (size_t)-1;
     free(ids);
     return n;
 }
@@ -191,6 +208,7 @@ int cmd_chat(nmzci_state *st, int argc, char **argv) {
     }
     for (i = 0;; i++) {
         char *line = NULL, *prompt = NULL;
+        size_t n_prompt = 0;
         int from = 0, failed;
         int64_t reused = 0;
         nmzci_answer a;
@@ -227,8 +245,8 @@ int cmd_chat(nmzci_state *st, int argc, char **argv) {
         for (;;) {
             size_t nu, room = (size_t)(g.length < ctx / 3 ? g.length : ctx / 3);
             free(prompt);
-            if (!(prompt = build_prompt(&f, t, from, n, line))) break;
-            nu = count_units(b, prompt);
+            if (!(prompt = build_prompt(&f, t, from, n, line, &n_prompt))) break;
+            nu = count_units(b, prompt, n_prompt);
             if (ctx <= 0 || nu == (size_t)-1 || nu + room <= (size_t)ctx || from >= n) break;
             from++;
         }
@@ -238,7 +256,7 @@ int cmd_chat(nmzci_state *st, int argc, char **argv) {
             break;
         }
         if (from > 0) nmzci_printf("(the %d oldest turn%s no longer fit the context window: dropped)\n", from, from > 1 ? "s" : "");
-        if (ctx > 0 && count_units(b, prompt) >= (size_t)ctx) {
+        if (ctx > 0 && count_units(b, prompt, n_prompt) >= (size_t)ctx) {
             nmzci_eprintf("error: this line alone does not fit the context window (%" PRId64 " %s)\n", ctx,
                     b ? "tokens" : "characters");
             free(prompt);
@@ -247,6 +265,7 @@ int cmd_chat(nmzci_state *st, int argc, char **argv) {
             continue;
         }
         g.prime = prompt;
+        g.prime_n = n_prompt; /* (its bytes: a zero byte of an answer is part of it) */
         g.seed = seed + (uint64_t)i;
         if (ctx > 0) g.context = ctx;
         memset(&a, 0, sizeof a);
@@ -310,7 +329,9 @@ int cmd_chat(nmzci_state *st, int argc, char **argv) {
             cap = c2;
         }
         t[n].user = line;
+        t[n].n_user = strlen(line);
         t[n].agent = a.text;
+        t[n].n_agent = a.text ? a.len : 0;
         n++;
         free(prompt);
     }

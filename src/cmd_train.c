@@ -246,14 +246,19 @@ typedef struct progress {
 static void print_sample(progress *p, int epoch) {
     nmz_gen_opts g = nmz_net_gen_opts(p->st->net);
     char *text = NULL;
+    size_t n = 0;
     g.prime = p->sample;
     g.length = p->sample_length;
     g.seed = 1;
-    if (nmz_net_generate(p->st->net, &g, &text, NULL) != NMZ_OK) {
+    if (nmz_net_generate_n(p->st->net, &g, &text, NULL, &n) != NMZ_OK) {
         nmzci_eprintf("warning: --sample after epoch %d: %s\n", epoch, nmz_last_error());
         return;
     }
-    if (!nmzci_json_enabled()) nmzci_printf("  sample after epoch %d: %s%s\n", epoch, p->sample, text);
+    if (!nmzci_json_enabled()) { /* the text's bytes, a zero byte too (round 6c: %s cut it there) */
+        nmzci_printf("  sample after epoch %d: %s", epoch, p->sample);
+        nmzci_fwrite_out(text ? text : "", 1, text ? n : 0);
+        nmzci_printf("\n");
+    }
     free(text);
     nmzci_flush(NMZC_OUT);
 }
@@ -855,7 +860,7 @@ static int train_body(nmzci_state *st, int argc, char **argv) {
     nmzci_timing("training done (%d epoch(s))", res.epochs);
     nmzci_json_end_arr();
     nmzci_prog_end(&pr.line);
-    st->dirty = 1;
+    NMZCI_CHANGED(st);
     if (s == NMZ_OK) nmzci_remember_data_source(st, spec);
     nmz_net_normalization(st->net, &fitted_after, NULL, NULL, NULL);
     if (!fitted_before && fitted_after && verbose) {

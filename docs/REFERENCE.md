@@ -174,6 +174,35 @@ remove`, a rename or a delete through this context, another server or profile), 
 or `top`: "the session's model is no longer the one this text began with: begin it again". On a server nothing
 is downloaded (an empty prime: the server begins after the model's end of a text, as here).
 
+### A walk through the network (round 6c)
+
+What NeuroMZ Lab's network explorer draws, and the CLI's `show stages`, `show weights --stage S` and `show
+values` print: a model in **stages** (the library's `nmz_stage`: a layer, or a part of one; a Transformer block's
+layer norms, attention q, k, v, its output and ffn layers), each a column of neurons reading another stage (its
+`source`, -1 the input) through its lines (`links`: `NMZC_LINKS_NONE`, `DENSE`, `ONE_TO_ONE`, `KERNEL`,
+`TABLE`, the library's `nmz_links`). Only the slice asked for is read: here from the session's model in memory or
+from a model file at its place (a model bigger than memory), on a server through `models.stages`,
+`models.stage_weights` and `models.stage_values` (capability `explore`; an older server is refused, saying so).
+Numbers here count from 0 (the CLI's stages and neurons from 1).
+
+| | |
+|---|---|
+| `nmzc_explore_open(ctx, &e)` | the session's model (here, or on its server) |
+| `nmzc_explore_open_file(ctx, path, &e)` | a model file here, read slice by slice without loading it (its first values call loads it whole, the memory check refusing what does not fit) |
+| `nmzc_explore_stage_count(e)`, `nmzc_explore_stage(e, s, &st)` | the stages, fixed at open: `nmzc_stage` `name`, `layer`, `source`, `units`, `inputs`, `links`, `kernel`, `has_bias`, `has_values`, `activation` (NULL when A = Z); the strings are `e`'s until close. No lock, any thread |
+| `nmzc_explore_weights(e, s, from, count, in_from, in_count, w, bias)` | neurons [from, from + count) of stage s by its inputs [in_from, in_from + in_count): `w` count × in_count × kernel floats (neuron, then input, then the kernel's numbers; NULL: none), `bias` count floats (zeros for a stage without one; NULL: none). A one-to-one stage takes in_from = from, in_count = count and gives count numbers; a table's inputs are token ids |
+| `nmzc_explore_values(e, text, n, pos, asks, n_asks)` | one pass over the text's n bytes (`nmzc_text_unescape` reads a typed one as the CLI does: `\n` a line break; an empty text begins after the model's end of a text); for each `nmzc_stage_ask` (`stage`, `from`, `count`, and `input`, `z`, `a`: count floats each, any NULL) its neurons' Input, Z and A at token `pos` (from 0, -1 the last) |
+| `nmzc_explore_values_inputs(e, x, n, pos, asks, n_asks)` | the same for a model of numbers: one sample of n numbers |
+| `nmzc_explore_labels(e, &n)`, `nmzc_explore_pos(e)` | after a values call: the text's tokens as `tokenize` shows them, and the position read |
+| `nmzc_explore_keep(e, max_bytes)` | a model file's net, loaded for a values pass, is kept for the next pass only while its weights take at most max_bytes (-1, the default: until close; 0: freed after each pass) |
+| `nmzc_explore_is_stale(e)` | 1 once a call was refused because the model changed since open (here loaded again, trained, its vocabulary edited; on a server a new revision; a file written again); every later call is refused so: open it again |
+| `nmzc_explore_close(e)` | freed (before `nmzc_destroy`) |
+| `nmzc_text_unescape(typed, &n)`, `nmzc_free(p)` | a typed text read as the CLI reads one (`\n` a line break, `\\` a backslash, any other backslash kept), malloc'd, its length in `n`; `nmzc_free` frees what the layer gave |
+
+`open`, `weights` and `values` return 0, or 1 with `nmzc_failure_get` saying why (a server's own words in
+`server_message`); they take the context's lock as a command does. Nothing is kept of a slice: the caller's
+buffers hold it. There is no fixed limit on a slice; the memory check (the library's, the server's) is the guard.
+
 The commands that read a server's list (`projects list`, `jobs queue`, `status`, `jobs wait`, `batch list`,
 `show progress-status`, `user list`) read every page it sends, with no cap.
 

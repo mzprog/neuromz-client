@@ -443,6 +443,118 @@ NMZC_API int nmzc_steps_tokens(const nmzc_steps *s);
 /* the end: freed (NULL: nothing) */
 NMZC_API void nmzc_steps_end(nmzc_steps *s);
 
+/* ------------------------------------------------------------ typed text */
+
+/* (Since 2.0.0's round 6c) A text as the commands read it when it is typed (generate TEXT, predict TEXT, tokenize TEXT, --text, --stop,
+ * --end, --say, set end, ...): `\n` is a line break, `\\` a backslash; any other backslash stays as it is. The one
+ * reading every command uses, for a program that takes a text from its user (NeuroMZ Lab's entries), so that both read
+ * it alike. Malloc'd, NUL-terminated (*n, if n is not NULL: its bytes); free it with nmzc_free. NULL: out of memory
+ * (typed NULL: an empty text) */
+NMZC_API char *nmzc_text_unescape(const char *typed, size_t *n);
+/* frees what the layer gave to free with it (nmzc_text_unescape's text); NULL: nothing */
+NMZC_API void nmzc_free(void *p);
+
+/* ------------------------------------------------------------ a walk through a model's network
+ *
+ * (Since 2.0.0's round 6c) What NeuroMZ Lab's network explorer draws, and the CLI's `show stages`, `show weights
+ * --stage` and `show values` print: a model's network as stages (columns of neurons: a layer, or a part of a layer such
+ * as a Transformer block's attention q, k, v, its output, its feed-forward layers), each stage's weights and biases for
+ * a range of its neurons, and the Input, Z and A of its neurons at one token of a text run through the model. Only the
+ * slices asked for are read: a model on a server sends only them (models.stages, models.stage_weights,
+ * models.stage_values: capability explore; an older server is refused in a sentence that says so, and the model is
+ * never downloaded); a model file opened with nmzc_explore_open_file is read slice by slice from the file (when the
+ * library can read the file so), without the whole network in memory.
+ *
+ * Input, Z and A of a neuron at a position: Input is what reaches it before its own bias and activation (a dense,
+ * kernel or table neuron: the weighted sum of its inputs, Z without the bias; a one-to-one neuron or one without
+ * weights: the value it reads); Z is after its own weight and bias (before the activation); A after its activation (A
+ * = Z when it has none). The library's neuromz.h says it per kind of stage.
+ *
+ * Numbers are 0-based here (stages, neurons, positions); the CLI shows stages and neurons from 1, as its --layer and
+ * --unit do, and positions from 0, as trace's --pos.
+ *
+ * The calls that read the model (open, weights, values) return 0, or 1 when they are refused or fail: nmzc_failure_get
+ * says why, as the commands say it (a server's own words in server_message, as it wrote them), and nothing of the
+ * object changed. They take the context's lock as a command does: a thread that calls while another thread's call
+ * into the same context runs waits for it (so a program may read slices on a thread of its own while its window
+ * thread runs commands; the calls run one after the other). nmzc_explore_stage_count and nmzc_explore_stage read what
+ * open read, which never changes: from any thread, at any time, without the lock; their texts are the object's, valid
+ * until nmzc_explore_close. nmzc_explore_is_stale: from any thread. nmzc_explore_labels: the object's memory, valid
+ * until the next nmzc_explore_values or nmzc_explore_close (read it on the thread that calls values, or while no values
+ * call runs). Close the object before nmzc_destroy, and not while another thread is in one of its calls. */
+typedef struct nmzc_explore nmzc_explore;
+
+/* what a stage's lines are (the library's nmz_links) */
+#define NMZC_LINKS_NONE 0       /* no weights: attention's mixing, pooling, the positions' encoding, a residual add */
+#define NMZC_LINKS_DENSE 1      /* neuron j reads every source neuron i through w[j][i] */
+#define NMZC_LINKS_ONE_TO_ONE 2 /* neuron j reads source neuron j (through a weight g[j] when it has one: layer norm) */
+#define NMZC_LINKS_KERNEL 3     /* a convolution: filter j reads input channel i through a kh x kw kernel (kernel numbers) */
+#define NMZC_LINKS_TABLE 4      /* an embedding: the source is the vocabulary; line t -> j is table[t][j] */
+
+typedef struct nmzc_stage {
+    const char *name;       /* "block 3 · ffn hidden": unique, the same in the library, the server, the CLI and Lab */
+    int layer;              /* the net's layer it belongs to (0-based) */
+    int source;             /* the stage it reads (-1: the net's input: the tokens, the input values) */
+    int64_t units;          /* its neurons (a sequence model's per position: a Transformer's d_model; a conv's filters) */
+    int64_t inputs;         /* the source's neurons (TABLE: the vocabulary's size; a first stage: the net's inputs) */
+    int links;              /* NMZC_LINKS_* */
+    int64_t kernel;         /* numbers per line: KERNEL kh*kw, else 1 (0 for NONE) */
+    int has_bias;           /* its neurons have biases */
+    int has_values;         /* Input/Z/A can be read for it (nmzc_explore_values) */
+    const char *activation; /* the activation of its A ("relu", "gelu", ...); NULL: A = Z */
+} nmzc_stage;
+
+/* one stage's neurons [from, from+count) at the position asked: each array of count floats, NULL to skip it */
+typedef struct nmzc_stage_ask {
+    int stage;
+    int64_t from, count;
+    float *input, *z, *a;
+} nmzc_stage_ask;
+
+/* the session's current model (here: the one loaded, as it is in memory; on a server: its model there) */
+NMZC_API int nmzc_explore_open(nmzc_ctx *ctx, nmzc_explore **out);
+/* a model file on this computer, read slice by slice when the library can (else loaded whole, as `load` would: the
+ * memory check refuses it when it does not fit); the session does not change. Values need the whole network: the first
+ * nmzc_explore_values loads it (the memory check refuses it in a sentence when it does not fit), and it is kept until
+ * nmzc_explore_close */
+NMZC_API int nmzc_explore_open_file(nmzc_ctx *ctx, const char *path, nmzc_explore **out);
+/* its stages (0 for NULL); stage s into *out: 0, or 1 when there is no such stage */
+NMZC_API int nmzc_explore_stage_count(const nmzc_explore *e);
+NMZC_API int nmzc_explore_stage(const nmzc_explore *e, int s, nmzc_stage *out);
+/* Stage s's neurons [from, from+count) and their source's neurons [in_from, in_from+in_count): w gets count x in_count x
+ * kernel floats, row-major (NULL: not asked), bias count floats (NULL: not asked; zeros when it has none). ONE_TO_ONE:
+ * the in_ range is the same neurons as from/count, and w gets count floats. TABLE: the in_ range is of the vocabulary
+ * (token ids). NONE: w is not asked for (it has none). */
+NMZC_API int nmzc_explore_weights(nmzc_explore *e, int s, int64_t from, int64_t count, int64_t in_from, int64_t in_count,
+                                  float *w, float *bias);
+/* One pass of a text through the model (the model's own text: n bytes, as nmzc_text_unescape gives a typed one; it is
+ * cut into tokens as `tokenize` cuts it, special tokens' texts read as those tokens; an empty text begins after the
+ * model's end of a text, as generate begins) and, for each ask, its neurons' Input, Z and A at token position pos
+ * (0-based; -1: the last). A text model reads its last context window: a position before it is refused, saying so. A
+ * model that does not read text is refused in a sentence (nmzc_explore_values_inputs). */
+NMZC_API int nmzc_explore_values(nmzc_explore *e, const char *text, size_t n, int64_t pos, nmzc_stage_ask *asks,
+                                 int n_asks);
+/* the same for a model that does not read text: one sample's n numbers (its inputs, as predict takes them); pos counts
+ * the stage's own positions (a map's pixels, row by row; a vector has one, which every pos gives) */
+NMZC_API int nmzc_explore_values_inputs(nmzc_explore *e, const float *x, int64_t n, int64_t pos, nmzc_stage_ask *asks,
+                                        int n_asks);
+/* the last values call's tokens, as `tokenize` shows them (UTF-8: a space ␣, a line break ⏎, \xNN a byte that is no
+ * whole character); *n their number (0 before a values call) */
+NMZC_API const char *const *nmzc_explore_labels(const nmzc_explore *e, size_t *n);
+/* the position the last values call read (pos -1: the last token's), -1 before one */
+NMZC_API int64_t nmzc_explore_pos(const nmzc_explore *e);
+/* 1 once a call was refused because the model changed since open (loaded again, trained, a new version on the server,
+ * its file written again); every later call is refused the same way: close it and open again. 0 otherwise: a refusal
+ * or failure then (a timeout, say) can be tried again */
+NMZC_API int nmzc_explore_is_stale(const nmzc_explore *e);
+/* (round 6c) A model file's values pass loads its whole network; after the pass it is kept for the next one only while
+ * its weights take at most max_bytes (-1, the default: kept until close; 0: freed after every pass), so that a program
+ * with a memory budget for its walk (NeuroMZ Lab's explore_memory_kb) does not hold a big model between passes. The
+ * session's own model and a server's are never held by the walk. */
+NMZC_API void nmzc_explore_keep(nmzc_explore *e, int64_t max_bytes);
+/* freed (NULL: nothing) */
+NMZC_API void nmzc_explore_close(nmzc_explore *e);
+
 /* ------------------------------------------------------------ the client configuration */
 
 /* client.conf's lines, read as the commands read them (one after the other, each whole: before 2.0.0's round 5a a

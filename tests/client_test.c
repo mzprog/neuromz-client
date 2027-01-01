@@ -69,6 +69,7 @@ static void buf_free(buf *b) { free(b->p); memset(b, 0, sizeof *b); }
 typedef struct tc {
     const char *name;
     buf out, err;
+    buf trace; /* NMZC_TRACE: NEUROMZ_TIMING's lines (round 6c) */
     char conf[1024], home[1024];
     const char *env_name[8], *env_val[8];
     int n_env;
@@ -139,6 +140,7 @@ static void on_write(void *user, int stream, const char *text, size_t n) {
     tc *t = user;
     if (stream == NMZC_OUT) buf_put(&t->out, text, n);
     else if (stream == NMZC_ERR) buf_put(&t->err, text, n);
+    else if (stream == NMZC_TRACE) buf_put(&t->trace, text, n);
 }
 
 static void on_event(void *user, const nmzc_event *ev) {
@@ -271,11 +273,13 @@ static int g_no_run_object; /* the next context keeps no steps */
 static int g_reply_timeout_ms; /* and waits so long for an answer when client.conf sets nothing (0: the program's) */
 static int g_read_password;    /* and reads a password with read_password (whole), not read_secret (a buffer) */
 static const char *g_program, *g_program_version; /* and names the program so (NULL: client_test 1.0) */
+static int g_timing; /* and has NEUROMZ_TIMING=1 from its start (read when the context is made; round 6c) */
 static void tc_init(tc *t, const char *name, const char *dir, int progress) {
     nmzc_callbacks cb;
     nmzc_options o;
     memset(t, 0, sizeof *t);
     t->name = name;
+    if (g_timing) tc_env(t, "NEUROMZ_TIMING", "1");
     snprintf(t->conf, sizeof t->conf, "%s/client.conf", dir);
     snprintf(t->home, sizeof t->home, "%s/home", dir);
     memset(&cb, 0, sizeof cb);
@@ -305,6 +309,7 @@ static void tc_free(tc *t) {
     nmzc_destroy(t->ctx);
     buf_free(&t->out);
     buf_free(&t->err);
+    buf_free(&t->trace);
 }
 
 /* a line as the shell takes it; out and err hold what it wrote */
@@ -3433,6 +3438,8 @@ static void test_vocab_local(void) {
     CHECK(&t, run(&t, "new text 32 16:embed 16 96:out --seed 1") == 0 && run(&t, "tokenize héé") == 0 &&
                   has(&t.out, "3 characters") && strstr(tres(t.ctx), "\"unknown\": 2"),
           "a character model: its characters, -1 for those it lacks (%s)", tres(t.ctx));
+    CHECK(&t, run(&t, "tokenize 'a\\nb'") == 0 && has(&t.out, "3 characters") && strstr(tres(t.ctx), "\"unknown\": 0"),
+          "tokenize reads \\n as a line break, as generate does (round 6c) (%s)", tres(t.ctx));
     CHECK(&t, run(&t, "vocab remove a --yes") == 1 && has(&t.err, "no tokenizer"), "vocab remove on a character model");
     CHECK(&t, run(&t, "predict hel --top 2") == 0 && has(&t.out, "The 2 most likely next characters"), "predict TEXT, characters");
     /* validation loss per file, the counts as options */
@@ -3702,6 +3709,411 @@ static void test_steps_local(void) {
     CHECK(&t, run(&t, "generate --top 3") == 1 && has(&t.err, "needs a text model"), "a model of numbers: refused (%s)",
           buf_s(&t.err));
     tc_free(&t);
+}
+
+/* ------------------------------------------------------------ (round 6c) the network explorer */
+
+static int same_floats(const float *a, const float *b, size_t n) {
+    size_t k;
+    for (k = 0; k < n; k++)
+        if (memcmp(&a[k], &b[k], sizeof *a)) return 0;
+    return 1;
+}
+
+/* the checks of a text model's walk (here, or on a server), against a walk through its file here (ref, or NULL) */
+static void explore_checks(tc *t, const char *what, nmzc_explore *e, nmzc_explore *ref) {
+    int n = nmzc_explore_stage_count(e), s, dense = -1, one = -1, ffn = -1, k, unique = 1, same = 1;
+    nmzc_stage st, st2;
+    nmzc_failure f;
+    float w[64 * 64], b[64], w2[64 * 64], b2[64];
+    CHECK(t, n > 8 && nmzc_explore_stage(e, 0, &st) == 0 && st.links == NMZC_LINKS_TABLE && st.source == -1 &&
+                  st.inputs == 14 && st.units == 16 && !st.has_bias && st.has_values,
+          "%s: the stages, the first an embedding of the vocabulary (%d stages)", what, n);
+    CHECK(t, nmzc_explore_stage(e, n, &st) == 1 && nmzc_explore_stage(e, -1, &st) == 1 && nmzc_explore_stage(NULL, 0, &st) == 1,
+          "%s: no stage past the last", what);
+    for (s = 0; s < n; s++) {
+        nmzc_explore_stage(e, s, &st);
+        if (st.links == NMZC_LINKS_DENSE && dense < 0 && st.has_bias) dense = s;
+        if (st.links == NMZC_LINKS_ONE_TO_ONE && one < 0) one = s;
+        if (strstr(st.name, "ffn hidden") && ffn < 0) ffn = s;
+        for (k = 0; k < s; k++) {
+            nmzc_explore_stage(e, k, &st2);
+            unique &= strcmp(st.name, st2.name) != 0;
+        }
+        if (ref) {
+            nmzc_explore_stage(ref, s, &st2);
+            same &= !strcmp(st.name, st2.name) && st.layer == st2.layer && st.source == st2.source && st.units == st2.units &&
+                    st.inputs == st2.inputs && st.links == st2.links && st.kernel == st2.kernel &&
+                    st.has_bias == st2.has_bias && st.has_values == st2.has_values &&
+                    !st.activation == !st2.activation && (!st.activation || !strcmp(st.activation, st2.activation));
+        }
+    }
+    CHECK(t, unique && dense > 0 && one > 0 && ffn > 0, "%s: names unique; dense, one-to-one and ffn stages (%d %d %d)", what,
+          dense, one, ffn);
+    if (ref) CHECK(t, same && nmzc_explore_stage_count(ref) == n, "%s: the same stages as the file's here", what);
+    if (dense < 0 || one < 0 || ffn < 0) return;
+    nmzc_explore_stage(e, dense, &st);
+    CHECK(t, nmzc_explore_weights(e, dense, 2, 3, 1, 5, w, b) == 0, "%s: a dense slice: neurons 2-4, inputs 1-5", what);
+    if (ref)
+        CHECK(t, nmzc_explore_weights(ref, dense, 2, 3, 1, 5, w2, b2) == 0 && same_floats(w, w2, 15) && same_floats(b, b2, 3),
+              "%s: ... the numbers of the file's slice here, bit for bit", what);
+    {
+        float all[16 * 16];
+        int ok = nmzc_explore_weights(e, dense, 0, st.units, 0, st.inputs, all, NULL) == 0, j, i;
+        for (j = 0; ok && j < 3; j++)
+            for (i = 0; i < 5; i++) ok &= !memcmp(&all[(2 + j) * st.inputs + 1 + i], &w[j * 5 + i], sizeof(float));
+        CHECK(t, st.units <= 16 && st.inputs <= 16 && ok, "%s: the slice is its place in the whole stage", what);
+    }
+    CHECK(t, nmzc_explore_weights(e, dense, 0, 2, 0, 0, NULL, b) == 0, "%s: the biases alone", what);
+    CHECK(t, nmzc_explore_weights(e, one, 1, 4, 1, 4, w, b) == 0, "%s: a one-to-one slice (its gains and biases)", what);
+    CHECK(t, nmzc_explore_weights(e, dense, 0, st.units + 1, 0, 1, w, b) == 1 && !nmzc_explore_is_stale(e),
+          "%s: a range past its neurons: refused, not stale", what);
+    tfail(t->ctx, &f);
+    CHECK(t, f.failed && f.message[0] && !strstr(f.message, "error:"), "%s: ... in a sentence (%s)", what, f.message);
+    CHECK(t, nmzc_explore_weights(e, n + 3, 0, 1, 0, 1, w, b) == 1, "%s: no such stage: refused", what);
+    { /* the values of a text: labels, the last position, A = gelu(Z) of the ffn */
+        float in[64], z[64], a[64], in2[64], z2[64], a2[64];
+        nmzc_stage_ask ask[2];
+        size_t nl = 0;
+        const char *const *lb;
+        nmzc_explore_stage(e, ffn, &st);
+        memset(ask, 0, sizeof ask);
+        ask[0].stage = ffn, ask[0].from = 0, ask[0].count = 8, ask[0].input = in, ask[0].z = z, ask[0].a = a;
+        ask[1].stage = 0, ask[1].from = 2, ask[1].count = 3, ask[1].z = z2;
+        CHECK(t, nmzc_explore_values(e, "an\n", 3, -1, ask, 2) == 0, "%s: the values of a text at its last token", what);
+        lb = nmzc_explore_labels(e, &nl);
+        CHECK(t, nl == 3 && lb && !strcmp(lb[0], "a") && !strcmp(lb[1], "n") && nmzc_explore_pos(e) == 2,
+              "%s: its tokens and the position read (%zu, %lld)", what, nl, (long long)nmzc_explore_pos(e));
+        {
+            int ok = st.activation && !strcmp(st.activation, "gelu"), j;
+            for (j = 0; ok && j < 8; j++) {
+                double g = 0.5 * z[j] * (1 + erf(z[j] / sqrt(2.0)));
+                ok = fabs(g - a[j]) < 1e-4 + 1e-3 * fabs(g);
+            }
+            CHECK(t, ok, "%s: A = gelu(Z) at the ffn (%s)", what, st.activation ? st.activation : "none");
+        }
+        if (ref) {
+            memset(ask, 0, sizeof ask);
+            ask[0].stage = ffn, ask[0].from = 0, ask[0].count = 8, ask[0].input = in2, ask[0].z = a2;
+            CHECK(t, nmzc_explore_values(ref, "an\n", 3, -1, ask, 1) == 0 && same_floats(in, in2, 8) &&
+                          fabs(a2[3] - z[3]) < 1e-5,
+                  "%s: ... the numbers of the file's pass here", what);
+        }
+        memset(ask, 0, sizeof ask);
+        ask[0].stage = ffn, ask[0].from = 0, ask[0].count = 2, ask[0].a = a;
+        CHECK(t, nmzc_explore_values(e, "an", 2, 0, ask, 1) == 0 && nmzc_explore_pos(e) == 0 &&
+                      (nmzc_explore_labels(e, &nl), nl == 2),
+              "%s: at position 0 (%zu tokens)", what, nl);
+        CHECK(t, nmzc_explore_values(e, "an", 2, 7, ask, 1) == 1 && !nmzc_explore_is_stale(e),
+              "%s: a position past the text: refused, not stale", what);
+        tfail(t->ctx, &f);
+        CHECK(t, strstr(f.message, "position") != NULL, "%s: ... saying so (%s)", what, f.message);
+        CHECK(t, nmzc_explore_values(e, "", 0, -1, ask, 1) == 0 && (nmzc_explore_labels(e, &nl), nl == 1),
+              "%s: an empty text begins after the end of a text (%zu)", what, nl);
+        CHECK(t, nmzc_explore_values(e, "zq", 2, -1, ask, 1) == 1, "%s: a character the model lacks: refused", what);
+        { /* (round 6c) a walk that may keep nothing loads the file's net for each pass, and gives the same numbers */
+            float k1[2], k2[2];
+            memset(ask, 0, sizeof ask);
+            ask[0].stage = ffn, ask[0].from = 0, ask[0].count = 2, ask[0].a = k1;
+            nmzc_explore_keep(e, 0);
+            CHECK(t, nmzc_explore_values(e, "an", 2, -1, ask, 1) == 0, "%s: keep 0: a pass", what);
+            ask[0].a = k2;
+            CHECK(t, nmzc_explore_values(e, "an", 2, -1, ask, 1) == 0 && same_floats(k1, k2, 2),
+                  "%s: keep 0: the next pass, the same numbers", what);
+            nmzc_explore_keep(e, -1);
+        }
+    }
+}
+
+static void test_explore_local(void) {
+    tc t;
+    char dir[1100], names[1200], file[1200], file2[1200];
+    nmzc_explore *e = NULL, *fe = NULL;
+    nmzc_failure f;
+    size_t n = 9;
+    char *u;
+    u = nmzc_text_unescape("a\\nb\\\\c\\td", &n); /* (the CLI's reading: \n and \\, any other backslash stays) */
+    CHECK(NULL, u && n == 8 && !memcmp(u, "a\nb\\c\\td", 9), "nmzc_text_unescape: \\n, \\\\, \\t stays (%s)", u ? u : "");
+    nmzc_free(u);
+    u = nmzc_text_unescape(NULL, &n);
+    CHECK(NULL, u && n == 0 && !u[0], "nmzc_text_unescape(NULL): an empty text");
+    nmzc_free(u);
+    nmzc_free(NULL);
+    snprintf(dir, sizeof dir, "%s/explore", g_dir);
+    mkdir(dir, 0700);
+    path_in(names, sizeof names, dir, "names.txt");
+    path_in(file, sizeof file, dir, "ex.nmz");
+    path_in(file2, sizeof file2, dir, "ex2.nmz");
+    write_file(names, "anna\nbob\ncarl\ndave\nemma\nfrank\nanna\nbob\ncarl\ndave\nemma\nfrank\nanna\nbob\ncarl\n"
+                      "dave\nemma\nfrank\nanna\nbob\ncarl\ndave\nemma\nfrank\nanna\nbob\ncarl\ndave\nemma\nfrank\n");
+    tc_init(&t, "explore, local", dir, 0);
+    CHECK(&t, nmzc_explore_open(t.ctx, &e) == 1 && !e, "no model: nmzc_explore_open refused");
+    tfail(t.ctx, &f);
+    CHECK(&t, strstr(f.message, "no model") != NULL, "... saying so (%s)", f.message);
+    CHECK(&t, run(&t, "show stages") == 1 && has(&t.err, "no model"), "show stages: no model (%s)", buf_s(&t.err));
+    CHECK(&t, nmzc_explore_open_file(t.ctx, file, &e) == 1 && !e, "no such file: refused");
+    CHECK(&t, run(&t, "new text 32 16:embed 16 14:out --vocab %s --seed 1", names) == 0 && run(&t, "save %s", file) == 0,
+          "a Transformer of characters, saved (%s)", buf_s(&t.err));
+    CHECK(&t, nmzc_explore_open(t.ctx, &e) == 0 && e && !nmzc_explore_is_stale(e), "nmzc_explore_open: the session's model");
+    CHECK(&t, nmzc_explore_open_file(t.ctx, file, &fe) == 0 && fe, "nmzc_explore_open_file: its file, slice by slice");
+    if (e) explore_checks(&t, "here", e, fe);
+    if (fe) explore_checks(&t, "its file", fe, NULL);
+    /* the CLI's views */
+    CHECK(&t, run(&t, "show stages") == 0 && has(&t.out, "layer 1 · embedding") && has(&t.out, "block 1 · ffn hidden") &&
+                  strstr(tres(t.ctx), "\"stages\": [{\"stage\": 1, \"name\": \"layer 1 · embedding\", \"layer\": 0, \"source\": 0"),
+          "show stages (%s)", buf_s(&t.out));
+    CHECK(&t, run(&t, "show weights --stage 1 --units 2-3 --tokens 0-4") == 0 && has(&t.out, "neurons 2-3 of 16, tokens 0-4") &&
+                  strstr(tres(t.ctx), "\"links\": \"table\"") && strstr(tres(t.ctx), "\"tokens\": [0, 4]") &&
+                  strstr(tres(t.ctx), "\"weights\": [["),
+          "show weights --stage 1 --tokens (%s%s)", buf_s(&t.out), buf_s(&t.err));
+    CHECK(&t, run(&t, "show weights --stage 1 --inputs 1-2") == 1 && has(&t.err, "give --tokens"),
+          "--inputs of an embedding: refused, --tokens named (%s)", buf_s(&t.err));
+    CHECK(&t, run(&t, "show weights --stage 'block 1 . ffn hidden' --units 1 --inputs 3-4") == 0 &&
+                  has(&t.out, "neurons 1-1 of 64, inputs 3-4 of 16") && strstr(tres(t.ctx), "\"bias\": ["),
+          "a stage by its name, the dot typed as . (%s%s)", buf_s(&t.out), buf_s(&t.err));
+    CHECK(&t, run(&t, "show weights --stage 0") == 1 && has(&t.err, "stages 1 to") &&
+                  run(&t, "show weights --stage 3 --units 5-2") == 1 && has(&t.err, "give a range A-B"),
+          "stage 0 and a backward range: refused (%s)", buf_s(&t.err));
+    CHECK(&t, run(&t, "show values --text an\\n --stage 'block 1 · ffn hidden' --units 1-4") == 0 &&
+                  has(&t.out, "The text in 3 tokens: a n ⏎") && has(&t.out, "at position 2 (from 0): ⏎") &&
+                  strstr(tres(t.ctx), "\"text\": \"an\\n\"") && strstr(tres(t.ctx), "\"units\": [1, 4], \"input\": ["),
+          "show values --text (\\n read as a line break) (%s%s)", buf_s(&t.out), buf_s(&t.err));
+    CHECK(&t, run(&t, "show values --text an --pos 0 --stage 3 --file %s", file) == 0 && has(&t.out, "at position 0"),
+          "show values --file (%s)", buf_s(&t.err));
+    CHECK(&t, run(&t, "show values --stage 3") == 1 && has(&t.err, "needs the text"), "show values without a text: refused");
+    CHECK(&t, run(&t, "show stages --units 1") == 1 && run(&t, "show weights --stage 2 --text a") == 1,
+          "options of another view: refused");
+    /* stale: the model trained here, its file written again */
+    CHECK(&t, e && run(&t, "train %s --epochs 1", names) == 0, "the session's model trained (%s)", buf_s(&t.err));
+    if (e) {
+        float w[4];
+        CHECK(&t, nmzc_explore_weights(e, 0, 0, 1, 0, 1, w, NULL) == 1 && nmzc_explore_is_stale(e) == 1,
+              "after training: the walk begun before is stale");
+        tfail(t.ctx, &f);
+        CHECK(&t, strstr(f.message, "changed since its network was opened") != NULL, "... saying so (%s)", f.message);
+        CHECK(&t, nmzc_explore_stage_count(e) > 0, "... its stages still readable");
+    }
+    nmzc_explore_close(e);
+    CHECK(&t, nmzc_explore_open(t.ctx, &e) == 0 && e && run(&t, "load %s", file) == 0 &&
+                  nmzc_explore_values(e, "a", 1, -1, NULL, 0) == 1 && nmzc_explore_is_stale(e),
+          "load: stale too");
+    nmzc_explore_close(e);
+    e = NULL;
+    if (fe) {
+        float w[4];
+        sleep_ms(20);
+        CHECK(&t, run(&t, "save %s", file2) == 0 && rename(file2, file) == 0 &&
+                      nmzc_explore_weights(fe, 0, 0, 1, 0, 1, w, NULL) == 1 && nmzc_explore_is_stale(fe),
+              "its file written again: the file's walk is stale");
+    }
+    nmzc_explore_close(fe);
+    fe = NULL;
+    /* a model of numbers: values with a sample's numbers */
+    CHECK(&t, run(&t, "new 4 8:relu 3:softmax --loss ce --seed 1") == 0 && nmzc_explore_open(t.ctx, &e) == 0 && e,
+          "a model of numbers: opened");
+    if (e) {
+        float x[4] = {1, 2, 3, 4}, z[8], a[8];
+        nmzc_stage_ask ask;
+        nmzc_stage st;
+        int ok;
+        memset(&ask, 0, sizeof ask);
+        ask.stage = 0, ask.count = 8, ask.z = z, ask.a = a;
+        CHECK(&t, nmzc_explore_stage_count(e) == 2 && nmzc_explore_stage(e, 0, &st) == 0 && st.links == NMZC_LINKS_DENSE &&
+                      st.inputs == 4 && st.activation && !strcmp(st.activation, "relu"),
+              "two stages, the first dense + relu of the 4 inputs");
+        ok = nmzc_explore_values_inputs(e, x, 4, 0, &ask, 1) == 0;
+        for (n = 0; ok && n < 8; n++) ok = a[n] == (z[n] > 0 ? z[n] : 0);
+        CHECK(&t, ok, "nmzc_explore_values_inputs: A = relu(Z)");
+        CHECK(&t, nmzc_explore_values(e, "ab", 2, -1, &ask, 1) == 1, "a text to a model of numbers: refused");
+        tfail(t.ctx, &f);
+        CHECK(&t, strstr(f.message, "does not read text") != NULL, "... saying so (%s)", f.message);
+        CHECK(&t, nmzc_explore_values_inputs(e, x, 3, 0, &ask, 1) == 1, "3 numbers to a model of 4: refused");
+    }
+    CHECK(&t, run(&t, "show values 1 2 3 4 --stage 2") == 0 && has(&t.out, "The sample's 4 numbers") &&
+                  strstr(tres(t.ctx), "\"inputs\": [1, 2, 3, 4]"),
+          "show values X1 ... Xn (%s%s)", buf_s(&t.out), buf_s(&t.err));
+    nmzc_explore_close(e);
+    nmzc_explore_close(NULL);
+    tc_free(&t);
+}
+
+/* (round 6c) a byte 0x00 in a server job's sample (printed whole, kept across a restart of the server) and in chat's
+ * history on a server (the next turn's prompt has the whole answer) */
+static void nul_conf(tc *t, int port, const char *tok) {
+    char conf[600];
+    snprintf(conf, sizeof conf, "default = srv\n[srv]\nhost = 127.0.0.1:%d\ntoken = %s\nsave = server\n", port, tok);
+    write_file(t->conf, conf);
+    chmod(t->conf, 0600);
+}
+
+static int g_nul_old; /* the server is older than round 6c: it cuts a job's sample at a 0x00 itself */
+static int out_has_nul_after(const buf *b, const char *s) {
+    const char *p = strstr(buf_s(b), s); /* (strstr stops at the first 0x00: s comes before it) */
+    return p && (g_nul_old || memchr(p, '\0', b->n - (size_t)(p - b->p)) != NULL);
+}
+
+static void test_nul_server(void) {
+    server s;
+    tc t;
+    char dir[1100], tok_path[1200], vocab[1200], port_file[1200];
+    const char *tok = "client-test-r6c-nul-0123456789abcdef";
+    FILE *f;
+    int k, old;
+    memset(&s, 0, sizeof s);
+    snprintf(dir, sizeof dir, "%s/r6c-nul", g_dir);
+    mkdir(dir, 0700);
+    path_in(tok_path, sizeof tok_path, dir, "tokens.conf");
+    {
+        char line[200];
+        snprintf(line, sizeof line, "admin admin %s\n", tok);
+        write_file(tok_path, line);
+    }
+    path_in(vocab, sizeof vocab, dir, "nul2.txt");
+    f = fopen(vocab, "wb");
+    for (k = 0; f && k < 10; k++) fwrite("a\0b\nU:A:\n", 1, 9, f);
+    if (f) fclose(f);
+    if (server_start(&s, "r6c-nul", NULL, NULL)) {
+        CHECK(NULL, 0, "the test server did not start (see %s/server.out)", s.dir);
+        server_stop(&s);
+        return;
+    }
+    tc_init(&t, "0x00, server", dir, 0);
+    nul_conf(&t, s.port, tok);
+    CHECK(&t, run(&t, "new text 64 8:embed 8 7:out --vocab %s --seed 1 --name nulm", vocab) == 0,
+          "a model whose vocabulary has the byte 0x00, on the server (%s)", buf_s(&t.err));
+    old = g_nul_old = nmzc_has(t.ctx, "explore") != 1;
+    if (old) printf("(0x00, server: an older server, which cuts a job's sample there itself: the sample is not checked)\n");
+    CHECK(&t, run(&t, "load nulm") == 0 && run(&t, "train %s --epochs 1 --sample a --sample-length 30", vocab) == 0 &&
+                  out_has_nul_after(&t.out, "sample after epoch 1: a"),
+          "train --sample on the server: the sample printed whole, its 0x00 too (%s%s)", buf_s(&t.out), buf_s(&t.err));
+    CHECK(&t, run(&t, "jobs show j1") == 0 && out_has_nul_after(&t.out, "sample after epoch 1: a"),
+          "jobs show: the sample whole (%s)", buf_s(&t.err));
+    CHECK(&t, run(&t, "set chat-user U: chat-agent A:") == 0 &&
+                  run(&t, "chat --say a --say b --length 10 --temperature 3 --seed 1") == 0,
+          "chat on the server (%s)", buf_s(&t.err));
+    {
+        const char *r = tres(t.ctx), *a = strstr(r, "\"agent\": \""), *z = a ? strstr(a, "\\u0000") : NULL;
+        const char *c2 = strstr(r, "\"cached\": "), *c3 = c2 ? strstr(c2 + 1, "\"cached\": ") : NULL;
+        long cached = c3 ? strtol(c3 + 10, NULL, 10) : -1;
+        /* (the history U:a\nA:ANSWER\nU:b\nA:: all of the answer before its 0x00 is 6 + that many; a 6c server caches
+         * the prompt whole, past the 0x00; an older one reads the prompt as a C string, cut there) */
+        long before = a && z ? (long)strlen("U:a\nA:") + (long)(z - (a + 10)) : -1; /* (no other escape before it) */
+        if (a && z)
+            CHECK(&t, old ? cached >= 0 : cached > before + 1,
+                  "chat's history on the server: the answer whole, past its 0x00 (cached %ld, the bytes before it %ld)",
+                  cached, before);
+        else
+            printf("(0x00, server: the first answer has no 0x00 here: %s)\n", r);
+    }
+    tc_free(&t);
+    server_stop(&s);
+    /* the server again, on the same folders: the job's sample as it was */
+    path_in(port_file, sizeof port_file, s.dir, "port");
+    unlink(port_file);
+    s.port = 0;
+    if (server_start(&s, "r6c-nul", NULL, NULL)) {
+        CHECK(NULL, 0, "the test server did not start again (see %s/server.out)", s.dir);
+        server_stop(&s);
+        return;
+    }
+    tc_init(&t, "0x00, server again", dir, 0);
+    nul_conf(&t, s.port, tok);
+    CHECK(&t, run(&t, "jobs show j1") == 0 && out_has_nul_after(&t.out, "sample after epoch 1: a"),
+          "after a restart of the server: the job's sample whole, its 0x00 too (%s%s)", buf_s(&t.out), buf_s(&t.err));
+    CHECK(&t, old || strstr(tres(t.ctx), "\\u0000") != NULL,
+          "... and in --json, as \\u0000");
+    tc_free(&t);
+    server_stop(&s);
+}
+
+/* the explorer on a server (this build's), or round 4a's refusal */
+static void test_explore_server(void) {
+    server s;
+    tc t, u;
+    char dir[1100], tok_path[1200], conf[2400], names[1200], saved[1200], here[1200];
+    const char *tok = "client-test-r6c-token-0123456789abcdef";
+    nmzc_explore *e = NULL, *le = NULL;
+    nmzc_failure f;
+    int old;
+    memset(&s, 0, sizeof s);
+    snprintf(dir, sizeof dir, "%s/r6c-srv", g_dir);
+    mkdir(dir, 0700);
+    path_in(tok_path, sizeof tok_path, dir, "tokens.conf");
+    snprintf(conf, sizeof conf, "admin admin %s\n", tok);
+    write_file(tok_path, conf);
+    if (server_start(&s, "r6c-srv", NULL, NULL)) {
+        CHECK(NULL, 0, "the test server did not start (see %s/server.out)", s.dir);
+        server_stop(&s);
+        return;
+    }
+    path_in(names, sizeof names, dir, "names.txt");
+    write_file(names, "anna\nbob\ncarl\ndave\nemma\nfrank\nanna\nbob\ncarl\ndave\nemma\nfrank\nanna\nbob\ncarl\n"
+                      "dave\nemma\nfrank\nanna\nbob\ncarl\ndave\nemma\nfrank\nanna\nbob\ncarl\ndave\nemma\nfrank\n");
+    g_timing = 1;
+    tc_init(&t, "explore, server", dir, 0);
+    g_timing = 0;
+    snprintf(conf, sizeof conf, "default = srv\n[srv]\nhost = 127.0.0.1:%d\ntoken = %s\nsave = server\ncompress = no\n",
+             s.port, tok);
+    write_file(t.conf, conf);
+    chmod(t.conf, 0600);
+    {
+        char *argv[] = {"client_test", NULL};
+        int shell = 0;
+        CHECK(NULL, nmzc_start(t.ctx, 1, argv, &shell) == 0, "round 6c: a session on the server");
+    }
+    old = nmzc_has(t.ctx, "explore") != 1;
+    printf("(explore, server: %s)\n", old ? "an older server: the refusals" : "this build's");
+    CHECK(&t, run(&t, "new text 32 16:embed 16 14:out --vocab %s --seed 1 --name r6c-ex", names) == 0,
+          "a Transformer on the server (%s)", buf_s(&t.err));
+    if (old) {
+        CHECK(&t, nmzc_explore_open(t.ctx, &e) == 1 && !e, "nmzc_explore_open: refused");
+        tfail(t.ctx, &f);
+        CHECK(&t, strstr(f.message, "older than the network explorer") != NULL, "... the server is older (%s)", f.message);
+        CHECK(&t, run(&t, "show stages") == 1 && has(&t.err, "older than the network explorer") &&
+                      !has(&t.err, "capability"),
+              "show stages: refused in a plain sentence (%s)", buf_s(&t.err));
+        CHECK(&t, run(&t, "show weights --stage 2") == 1 && has(&t.err, "older") &&
+                      run(&t, "show values --text an --stage 2") == 1 && has(&t.err, "older"),
+              "show weights --stage, show values: refused (%s)", buf_s(&t.err));
+        tc_free(&t);
+        server_stop(&s);
+        return;
+    }
+    buf_clear(&t.trace);
+    CHECK(&t, run(&t, "show weights --stage 'block 1 · ffn hidden' --units 1-2 --inputs 1-3") == 0 &&
+                  has(&t.out, "neurons 1-2 of 64, inputs 1-3 of 16"),
+          "show weights --stage on the server (%s%s)", buf_s(&t.out), buf_s(&t.err));
+    CHECK(&t, has(&t.trace, "models.stages") && has(&t.trace, "models.stage_weights") && !has(&t.trace, "models.download") &&
+                  !has(&t.trace, "models.parameters") && !has(&t.trace, "models.describe") && t.bytes[NMZC_TRANSFER_RECEIVING] == 0,
+          "... the slice alone: the model is not downloaded, nor its structure (%s)", buf_s(&t.trace));
+    buf_clear(&t.trace);
+    CHECK(&t, run(&t, "show values --text an --stage 3 --units 1-2") == 0 && has(&t.out, "The text in 2 tokens: a n") &&
+                  has(&t.trace, "models.stage_values") && !has(&t.trace, "models.download"),
+          "show values on the server (%s%s)", buf_s(&t.out), buf_s(&t.err));
+    CHECK(&t, run(&t, "show stages") == 0 && has(&t.out, "block 1 · attention q"), "show stages there (%s)", buf_s(&t.out));
+    CHECK(&t, nmzc_explore_open(t.ctx, &e) == 0 && e, "nmzc_explore_open on the server");
+    path_in(saved, sizeof saved, dir, "r6c-ex.nmz");
+    CHECK(&t, run(&t, "save %s", saved) == 0, "the model downloaded, to compare (%s)", buf_s(&t.err));
+    path_in(here, sizeof here, dir, "here");
+    mkdir(here, 0700);
+    tc_init(&u, "explore, the server's model here", here, 0);
+    CHECK(&u, nmzc_explore_open_file(u.ctx, saved, &le) == 0 && le, "its file here");
+    if (e) explore_checks(&t, "server", e, le);
+    if (e) { /* the model changed on the server: a new revision, stale */
+        float w[4];
+        CHECK(&t, run(&t, "train %s --epochs 1", names) == 0, "the model trained there (%s)", buf_s(&t.err));
+        CHECK(&t, nmzc_explore_weights(e, 0, 0, 1, 0, 1, w, NULL) == 1 && nmzc_explore_is_stale(e) == 1,
+              "the walk begun before is stale");
+        tfail(t.ctx, &f);
+        CHECK(&t, strstr(f.message, "changed since its network was opened") != NULL, "... saying so (%s)", f.message);
+    }
+    nmzc_explore_close(e);
+    nmzc_explore_close(le);
+    CHECK(&t, run(&t, "show weights --stage 3 --file %s --units 1", saved) == 0 && has(&t.out, "neurons 1-1"),
+          "--file FILE on a server profile: the file here (%s)", buf_s(&t.err));
+    tc_free(&u);
+    tc_free(&t);
+    server_stop(&s);
 }
 
 static void test_round6a_server(void) {
@@ -4113,8 +4525,11 @@ int main(int argc, char **argv) {
     TEST(test_wide_layouts);
     TEST(test_vocab_local); /* (round 6a) */
     TEST(test_steps_local); /* (round 6b) */
+    TEST(test_explore_local); /* (round 6c) */
     if (g_server) {
         TEST(test_round6a_server); /* (round 6a: this server's, or round 4a's refusals) */
+        TEST(test_explore_server); /* (round 6c: this server's, or round 4a's refusals) */
+        TEST(test_nul_server);     /* (round 6c) */
         TEST(test_sizes_server); /* (with --server PATH of round 4a's server: the refusals; of this one: read whole) */
         TEST(test_names_server); /* (the same for the fixed limits of names and counts, round 5c) */
         TEST(test_words_server); /* (every option in every place of a line, round 5d) */

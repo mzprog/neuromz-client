@@ -749,6 +749,7 @@ int cmd_show(nmzci_state *st, int argc, char **argv) {
     nmzci_data_opts dop;
     char *desc;
     nmz_norm norm;
+    if (nmzci_is_explore_view(argc, argv)) return nmzci_show_explore(st, argc, argv); /* (round 6c) the network's stages */
     if (argc > 1 && !strcmp(argv[1], "storage")) /* show storage */
         return fail("`show storage` is a server's: what you keep there against your quota (--profile SERVER)%s", "");
     if (argc > 1 && !strcmp(argv[1], "device")) {
