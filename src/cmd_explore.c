@@ -290,6 +290,20 @@ typedef struct ex_input {
     int64_t nx;
 } ex_input;
 
+/* (round 6d) the position a pass of a model of numbers reads at stage s for pos, as the library resolves it: a
+ * vector has one position (every pos gives it), a sequence [T, F] T, a map [C, H, W] H·W (pos -1: the last). The
+ * stage's layer's output tells; -1 when the net cannot (no such stage or layer) */
+static int64_t numbers_pos(const nmz_net *net, int s, int64_t pos) {
+    nmz_stage g;
+    const nmz_layer *l;
+    int64_t P = 1;
+    if (!net || nmz_net_stage(net, s, &g) != NMZ_OK || !(l = nmz_net_layer((nmz_net *)net, g.layer))) return -1;
+    if (l->out_rank == 2) P = l->out_shape[0];
+    else if (l->out_rank >= 3) P = l->out_shape[l->out_rank - 2] * l->out_shape[l->out_rank - 1];
+    if (P <= 1) return 0;
+    return pos < 0 ? P - 1 : pos;
+}
+
 static int values_remote(nmzci_state *st, nmzc_explore *e, const ex_input *in, int64_t pos, nmzc_stage_ask *asks,
                          int n_asks) {
     req r;
@@ -376,6 +390,12 @@ static int values_remote(nmzci_state *st, nmzc_explore *e, const ex_input *in, i
     }
     e->pos = nmzp_get_int(rp.v, "pos", &p) ? p : pos < 0 && !in->x ? (int64_t)e->n_labels - 1 : pos;
     nmzci_reply_free(&rp);
+    if (in->x && n_asks > 0 && e->pos < 0) { /* (round 6d) a server before it echoed pos -1 as -1: resolved here from
+                                               * the model's structure, as the library resolves it */
+        int64_t rq = -1;
+        if (!nmzci_fetch(st)) rq = numbers_pos(st->net, asks[0].stage, pos);
+        if (rq >= 0) e->pos = rq;
+    }
     return 0;
 }
 
@@ -446,7 +466,7 @@ static int values_here(nmzci_state *st, nmzc_explore *e, const ex_input *in, int
     nmz_unit_span *sp = NULL;
     nmz_stage_ask *la;
     nmz_tensor x = NMZ_TENSOR_EMPTY;
-    int64_t cnt = 0, k;
+    int64_t cnt = 0, k, resolved = -1;
     int *ids = NULL, ascii = nmzci_print_is_ascii(), q;
     nmz_status rc;
     if (!net) return 1;
@@ -491,7 +511,18 @@ static int values_here(nmzci_state *st, nmzc_explore *e, const ex_input *in, int
         la[q].z = asks[q].z;
         la[q].a = asks[q].a;
     }
+#ifdef NMZ_HAVE_COLLECTIONS /* (round 6d's library: the position each ask was read at) */
+    {
+        int64_t *at = calloc((size_t)n_asks + 1, sizeof *at);
+        rc = at ? nmz_net_stage_values_at(net, in->x ? NULL : ids, cnt, in->x ? &x : NULL, pos, la, n_asks, at)
+                : nmz_net_stage_values(net, in->x ? NULL : ids, cnt, in->x ? &x : NULL, pos, la, n_asks);
+        resolved = at && n_asks > 0 ? at[0] : -1; /* (no memory for it: the position given, as before) */
+        free(at);
+    }
+#else
     rc = nmz_net_stage_values(net, in->x ? NULL : ids, cnt, in->x ? &x : NULL, pos, la, n_asks);
+    resolved = in->x && n_asks > 0 ? numbers_pos(net, asks[0].stage, pos) : -1;
+#endif
     free(la);
     nmz_tensor_free(&x);
     if (rc != NMZ_OK) {
@@ -499,8 +530,8 @@ static int values_here(nmzci_state *st, nmzc_explore *e, const ex_input *in, int
         return nmzci_fail("%s", nmz_last_error()); /* (a position outside the text, the memory check: its sentence) */
     }
     labels_free(e);
-    if (in->x) {
-        e->pos = pos < 0 ? 0 : pos;
+    if (in->x) { /* (round 6d: it was 0 for pos -1 at any stage, and pos itself on a vector's one position) */
+        e->pos = resolved >= 0 ? resolved : pos < 0 ? 0 : pos;
         return 0;
     }
     if (!(e->labels = calloc((size_t)cnt, sizeof *e->labels))) {

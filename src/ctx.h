@@ -97,6 +97,7 @@ struct nmzc_ctx {
     int64_t page_size; /* client.conf's page_size (round 5d: it was 1000, fixed) */
     int64_t generate_attempts; /* client.conf's generate_attempts (round 5d: it was 50, fixed) */
     int64_t max_payload_values, max_payload_depth; /* client.conf's (round 5e: the protocol's 262144 and 32, fixed) */
+    int64_t coll[10]; /* (round 6d) client.conf's collections.* in NMZCI_CONF_COLL_CHUNK's order (nmzci_coll_setting) */
     int conf_has_text;                    /* nmzc_profile_read_text: client.conf is this text (NULL: no file), */
     const char *conf_text, *conf_text_path; /* at that path */
     char server_buf[400];                  /* (room for the host and a profile's name) */

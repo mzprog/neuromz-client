@@ -804,6 +804,106 @@ static int datasets_delete(nmzci_state *st, int truncate, int by_model, int n, c
     return 0;
 }
 
+/* ---------------------------------------------- collections (round 6d) */
+
+int nmzci_delete_ask(size_t n, const char *what, int yes) { return ask(n, what, yes); }
+
+static int collections_call(nmzci_state *st, int n, char **names, int dry, reply *rp) {
+    req r;
+    int i;
+    begin(&r, "collections.delete");
+    nmzp_mw_key(&r.w, "names");
+    nmzp_mw_arr(&r.w);
+    for (i = 0; i < n; i++) nmzp_mw_str(&r.w, names[i]);
+    nmzp_mw_end_arr(&r.w);
+    if (dry) nmzp_mw_kbool(&r.w, "dry_run", 1);
+    if (nmzci_remote_call(st, &r, rp)) {
+        int rc = nmzci_server_error(st, rp);
+        nmzci_reply_free(rp);
+        memset(rp, 0, sizeof *rp);
+        return rc;
+    }
+    return 0;
+}
+
+/* the server's answer as text: what it deletes (done: deleted) with its items and the space it frees, the jobs that
+ * block it (a dry run: a collect job that waits or runs on it), what stays */
+static void collections_print(nmzci_state *st, const nmzp_val *v, int dry, int done) {
+    const nmzp_val *del = nmzp_get(v, "deleted"), *bl = nmzp_get(v, "blocked");
+    size_t i;
+    char a[32], b[32];
+    if (!done)
+        nmzci_printf("%s in %s on %s: %zu collection%s, frees %s\n", dry ? "Would delete" : "To delete",
+                     nmzci_remote_project(st), nmzci_remote_where(st), count_of(del), count_of(del) == 1 ? "" : "s",
+                     fmt_bytes(int_or(v, "freed", 0), b, sizeof b));
+    for (i = 0; i < count_of(del); i++) {
+        const nmzp_val *d = del->items[i];
+        long long items = int_or(d, "items", 0);
+        if (done)
+            nmzci_printf("Deleted collection %s in %s (%lld item%s).\n", str_or(d, "name", "?"), nmzci_remote_project(st),
+                         items, items == 1 ? "" : "s");
+        else
+            nmzci_printf("  collection  %-37s %10s   frees %s   (%lld item%s)\n", str_or(d, "name", "?"),
+                         fmt_bytes(int_or(d, "size", 0), a, sizeof a), fmt_bytes(int_or(d, "freed", 0), b, sizeof b), items,
+                         items == 1 ? "" : "s");
+    }
+    for (i = 0; i < count_of(bl); i++) {
+        const nmzp_val *x = bl->items[i];
+        char *jj = jobs_words(nmzp_get(x, "jobs"));
+        int one = count_of(nmzp_get(x, "jobs")) == 1;
+        nmzci_printf("warning: collection %s is written by %s: the delete is refused until %s (or %s cancelled)\n",
+                     str_or(x, "name", "?"), NMZCI_S(jj), one ? "it ends" : "they end", one ? "it is" : "they are");
+        free(jj);
+    }
+    if (done) nmzci_printf("Freed %s.\n", fmt_bytes(int_or(v, "freed", 0), a, sizeof a));
+    print_kept(nmzp_get(v, "kept"));
+}
+
+static void collections_json(const nmzp_val *v) {
+    nmzci_remote_json_val("items", nmzp_get(v, "deleted"));
+    if (nmzp_get(v, "blocked")) nmzci_remote_json_val("blocked", nmzp_get(v, "blocked"));
+    if (nmzp_get(v, "listed")) nmzci_json_int("listed", int_or(v, "listed", 0));
+    nmzci_json_int("freed", int_or(v, "freed", 0));
+    if (nmzp_get(v, "kept")) nmzci_remote_json_val("kept", nmzp_get(v, "kept"));
+}
+
+int nmzci_collections_delete(nmzci_state *st, int n, char **names, int dry, int yes) {
+    reply rp;
+    size_t count, nb;
+    memset(&rp, 0, sizeof rp);
+    if (collections_call(st, n, names, 1, &rp)) return 1; /* the server's dry run first (also with --yes) */
+    nmzci_json_bool("dry_run", dry);
+    collections_print(st, rp.v, dry, 0);
+    collections_json(rp.v);
+    count = count_of(nmzp_get(rp.v, "deleted"));
+    nb = count_of(nmzp_get(rp.v, "blocked"));
+    nmzci_reply_free(&rp);
+    if (dry) return 0;
+    if (nb) {
+        char *m = nb == 1 ? nmzci_aprintf("nothing deleted: a collection above is written by a job, so the delete is "
+                                          "refused until it ends")
+                          : nmzci_aprintf("nothing deleted: %zu of the collections are written by jobs (above), so the "
+                                          "delete is refused until they end", nb);
+        nmzci_fail_hint("%s", m ? m : "nothing deleted: a job writes a collection above",
+                        "wait for the jobs (`jobs wait ID`) or cancel them (`jobs cancel ID`), then try again");
+        free(m);
+        return 1;
+    }
+    if (!count) {
+        nmzci_printf("(nothing to delete)\n");
+        return 0;
+    }
+    if (ask(count, "collections delete", yes)) return 1;
+    if (collections_call(st, n, names, 0, &rp)) return 1;
+    collections_print(st, rp.v, 0, 1);
+    deleted_names_json(rp.v);
+    nmzci_json_begin_obj("done");
+    collections_json(rp.v);
+    nmzci_json_end_obj();
+    nmzci_reply_free(&rp);
+    return 0;
+}
+
 /* ---------------------------------------------- the commands */
 
 #define MODELS_DELETE_USAGE "usage: models delete [--latest] NAME... [--dry-run] [--yes]"

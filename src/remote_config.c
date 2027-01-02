@@ -22,7 +22,10 @@
 static const char *const k_conf_keys[NMZCI_CONF_N] = {
     "cpu_kernels", "gpu_driver", "cudnn_path", "cuda_module", "compress", "compress_level", "reply_timeout_ms",
     "checkpoint_minutes", "transfer_retries", "hashes_kept", "poll_ms", "detach_wait_s", "history",
-    "page_size", "generate_attempts", "max_payload_values", "max_payload_depth"};
+    "page_size", "generate_attempts", "max_payload_values", "max_payload_depth",
+    "collections.chunk_tokens", "collections.chunk_overlap", "collections.hnsw_min_items", "collections.hnsw_m",
+    "collections.hnsw_ef_construction", "collections.hnsw_ef_search", "collections.hnsw_rebuild_removed",
+    "collections.compact_removed", "collections.search_k", "collections.context_k"};
 
 /* client.conf's preference (top level, or the chosen profile's), "" = not set */
 const char *nmzci_conf(int key) { return key >= 0 && key < NMZCI_CONF_N && CX->conf[key] ? CX->conf[key] : ""; }
@@ -495,11 +498,11 @@ int nmzci_remote_setup(nmzci_state *st, const char *profile, const char *host, c
 
 /* a number setting of client.conf ("" = not set: def), from lo up: 0 = right; else -1, and *why (malloc'd) says
  * why without "error: " */
-static int conf_number(int key, int64_t lo, int64_t def, const char *what, int64_t *out, char **why) {
+static int conf_number(int key, int64_t lo, int64_t hi, int64_t def, const char *what, int64_t *out, char **why) {
     const char *v = nmzci_conf(key);
     int64_t x = def;
     *why = NULL;
-    if (v[0] && !nmzci_parse_int(v, lo, INT64_MAX, &x)) { /* (any number: up to INT_MAX before round 5d) */
+    if (v[0] && !nmzci_parse_int(v, lo, hi > 0 ? hi : INT64_MAX, &x)) { /* (any number: up to INT_MAX before round 5d) */
         *why = nmzci_aprintf("client.conf: %s is %s, not '%s'", nmzci_conf_key(key), what, v);
         return -1;
     }
@@ -512,42 +515,63 @@ static const struct {
     int key;
     int64_t lo, def;
     const char *what;
+    int64_t hi; /* (round 6d) the highest (0: none) */
 } k_numbers[] = {
-    {NMZCI_CONF_CHECKPOINT_MINUTES, 0, CLI_CHECKPOINT_MINUTES, "a whole number of minutes (0: none)"},
-    {NMZCI_CONF_TRANSFER_RETRIES, 0, NMZCI_TRANSFER_RETRIES, "a whole number of tries, 0 or more"},
-    {NMZCI_CONF_HASHES_KEPT, 0, NMZCI_HASHES_KEPT, "a whole number of files, 0 or more"},
-    {NMZCI_CONF_POLL_MS, 1, NMZCI_POLL_MS, "a whole number of milliseconds, 1 or more"},
-    {NMZCI_CONF_DETACH_WAIT_S, 0, NMZCI_DETACH_WAIT_S, "a whole number of seconds, 0 or more"},
-    {NMZCI_CONF_HISTORY, 0, NMZCI_HISTORY, "a whole number of lines, 0 or more"},
-    {NMZCI_CONF_PAGE_SIZE, 1, NMZCI_PAGE_SIZE, "a whole number of items, 1 or more"},
-    {NMZCI_CONF_GENERATE_ATTEMPTS, 1, NMZCI_GENERATE_ATTEMPTS, "a whole number of tries an item, 1 or more"},
+    {NMZCI_CONF_CHECKPOINT_MINUTES, 0, CLI_CHECKPOINT_MINUTES, "a whole number of minutes (0: none)", 0},
+    {NMZCI_CONF_TRANSFER_RETRIES, 0, NMZCI_TRANSFER_RETRIES, "a whole number of tries, 0 or more", 0},
+    {NMZCI_CONF_HASHES_KEPT, 0, NMZCI_HASHES_KEPT, "a whole number of files, 0 or more", 0},
+    {NMZCI_CONF_POLL_MS, 1, NMZCI_POLL_MS, "a whole number of milliseconds, 1 or more", 0},
+    {NMZCI_CONF_DETACH_WAIT_S, 0, NMZCI_DETACH_WAIT_S, "a whole number of seconds, 0 or more", 0},
+    {NMZCI_CONF_HISTORY, 0, NMZCI_HISTORY, "a whole number of lines, 0 or more", 0},
+    {NMZCI_CONF_PAGE_SIZE, 1, NMZCI_PAGE_SIZE, "a whole number of items, 1 or more", 0},
+    {NMZCI_CONF_GENERATE_ATTEMPTS, 1, NMZCI_GENERATE_ATTEMPTS, "a whole number of tries an item, 1 or more", 0},
     /* (round 5e) what the program reads of a server's answer: its values and its nesting (the protocol's defaults; more
      * is said to a server with payload-limits, which then may send more; the memory it takes is the only bound) */
     {NMZCI_CONF_MAX_PAYLOAD_VALUES, NMZCI_MAX_PAYLOAD_VALUES, NMZCI_MAX_PAYLOAD_VALUES,
-     "a whole number of values, 262144 or more"},
-    {NMZCI_CONF_MAX_PAYLOAD_DEPTH, NMZCI_MAX_PAYLOAD_DEPTH, NMZCI_MAX_PAYLOAD_DEPTH, "a whole number of levels, 32 or more"},
+     "a whole number of values, 262144 or more", 0},
+    {NMZCI_CONF_MAX_PAYLOAD_DEPTH, NMZCI_MAX_PAYLOAD_DEPTH, NMZCI_MAX_PAYLOAD_DEPTH, "a whole number of levels, 32 or more", 0},
+    /* (round 6d) local collections: the server's settings of the same names and defaults */
+    {NMZCI_CONF_COLL_CHUNK, 1, NMZCI_COLL_CHUNK, "a whole number of tokens, 1 or more", 0},
+    {NMZCI_CONF_COLL_OVERLAP, 0, NMZCI_COLL_OVERLAP, "a whole number of tokens, 0 or more", 0},
+    {NMZCI_CONF_COLL_HNSW_MIN, 0, NMZCI_COLL_HNSW_MIN, "a whole number of items, 0 or more (0: always an index)", 0},
+    {NMZCI_CONF_COLL_HNSW_M, 2, NMZCI_COLL_HNSW_M, "a whole number of links, 2 or more", 0},
+    {NMZCI_CONF_COLL_HNSW_EFC, 1, NMZCI_COLL_HNSW_EFC, "a whole number, 1 or more", 0},
+    {NMZCI_CONF_COLL_HNSW_EFS, 1, NMZCI_COLL_HNSW_EFS, "a whole number, 1 or more", 0},
+    {NMZCI_CONF_COLL_HNSW_REBUILD, 1, NMZCI_COLL_HNSW_REBUILD, "a whole percentage, 1 to 100", 100},
+    {NMZCI_CONF_COLL_COMPACT, 0, NMZCI_COLL_COMPACT, "a whole percentage, 0 to 100 (0: never)", 100},
+    {NMZCI_CONF_COLL_SEARCH_K, 1, NMZCI_COLL_SEARCH_K, "a whole number of items, 1 or more", 0},
+    {NMZCI_CONF_COLL_CONTEXT_K, 1, NMZCI_COLL_CONTEXT_K, "a whole number of items, 1 or more", 0},
 };
+
+int64_t nmzci_coll_setting(int key) {
+    int k = key - NMZCI_CONF_COLL_CHUNK;
+    return k >= 0 && k < (int)(sizeof CX->coll / sizeof CX->coll[0]) ? CX->coll[k] : 0;
+}
 
 /* the context's number settings (ctx.h), or the first wrong one's message (malloc'd; *why NULL and -1: no memory) */
 int nmzci_conf_numbers(char **why) {
     int64_t *at[] = {&CX->checkpoint_minutes, &CX->transfer_retries, &CX->hashes_kept,
                      &CX->poll_ms,            &CX->detach_wait_s,    &CX->history,
                      &CX->page_size,          &CX->generate_attempts,  &CX->max_payload_values,
-                     &CX->max_payload_depth};
+                     &CX->max_payload_depth,  &CX->coll[0], &CX->coll[1], &CX->coll[2], &CX->coll[3], &CX->coll[4],
+                     &CX->coll[5], &CX->coll[6], &CX->coll[7], &CX->coll[8], &CX->coll[9]};
     size_t i;
     for (i = 0; i < sizeof k_numbers / sizeof *k_numbers; i++)
-        if (conf_number(k_numbers[i].key, k_numbers[i].lo, k_numbers[i].def, k_numbers[i].what, at[i], why)) return -1;
+        if (conf_number(k_numbers[i].key, k_numbers[i].lo, k_numbers[i].hi, k_numbers[i].def, k_numbers[i].what, at[i], why)) return -1;
     return 0;
 }
 
 /* the settings as numbers into p (each checked: conf_problem) */
 static void numbers_into(nmzc_profile *p) {
     int64_t *at[] = {&p->checkpoint_minutes, &p->transfer_retries, &p->hashes_kept, &p->poll_ms, &p->detach_wait_s,
-                     &p->history, &p->page_size, &p->generate_attempts, &p->max_payload_values, &p->max_payload_depth};
+                     &p->history, &p->page_size, &p->generate_attempts, &p->max_payload_values, &p->max_payload_depth,
+                     &p->coll_chunk_tokens, &p->coll_chunk_overlap, &p->coll_hnsw_min_items, &p->coll_hnsw_m,
+                     &p->coll_hnsw_ef_construction, &p->coll_hnsw_ef_search, &p->coll_hnsw_rebuild_removed,
+                     &p->coll_compact_removed, &p->coll_search_k, &p->coll_context_k};
     size_t i;
     for (i = 0; i < sizeof k_numbers / sizeof *k_numbers; i++) {
         char *why = NULL;
-        conf_number(k_numbers[i].key, k_numbers[i].lo, k_numbers[i].def, k_numbers[i].what, at[i], &why);
+        conf_number(k_numbers[i].key, k_numbers[i].lo, k_numbers[i].hi, k_numbers[i].def, k_numbers[i].what, at[i], &why);
         free(why);
     }
 }
@@ -572,7 +596,7 @@ static int conf_problem(void) {
                              "'%s'\n", to), -1;
     for (i = 0; i < sizeof k_numbers / sizeof *k_numbers; i++) {
         char *why = NULL;
-        if (conf_number(k_numbers[i].key, k_numbers[i].lo, k_numbers[i].def, k_numbers[i].what, &x, &why)) {
+        if (conf_number(k_numbers[i].key, k_numbers[i].lo, k_numbers[i].hi, k_numbers[i].def, k_numbers[i].what, &x, &why)) {
             nmzci_eprintf("error: %s\n", why ? why : "out of memory");
             free(why);
             return -1;

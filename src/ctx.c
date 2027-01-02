@@ -416,6 +416,13 @@ nmzc_ctx *nmzc_create(const nmzc_callbacks *cb, const nmzc_options *o) {
     c->generate_attempts = NMZCI_GENERATE_ATTEMPTS;
     c->max_payload_values = NMZCI_MAX_PAYLOAD_VALUES;
     c->max_payload_depth = NMZCI_MAX_PAYLOAD_DEPTH;
+    { /* (round 6d) the local collections' settings */
+        static const int64_t k_coll[10] = {NMZCI_COLL_CHUNK,    NMZCI_COLL_OVERLAP,      NMZCI_COLL_HNSW_MIN,
+                                           NMZCI_COLL_HNSW_M,   NMZCI_COLL_HNSW_EFC,     NMZCI_COLL_HNSW_EFS,
+                                           NMZCI_COLL_HNSW_REBUILD, NMZCI_COLL_COMPACT,  NMZCI_COLL_SEARCH_K,
+                                           NMZCI_COLL_CONTEXT_K};
+        memcpy(c->coll, k_coll, sizeof c->coll);
+    }
     before = nmzci_enter(c);
     nmzci_json_reset();
     nmzci_timing_init(); /* NEUROMZ_TIMING=1 */

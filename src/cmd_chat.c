@@ -17,6 +17,7 @@
  * since the last one. */
 #include "client.h"
 #include "ctx.h"
+#include "remote.h"
 
 #include <limits.h>
 #include <stdlib.h>
@@ -76,6 +77,11 @@ static char *build_prompt(const format *f, const turn *t, int from, int n, const
 }
 
 /* the prompt's length in the model's units: BPE tokens, or characters (of its n bytes) */
+static size_t count_units(const nmz_bpe *b, const char *s, size_t len);
+size_t nmzci_count_units(const nmz_net *net, const char *s, size_t len) {
+    return count_units(net ? nmz_net_tokenizer(net) : NULL, s, len);
+}
+
 static size_t count_units(const nmz_bpe *b, const char *s, size_t len) {
     int *ids = NULL;
     size_t n = 0, i;
@@ -140,6 +146,9 @@ int cmd_chat(nmzci_state *st, int argc, char **argv) {
     int64_t v;
     double d;
     char *sid = NULL; /* a server's chat session (whole: it is opaque; it was sid[40]) */
+    nmzci_rag rag;    /* --context COLLECTION (round 6d): each line's nearest items before it, in the model's layout */
+    if (nmzci_rag_take(&argc, argv, &rag)) return 1;
+    if (rag.collection && remote && nmzci_need_collections(st, "chat --context")) return 1;
     if (!nmzci_need_net(st)) return 1; /* on a server: the model's structure, fetched (its format, tokenizer) */
     b = nmz_net_tokenizer(st->net);
     if ((!b && !nmz_net_vocab(st->net)) || !nmz_net_is_sequence(st->net))
@@ -166,6 +175,9 @@ int cmd_chat(nmzci_state *st, int argc, char **argv) {
         if (strcmp(a, "--say") && strcmp(a, "--length") && strcmp(a, "--temperature") && strcmp(a, "--top-k") &&
             strcmp(a, "--seed")) { /* every option of chat takes a value: name an unknown one as such */
             free(say);
+            if (!strcmp(a, "--context")) /* (a whole number: generate's smaller window, not chat's) */
+                return nmzci_fail_hint("chat --context takes a collection, not a number ('%s')", i + 1 < argc ? argv[i + 1] : "",
+                                       "chat --context NAME [--k N]");
             return nmzci_fail("unknown option '%s' for chat (see `help chat`)", a);
         }
         if (!(val = nmzci_opt_value(argc, argv, &i))) {
@@ -207,7 +219,7 @@ int cmd_chat(nmzci_state *st, int argc, char **argv) {
         nmzci_printf("temperature %g, top-k %d). /reset starts over, /quit or Ctrl-D ends.\n", (double)g.temperature, g.top_k);
     }
     for (i = 0;; i++) {
-        char *line = NULL, *prompt = NULL;
+        char *line = NULL, *prompt = NULL, *said = NULL; /* said: the turn's text (the layout, with --context) */
         size_t n_prompt = 0;
         int from = 0, failed;
         int64_t reused = 0;
@@ -240,18 +252,30 @@ int cmd_chat(nmzci_state *st, int argc, char **argv) {
             free(line);
             continue;
         }
+        if (rag.collection) { /* the line's nearest items, fitted to the window first; the history makes room */
+            size_t fixed = nmzci_count_units(st->net, f.user, strlen(f.user)) + nmzci_count_units(st->net, f.agent, strlen(f.agent));
+            int built = !nmzci_rag_build(st, &rag, st->net, line, strlen(line), g.length,
+                                         fixed == (size_t)-1 ? 0 : (int64_t)fixed + 1, 1);
+            if (!built || !(said = nmzci_strdup(rag.prompt))) {
+                if (built) nmzci_fail("out of memory%s", NULL);
+                free(line);
+                rc = 1; /* said; the next line goes on */
+                continue;
+            }
+        }
         /* the newest turns that leave room for the answer in the context window
          * (a third of the window at most: answers longer than that slide the window) */
         for (;;) {
             size_t nu, room = (size_t)(g.length < ctx / 3 ? g.length : ctx / 3);
             free(prompt);
-            if (!(prompt = build_prompt(&f, t, from, n, line, &n_prompt))) break;
+            if (!(prompt = build_prompt(&f, t, from, n, said ? said : line, &n_prompt))) break;
             nu = count_units(b, prompt, n_prompt);
             if (ctx <= 0 || nu == (size_t)-1 || nu + room <= (size_t)ctx || from >= n) break;
             from++;
         }
         if (!prompt) {
             free(line);
+            free(said);
             rc = nmzci_fail("out of memory%s", NULL);
             break;
         }
@@ -261,6 +285,7 @@ int cmd_chat(nmzci_state *st, int argc, char **argv) {
                     b ? "tokens" : "characters");
             free(prompt);
             free(line);
+            free(said);
             rc = 1;
             continue;
         }
@@ -295,6 +320,7 @@ int cmd_chat(nmzci_state *st, int argc, char **argv) {
             free(a.text);
             free(prompt);
             free(line);
+            free(said);
             rc = 1; /* the error is said; the next prompt goes on */
             continue;
         }
@@ -308,6 +334,7 @@ int cmd_chat(nmzci_state *st, int argc, char **argv) {
         nmzci_json_str("user", line);
         nmzci_json_strn("agent", a.text ? a.text : "", a.text ? a.len : 0); /* (its bytes: a NUL is \u0000) */
         nmzci_json_int("cached", reused);
+        if (rag.collection) nmzci_rag_json(&rag); /* the items this turn read */
         nmzci_json_end_obj();
         turned = 1;
         if (from > 0) { /* forget what no longer fits */
@@ -321,12 +348,17 @@ int cmd_chat(nmzci_state *st, int argc, char **argv) {
             if (!p) {
                 free(prompt);
                 free(line);
+                free(said);
                 free(a.text);
                 rc = nmzci_fail("out of memory%s", NULL);
                 break;
             }
             t = p;
             cap = c2;
+        }
+        if (said) { /* the history keeps the turn as the model read it, its context too */
+            free(line);
+            line = said;
         }
         t[n].user = line;
         t[n].n_user = strlen(line);
@@ -341,5 +373,6 @@ int cmd_chat(nmzci_state *st, int argc, char **argv) {
     turns_free(t, n);
     free(t);
     free(say);
+    nmzci_rag_free(&rag);
     return rc;
 }

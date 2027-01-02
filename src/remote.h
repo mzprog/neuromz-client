@@ -120,6 +120,14 @@ int nmzci_remote_jobs_output(nmzci_state *st, const char *id, const char *path);
 int nmzci_remote_put_data(nmzci_state *st, const char *file, const char *format, int images, const char **out); /* *out:
                                                                                    * the dataset's name, kept in the context */
 
+/* (round 6d) a job the command made, followed as train follows its job (--detach: returned once it started): 0 with
+ * *result its end's result (to free with nmzp_val_free; NULL: none), 1 (said), 130 stopped (the job goes on) */
+int nmzci_remote_job_run(nmzci_state *st, const char *jid, const char *what, nmzp_val **result);
+/* cmd_delete.c (round 6d): collections delete NAME... on a server (as datasets delete) */
+int nmzci_collections_delete(nmzci_state *st, int n, char **names, int dry, int yes);
+/* cmd_delete.c: the question before a delete (0 = delete; 1 = not, said): n things; what: "collections delete" */
+int nmzci_delete_ask(size_t n, const char *what, int yes);
+
 /* cmd_server.c: users, projects, settings, tokens, jobs, datasets and models, the server.
  * *handled = 0 when argv is not one of them. */
 int cmd_server_run(nmzci_state *st, int argc, char **argv, int *handled);

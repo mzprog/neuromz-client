@@ -203,6 +203,42 @@ Numbers here count from 0 (the CLI's stages and neurons from 1).
 `server_message`); they take the context's lock as a command does. Nothing is kept of a slice: the caller's
 buffers hold it. There is no fixed limit on a slice; the memory check (the library's, the server's) is the guard.
 
+### Collections and retrieval (round 6d)
+
+No new calls: a program runs the commands (`nmzc_run`) and reads their steps' JSON, as the CLI's `--json` gives it
+(the keys: the CLI's docs/JSON.md). `embed`, `collections create|list|show|add|remove|delete`, `search` and
+`generate`/`chat` `--context COLLECTION [--k N]` work on the session's server (capability `collections`:
+`nmzc_has(ctx, "collections")`; an older server is refused in a sentence, "SERVER runs BUILD, which is older than
+collections: WHAT needs a newer server") and here, on files NAME.nmzc of the library's store (and NAME.nmzc.hnsw,
+their index). `generate QUESTION --context NAME --prompt-only` gives the prompt the layout makes and the items it
+used without generating ("prompt", "context"), for a program that builds the text itself (`nmzc_steps_start`).
+
+- Progress of `collections add NAME --file FILE...` (run with `progress` set and without `--json`): here
+  `NMZC_PROGRESS_LINE` events (fraction of the file, phase "embedding N chunks"); on a server the hash and the
+  upload as a dataset's (`NMZC_PROGRESS_BYTES`, READING then SENDING; an upload cut off resumes), then the collect
+  job as train's (`NMZC_EVENT_JOB`, `NMZC_PROGRESS_TEXT` lines). `nmzc_request_stop` stops an add here after the
+  chunk running (what was added stays), stops an upload (resumable), or leaves the job running (detached).
+- The defaults here are `client.conf`'s `collections.chunk_tokens` (256), `chunk_overlap` (32),
+  `hnsw_min_items` (20000), `hnsw_m` (16), `hnsw_ef_construction` (200), `hnsw_ef_search` (100),
+  `hnsw_rebuild_removed` (20), `compact_removed` (30), `search_k` (10) and `context_k` (4): the server's settings of
+  the same names, and `nmzc_profile`'s `coll_*` fields.
+- A local collection records its model's file (absolute) and fingerprint: `search` and `add` read that file when
+  the session has no model, and refuse another model in the library's sentence; `generate --context` and `chat
+  --context` search with the collection's own model, which may be another than the one that generates (it is kept
+  for the context's next search while its file is unchanged). On a server the collection's own model embeds; a
+  current model (`-m NAME`) that is another is refused the same way for `add` and `search` (one
+  `collections.describe` first), while `--context` may generate with another model.
+- `search` answers `search_ms`: the search alone (here measured around `nmz_coll_search`, there the server's).
+- The layout: the model's `context-layout` (default `{context}{question}`) and `context-item` (default
+  `{text}\n\n`, with `{n}`, `{text}` (the item's text without its trailing line ends), `{source}`, `{line}`, `{id}`,
+  `{score}`) and `context-k` (`set`, saved with the model; on a server `models.set`'s `context_layout`,
+  `context_item`, `context_k`). The items that do not fit the window with the question and the answer's room (the
+  length, at most a third of the window) are dropped, the farthest first; the window is the model's, or generate's
+  smaller one (`--context N` or its synonym `--window N`, beside `--context NAME`).
+- The explorer's `nmzc_explore_pos` of a model of numbers is the position read (0 for a vector stage), not -1:
+  the library's `nmz_net_stage_values_at` here, the server's answer (2.3.0 round 6d) or the model's structure
+  (an older server).
+
 The commands that read a server's list (`projects list`, `jobs queue`, `status`, `jobs wait`, `batch list`,
 `show progress-status`, `user list`) read every page it sends, with no cap.
 

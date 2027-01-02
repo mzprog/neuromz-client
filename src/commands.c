@@ -17,6 +17,11 @@
 
 
 void nmzci_state_free(nmzci_state *st) {
+    nmz_net_free(st->coll_net); /* (round 6d) a collection's model, read for it */
+    st->coll_net = NULL;
+    free(st->coll_net_path);
+    st->coll_net_path = NULL;
+    nmzci_coll_uncache(st);
     nmzci_gen_session_drop(st);
     nmz_net_free(st->net);
     st->net = NULL;
@@ -975,11 +980,28 @@ int nmzci_gen_setting(int argc, char **argv, int *i, nmzci_gen_set *gs) {
     int64_t n;
     double d;
     if (strcmp(a, "length") && strcmp(a, "temperature") && strcmp(a, "end") && strcmp(a, "chat-user") &&
-        strcmp(a, "chat-agent"))
+        strcmp(a, "chat-agent") && strcmp(a, "context-layout") && strcmp(a, "context-item") && strcmp(a, "context-k"))
         return 0;
     if (*i + 1 >= argc) return nmzci_fail("set %s needs a value%s", a), -1;
     v = argv[++*i];
-    if (!strcmp(a, "length")) {
+    if (!strcmp(a, "context-k")) { /* (round 6d) how many items --context COLLECTION takes; 0: unset */
+        if (!nmzci_parse_int(v, 0, INT64_MAX, &n))
+            return nmzci_fail("set context-k needs the number of items (0: the default), not '%s'", v), -1;
+        gs->context_k = n;
+        gs->has_context_k = 1;
+    } else if (!strcmp(a, "context-layout") || !strcmp(a, "context-item")) {
+        nmzci_unescape((char *)v); /* \n and \\, as in every text option */
+        if (a[8] == 'l') {
+            if (*v && !strstr(v, "{question}"))
+                return nmzci_fail_hint("set context-layout: '%s' has no {question}, so the question would not be in it", v,
+                                       "e.g. set context-layout \"Notes:\\n{context}Question: {question}\""), -1;
+            gs->context_layout = v;
+            gs->has_context_layout = 1;
+        } else {
+            gs->context_item = v;
+            gs->has_context_item = 1;
+        }
+    } else if (!strcmp(a, "length")) {
         if (!strcmp(v, "none")) n = 0;
         else if (!nmzci_parse_int(v, 1, INT64_MAX, &n))
             return nmzci_fail("set length needs the number of characters (tokens) to generate, or none; got '%s'", v), -1;
@@ -1017,6 +1039,23 @@ static void put_quoted(const char *s) {
         else nmzci_putchar(*s);
     }
     nmzci_putchar('"');
+}
+
+void nmzci_print_context_settings(const char *layout, const char *item, int64_t k) {
+    nmzci_printf("layout ");
+    if (layout && *layout) put_quoted(layout);
+    else nmzci_printf("the default \"{context}{question}\"");
+    nmzci_printf(", item ");
+    if (item && *item) put_quoted(item);
+    else nmzci_printf("the default \"{text}\\n\\n\"");
+    if (k > 0) nmzci_printf(", k %" PRId64 "\n", k);
+    else nmzci_printf(", k the default (client.conf's collections.context_k, %" PRId64 ")\n",
+                      nmzci_coll_setting(NMZCI_CONF_COLL_CONTEXT_K));
+    nmzci_json_begin_obj("context_settings");
+    nmzci_json_str("layout", layout ? layout : "");
+    nmzci_json_str("item", item ? item : "");
+    nmzci_json_int("k", k);
+    nmzci_json_end_obj();
 }
 
 void nmzci_print_chat_format(const nmz_net *net) { nmzci_print_chat_text(nmz_net_chat_user(net), nmz_net_chat_agent(net)); }
@@ -1192,17 +1231,30 @@ static int cmd_set(nmzci_state *st, int argc, char **argv) {
         nmzp_buf_printf(&changed, "%s%s %s", changed.len ? ", " : "", a, v);
     }
     if (gen && !nmz_net_vocab(st->net) && !nmz_net_tokenizer(st->net)) {
-        fail("length, temperature, end, chat-user and chat-agent are a text model's generation settings%s", NULL);
+        fail("length, temperature, end, chat-user, chat-agent and the context-* settings are a text model's generation "
+             "settings%s", NULL);
         goto undo;
     }
     if (gen && ((gs.has_length && nmz_net_set_gen_length(st->net, gs.length) != NMZ_OK) ||
                 (gs.has_temperature && nmz_net_set_gen_temperature(st->net, (float)gs.temperature) != NMZ_OK) ||
                 (gs.has_end && nmz_net_set_gen_end(st->net, gs.end) != NMZ_OK) ||
                 (gs.has_chat_user && nmz_net_set_chat_user(st->net, gs.chat_user) != NMZ_OK) ||
-                (gs.has_chat_agent && nmz_net_set_chat_agent(st->net, gs.chat_agent) != NMZ_OK))) {
+                (gs.has_chat_agent && nmz_net_set_chat_agent(st->net, gs.chat_agent) != NMZ_OK)
+#ifdef NMZ_HAVE_COLLECTIONS
+                || (gs.has_context_layout && nmz_net_set_context_layout(st->net, gs.context_layout) != NMZ_OK) ||
+                (gs.has_context_item && nmz_net_set_context_item(st->net, gs.context_item) != NMZ_OK) ||
+                (gs.has_context_k && nmz_net_set_context_k(st->net, gs.context_k) != NMZ_OK)
+#endif
+                )) {
         lib_fail("set");
         goto undo;
     }
+#ifndef NMZ_HAVE_COLLECTIONS
+    if (gs.has_context_layout || gs.has_context_item || gs.has_context_k) {
+        fail("context-layout, context-item and context-k need a NeuroMZ library with collections (2.3.0's round 6d)%s", "");
+        goto undo;
+    }
+#endif
     if (norm && nmz_net_set_normalization(st->net, nk) != NMZ_OK) {
         lib_fail("set normalize");
         goto undo;
@@ -1218,6 +1270,12 @@ static int cmd_set(nmzci_state *st, int argc, char **argv) {
         nmzci_printf("Chat: ");
         nmzci_print_chat_format(st->net);
     }
+#ifdef NMZ_HAVE_COLLECTIONS
+    if (gs.has_context_layout || gs.has_context_item || gs.has_context_k) {
+        nmzci_printf("Context: ");
+        nmzci_print_context_settings(nmz_net_context_layout(st->net), nmz_net_context_item(st->net), nmz_net_context_k(st->net));
+    }
+#endif
     if (changed.len) {
         nmzci_printf("Training: %s (stored with the model; `train --NAME VALUE` changes one run only)\n",
                      changed.oom ? "(out of memory)" : changed.data);
@@ -1247,6 +1305,11 @@ static int cmd_reinit(nmzci_state *st, int argc, char **argv) {
 }
 
 /* ------------------------------------------------------------------ help */
+
+/* (round 6d) cmd_collect.c's commands, named as the table's others (the help test reads them so) */
+#define cmd_embed nmzci_cmd_embed
+#define cmd_collections nmzci_cmd_collections
+#define cmd_search nmzci_cmd_search
 
 typedef struct cmd {
     const char *name;
@@ -1442,7 +1505,7 @@ static const cmd k_cmds[] = {
      "  program ships another version. `preset save NAME ARGS...` writes one (e.g. `preset save tiny 2 8:relu 1\n"
      "  --loss bce`); `preset restore [NAME]` writes the shipped ones (or one) again, replacing yours."},
     {"generate", cmd_generate,
-     "generate [TEXT | --file FILE] [--image FILE [--resize]] [--length N] [--temperature X] [--end TEXT] [--stop TEXT ...] [--top-k K] [--top-p P] [--repetition-penalty R] [--seed N] [--count N] [--data FILE] [--new-only] [--context N] [--no-cache] [--continuation] [--escape] [--out FILE] [--run CMD]  |  generate [TEXT | --file FILE] --top N [--escape]",
+     "generate [TEXT | --file FILE] [--image FILE [--resize]] [--length N] [--temperature X] [--end TEXT] [--stop TEXT ...] [--top-k K] [--top-p P] [--repetition-penalty R] [--seed N] [--count N] [--data FILE] [--new-only] [--context N | --window N] [--no-cache] [--continuation] [--escape] [--out FILE] [--run CMD]  |  generate \"QUESTION\" --context COLLECTION [--k N] [--prompt-only] ...  |  generate [TEXT | --file FILE] --top N [--escape]",
      "Continue TEXT (generate \"hello\"; --file FILE: the text of a file). The model stores its length,\n"
      "  temperature and end (new --length N --temperature X --end TEXT, or `set length N`, `set temperature X`,\n"
      "  `set end TEXT`); --length, --temperature and --end here apply to this run only. There is no default\n"
@@ -1456,8 +1519,8 @@ static const cmd k_cmds[] = {
      "  likely characters only. Each run differs; --seed N gives the same text again (--verbose prints the seed).\n"
      "  Transformers use a KV cache (one new position per step); past the context window (said at the start)\n"
      "  the newest half is kept and re-encoded. Ctrl-C stops the generation and comes back to the shell.\n"
-     "  --context N uses a smaller window; --no-cache recomputes the whole window\n"
-     "  at every step (same text, slower: the reference the cache is tested against).\n"
+     "  --context N or --window N: a smaller window (--context NAME: `help rag`); --no-cache recomputes\n"
+     "  the whole window each step (slower: the cache's check).\n"
      "  Models with a BPE tokenizer count --length in tokens (--end \"<|endoftext|>\" ends at that token);\n"
      "  --stop TEXT ends the output where TEXT appears too (\\n for a newline; repeatable: the first of\n"
      "  them ends it, and none is printed). --top-p P samples among the most likely tokens whose probabilities add up to P\n"
@@ -1481,7 +1544,7 @@ static const cmd k_cmds[] = {
      "  A diffusion model: generate \"TEXT\" --out img.png [--steps 50] [--guidance 3] [--seed N] [--count N]\n"
      "  (`help new diffusion`).\n"
      "  --top N: you pick each unit from the N likeliest (`help generate top`)."},
-    {"chat", cmd_chat, "chat [--say TEXT ...] [--length N] [--temperature X] [--top-k K] [--seed S]",
+    {"chat", cmd_chat, "chat [--say TEXT ...] [--length N] [--temperature X] [--top-k K] [--seed S] [--context COLLECTION [--k N]]",
      "A conversation with a text model (characters or BPE tokens) in the format it was trained on, stored with\n"
      "  the model: set chat-user \"User said:\\n\" chat-agent \"Agent said:\\n\" (or new ... --chat-user TEXT\n"
      "  --chat-agent TEXT); without both, chat says how to set them. Each line you type is a turn: chat writes\n"
@@ -1494,7 +1557,56 @@ static const cmd k_cmds[] = {
      "  /quit ends. Defaults: the model's temperature (0.7 when it has none), top-k 40.\n"
      "  The agent prefix ends without a space: chat-agent \"Assistant:\", not \"Assistant: \". A BPE model\n"
      "  such as GPT-2 begins a word's token with its space; after a prompt ending in one its answers\n"
-     "  degenerate (in other frameworks too). The model writes the space itself."},
+     "  degenerate (in other frameworks too). The model writes the space itself.\n"
+     "  --context COLLECTION [--k N]: each line is searched in the collection, and its turn is the layout of\n"
+     "  the nearest texts and the line (`help rag`); the history keeps the turn as the model read it."},
+    {"embed", cmd_embed, "embed TEXT | embed --file FILE [--pool mean|last] [--out FILE]",
+     "A text's embedding from a text model: the model's last hidden state at each token (the output of its\n"
+     "  last layer before the output layer, after the final norm when it has one), their mean over every token\n"
+     "  (--pool last: the last token's), scaled to length 1. D values: a Transformer's d_model, an LSTM's\n"
+     "  hidden size. TEXT is read as generate reads it (\\n a line break); --file FILE: a file's text. A text\n"
+     "  longer than the window is read window by window and the mean taken over all of it. It prints the\n"
+     "  vector on one line (comma-separated); --out FILE writes it there instead (one line, 9 significant\n"
+     "  digits). --json: model, dim, pool, tokens, vector. Here the session's model (-m FILE, `load`), on a\n"
+     "  server its model (-m NAME; capability collections: an older server cannot, and the program says so)."},
+    {"collections", cmd_collections, "collections create NAME | collections list [FOLDER] | collections show NAME [--items [--source FILE]] | collections add NAME TEXT... | collections add NAME --file FILE... [--chunk N] [--overlap N] [--detach] | collections remove NAME ID... | collections remove NAME --source FILE | collections delete NAME... [--dry-run] [--yes]",
+     "A collection holds texts (items) and their vectors, made by one model: search finds the nearest items\n"
+     "  to a text, and generate/chat --context put them before a question (`help rag`). On a server a\n"
+     "  collection is in the current project, beside its datasets; here it is a file NAME.nmzc (with its\n"
+     "  index NAME.nmzc.hnsw once it is large), in this folder unless NAME is a path; `list [FOLDER]` lists\n"
+     "  a folder's. `create NAME` makes one for the session's model (-m MODEL; here the model's file, which\n"
+     "  the collection records: search and add read it when no -m is given). A name is a dataset's kind of name\n"
+     "  and not a plain number (that is generate --context N's window). Adding or searching with another\n"
+     "  model, or with the same model at a version whose vectors have another size, is refused, saying both;\n"
+     "  a newer version with vectors of the same size works, and `show` says which versions made the vectors.\n"
+     "  `add NAME TEXT...`: each TEXT an item (\\n a line break). `add NAME --file FILE...` (a glob or @LIST\n"
+     "  too): each file's text (UTF-8) is cut into chunks of about --chunk N tokens of the model (default\n"
+     "  256), neighbours sharing --overlap N tokens (32); a chunk ends at the last sentence or line end in its\n"
+     "  last quarter, else at a word's end, never inside a character, and never longer than the model's\n"
+     "  window. Each item keeps its text, its file (as given), its place there (bytes and first line) and an\n"
+     "  id (in order, never used again). On a server the file is uploaded as datasets are (its progress, its\n"
+     "  hash remembered, an upload cut off resumes), then the server's collect job chunks, embeds and adds it,\n"
+     "  followed as train follows its job (--detach: the job id is printed and the command returns; `jobs\n"
+     "  wait ID`). Here the progress line says the chunks; Ctrl-C stops after the chunk running, keeping what\n"
+     "  was added. `show NAME`: the model and its versions, the vectors' size, the items, the files, the size\n"
+     "  on disk and whether it has its HNSW index (--items: every item, or those of --source FILE).\n"
+     "  `remove NAME ID...` removes items; `remove NAME --source FILE` every item of that file (a changed\n"
+     "  document: remove it, add it again). `delete NAME...` lists what it deletes and the space it frees,\n"
+     "  then asks y/n; --yes deletes without asking, --dry-run only lists (--json: as data); without a\n"
+     "  terminal to ask on it deletes nothing without --yes. On a server, read (list, show, search) and train\n"
+     "  (create, add, remove) as datasets; delete is for its owner, the project's owners or an admin.\n"
+     "  Here the defaults are client.conf's collections.chunk_tokens, chunk_overlap, hnsw_min_items, hnsw_m,\n"
+     "  hnsw_ef_construction, hnsw_ef_search, hnsw_rebuild_removed, compact_removed, search_k and context_k\n"
+     "  (a server has its own settings of these names). Capability collections on a server."},
+    {"search", cmd_search, "search COLLECTION \"TEXT\" [--k N] [--exact]",
+     "The --k N items of the collection nearest to TEXT (default 10: collections.search_k), best first: each\n"
+     "  with its score (the cosine similarity of the vectors, -1 to 1), id, source (file:line, or a text) and\n"
+     "  the start of its text (--full: all of it). TEXT is embedded by the collection's model. A collection\n"
+     "  below collections.hnsw_min_items items (20000) is searched exactly, every vector read in blocks (one\n"
+     "  larger than memory too); from there on it keeps an HNSW index, updated with each add and remove, and\n"
+     "  the search goes through it (its settings collections.hnsw_m, hnsw_ef_construction, hnsw_ef_search);\n"
+     "  --exact searches every vector anyway. The line says which search ran. --json: collection, search\n"
+     "  (exact or hnsw), k, hits [{id, score, text, source, start, end, line}]."},
     {"compare", cmd_compare, "compare MODEL.nmz [MODEL.nmz ...] (--text TEXT | --data FILE [--from K] [--chars N]) [--layer N] [--full]",
      "Gradient survival side by side: for each trained text model (e.g. an rnn, an lstm and a gru\n"
      "  trained on the same data), how much of the LAST character's loss gradient reaches the step k\n"
@@ -1543,6 +1655,8 @@ static const cmd k_cmds[] = {
      "               options of train change one run only.\n"
      "  generation   length N|none, temperature X|none, end TEXT (a text model; generate and chat use them)\n"
      "  chat         chat-user TEXT, chat-agent TEXT: chat's turn format (\\n is a newline; \"\" removes one)\n"
+     "  context      context-layout TEXT, context-item TEXT, context-k N: how --context COLLECTION writes the\n"
+     "               nearest texts before a question (`help rag`; \"\" and 0 unset them)\n"
      "  normalize    none|minmax|zscore (refitted at the next train)\n"
      "  device       auto|cpu|cuda: where this session's networks compute from now on (no network needed;\n"
      "               not stored in the model; on a server, the device asked of it)\n"
@@ -1565,6 +1679,27 @@ static const cmd k_cmds[] = {
 static const struct {
     const char *name, *usage, *help;
 } k_server_help[] = {
+    {"rag", "generate \"QUESTION\" --context COLLECTION [--k N] [--prompt-only] ...  |  chat --context COLLECTION [--k N] ...",
+     "Generation with retrieval: the N items of the collection nearest to the question (`help search`) are\n"
+     "  put before it, and the model continues the whole. The layout is the model's, two settings stored with\n"
+     "  it (`set context-layout TEXT`, `set context-item TEXT`, saved as chat-user is):\n"
+     "    context-layout  default \"{context}{question}\": {context} the items, {question} the question\n"
+     "    context-item    default \"{text}\\n\\n\": each item, best first: {text} (without the line ends it\n"
+     "                    ends with), {source} (its file, \"\" for a text), {line}, {id}, {score} (0.873), {n}\n"
+     "  so by default each text is followed by a blank line, then the question. A chat model might use\n"
+     "    set context-layout \"Use these notes:\\n{context}Question: {question}\"\n"
+     "  --k N: how many (default the model's context-k, else client.conf's collections.context_k, 4). The\n"
+     "  items that do not fit the window with the question and the answer's room (the length to\n"
+     "  generate, at most a third of the window) are dropped, the farthest first, and that is said. The items\n"
+     "  used are listed before the text (their number, id, score and source:line); --json: \"context\":\n"
+     "  {collection, search, items [{id, score, source, start, end, line, text}], dropped [ids]}, and\n"
+     "  generate's \"prompt\" is the whole text the model read (its \"text\" is the question and what follows).\n"
+     "  The search uses the collection's own model, which may be another than the one that generates (here:\n"
+     "  the model file the collection records). chat: each line is searched, and the turn is the layout of\n"
+     "  its items and the line; the history keeps each turn as the model read it, context and all, so older\n"
+     "  turns leave the window sooner. --context N (a whole number), or --window N, is still generate's\n"
+     "  smaller window: beside --context COLLECTION the items fit that window (`--context docs --window 512`).\n"
+     "  generate --prompt-only prints the prompt (and lists the items) without generating: --json \"prompt\"."},
     {"quoting", "\"words\" 'words' \\\" \\' \\# (in neuromz's shell)",
      "How neuromz's shell splits a line into words (the system's shell has its own rules for the command line).\n"
      "  Spaces separate words; \"double quotes\" and 'single quotes' group them (\"two words\" is one word).\n"
@@ -1926,6 +2061,10 @@ static const struct {
     {"Text", "tokenize", "how the model's tokenizer cuts a text: each token, its id, the count"},
     {"Text", "vocab", "the review of a new BPE vocabulary: vocab remove TOKEN..."},
     {"Text", "chat", "a conversation with a text model, in its own turn format"},
+    {"Retrieval", "embed", "a text's embedding: the mean (or last) of the model's last hidden states"},
+    {"Retrieval", "collections", "texts and their vectors: create, list, show, add, remove, delete"},
+    {"Retrieval", "search", "the items of a collection nearest to a text (cosine similarity)"},
+    {"Retrieval", "rag", "generate and chat with a collection's nearest texts before the question"},
     {"Server", "status", "a model's training stages: done, running (time left), waiting"},
     {"Server", "plans", "training in stages: --stages, data cut to the server's limits, one schedule"},
     {"Server", "jobs", "the server's jobs: list, show, wait, output, cancel, retry, delete"},
@@ -2061,7 +2200,8 @@ static int cmd_help(nmzci_state *st, int argc, char **argv) {
 /* commands that compute select the device first (new and train do it
  * themselves, after their own --device; show for the views that compute) */
 static int computes(const char *name) {
-    static const char *const k[] = {"test", "predict", "trace", "step", "gradcheck", "generate", "chat", "compare"};
+    static const char *const k[] = {"test", "predict", "trace", "step", "gradcheck", "generate", "chat", "compare",
+                                    "embed", "search", "collections"}; /* (round 6d: they embed) */
     size_t i;
     for (i = 0; i < sizeof k / sizeof k[0]; i++)
         if (!strcmp(k[i], name)) return 1;
@@ -2106,7 +2246,7 @@ static int run_one(nmzci_state *st, int argc, char **argv) {
     }
     {
         static const char *const with_sub[] = {"show", "jobs", "models", "datasets", "batch", "project", "user",
-                                                "token", "quota", "retention", "settings", NULL};
+                                                "token", "quota", "retention", "settings", "collections", NULL};
         char *name; /* (whole: it was name[96]) */
         int k, sub = 0;
         for (k = 0; with_sub[k]; k++) sub |= !strcmp(argv[0], with_sub[k]);

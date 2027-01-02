@@ -418,7 +418,7 @@ int nmzci_has_top(int argc, char **argv) {
  * by unit */
 static int sampling_option(const char *a) {
     static const char *const k[] = {"--length", "--temperature", "--top-k", "--top-p", "--repetition-penalty", "--seed",
-                                    "--count", "--end", "--stop", "--data", "--new-only", "--context", "--no-cache",
+                                    "--count", "--end", "--stop", "--data", "--new-only", "--context", "--window", "--no-cache",
                                     "--continuation", "--out", "--run", "--image", "--resize", "--steps", "--guidance",
                                     NULL};
     int i;

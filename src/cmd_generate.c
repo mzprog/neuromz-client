@@ -492,9 +492,16 @@ int cmd_generate(nmzci_state *st, int argc, char **argv) {
     const char *prime_pending = NULL; /* printed with the first generated piece */
     int n_stops = 0;
     nmzci_gen_dest dest;
+    nmzci_rag rag;      /* --context COLLECTION (round 6d): the question's nearest items before it */
+    const char *shown = NULL; /* the text printed before what is generated: the prime, or the question (--context) */
     memset(&dest, 0, sizeof dest);
+    if (nmzci_rag_take(&argc, argv, &rag)) return 1;
+    if (rag.collection && nmzci_has_top(argc, argv))
+        return fail("--context COLLECTION is for a drawn text, not --top (you pick each unit there)%s", "");
     if (nmzci_has_top(argc, argv)) return nmzci_generate_top(st, argc, argv); /* (round 6b) unit by unit, chosen */
     if (!need_net(st)) return 1;
+    if (rag.collection && (nmz_net_diffusion(st->net, NULL) || nmz_net_image_output(st->net, NULL, NULL, NULL)))
+        return fail("--context COLLECTION is for a text model's text: this model makes images%s", "");
     if (nmz_net_diffusion(st->net, NULL)) return generate_diffusion(st, argc, argv);
     if (nmz_net_image_output(st->net, NULL, NULL, NULL)) return generate_image(st, argc, argv);
     v = nmz_net_vocab(st->net);
@@ -595,9 +602,10 @@ int cmd_generate(nmzci_state *st, int argc, char **argv) {
                 goto out;
             }
             n_stops++;
-        } else if (!strcmp(a, "--context")) {
+        } else if (!strcmp(a, "--context") || !strcmp(a, "--window")) { /* (--window: its synonym, round 6d) */
             if (!nmzci_parse_int(val, 1, INT64_MAX, &n)) {
-                rc = fail("--context needs a positive integer, got '%s'", val);
+                rc = fail(!strcmp(a, "--window") ? "--window needs a positive integer, got '%s'"
+                                                 : "--context needs a positive integer, got '%s'", val);
                 goto out;
             }
             g.context = n;
@@ -632,7 +640,7 @@ int cmd_generate(nmzci_state *st, int argc, char **argv) {
         rc = 1;
         goto out;
     }
-    if (g.length <= 0) { /* no default length */
+    if (g.length <= 0 && !rag.prompt_only) { /* no default length */
         rc = fail("no output length: set length N, or generate ... --length N%s", "");
         goto out;
     }
@@ -651,6 +659,28 @@ int cmd_generate(nmzci_state *st, int argc, char **argv) {
                   "not trained on a file); give --data FILE%s", NULL);
         goto out;
     }
+    shown = g.prime;
+    if (rag.collection) { /* the question's nearest items, in the model's layout, before it (`help rag`) */
+        if (v && v->items) {
+            rc = fail("--context COLLECTION is for a running text: this model writes items (names)%s", "");
+            goto out;
+        }
+        if (!g.prime) {
+            rc = nmzci_fail_hint("--context COLLECTION needs a question%s", "", "generate \"QUESTION\" --context NAME");
+            goto out;
+        }
+        if (nmzci_rag_build(st, &rag, st->net, g.prime, strlen(g.prime), g.length > 0 ? g.length : 0, 0, 1)) {
+            rc = 1;
+            goto out;
+        }
+        if (rag.prompt_only) {
+            rc = nmzci_rag_prompt_only(&rag);
+            goto out;
+        }
+        g.prime = rag.prompt;
+        nmzci_rag_json(&rag);
+        nmzci_json_strn("prompt", rag.prompt, rag.n_prompt); /* what the model read */
+    }
     if (nmz_gen_window(st->net, &g)) nmzci_gen_window_note(nmz_gen_window(st->net, &g)); /* said before the text */
     g.on_step = gen_stop;
     if (nmzci_verbose() && !nmzci_json_enabled()) nmzci_printf("(seed %llu)\n", (unsigned long long)seed); /* --seed N repeats it */
@@ -664,7 +694,7 @@ int cmd_generate(nmzci_state *st, int argc, char **argv) {
         if (!nmzci_json_enabled() && !dest.out) { /* streamed to the screen (--out: to the file, at the end) */
             g.on_text = print_piece;
             g.user = &prime_pending;
-            prime_pending = continuation ? NULL : g.prime;
+            prime_pending = continuation ? NULL : shown;
         }
         if (!st->gen && nmz_gen_session_new(st->net, &st->gen) != NMZ_OK) {
             rc = lib_fail("generate");
@@ -677,10 +707,10 @@ int cmd_generate(nmzci_state *st, int argc, char **argv) {
             goto out;
         }
         { /* the step's text (also when it was written as it came: a program reads the step) */
-            size_t pl = continuation || !g.prime ? 0 : strlen(g.prime);
+            size_t pl = continuation || !shown ? 0 : strlen(shown);
             char *text = malloc(pl + n_body + 1);
             if (text) {
-                memcpy(text, g.prime ? g.prime : "", pl);
+                memcpy(text, shown ? shown : "", pl);
                 memcpy(text + pl, out, n_body);
                 text[pl + n_body] = '\0';
             }
@@ -693,7 +723,7 @@ int cmd_generate(nmzci_state *st, int argc, char **argv) {
             if (prime_pending) nmzci_put_text(prime_pending, strlen(prime_pending)); /* nothing was generated */
             nmzci_printf("\n");
         }
-        rc = nmzci_gen_dest_putn(&dest, 1, continuation ? NULL : g.prime, out, n_body);
+        rc = nmzci_gen_dest_putn(&dest, 1, continuation ? NULL : shown, out, n_body);
         nmzci_json_int("cached_tokens", nmz_gen_session_reused(st->gen));
         nmzci_timing("generate: %" PRId64 " positions of the prime from the session's cache", nmz_gen_session_reused(st->gen));
         free(out);
@@ -721,11 +751,11 @@ int cmd_generate(nmzci_state *st, int argc, char **argv) {
         for (i = 0; i < count; i++) {
             if (!dest.out) { /* on the screen (--out: in its files) */
                 nmzci_printf("--- seed %llu\n", (unsigned long long)(seed + (uint64_t)i));
-                if (!continuation && g.prime) nmzci_put_text(g.prime, strlen(g.prime));
+                if (!continuation && shown) nmzci_put_text(shown, strlen(shown));
                 nmzci_put_text(outs[i], nb[i]);
                 nmzci_printf("\n");
             }
-            if (!rc) rc = nmzci_gen_dest_putn(&dest, i + 1, continuation ? NULL : g.prime, outs[i], nb[i]);
+            if (!rc) rc = nmzci_gen_dest_putn(&dest, i + 1, continuation ? NULL : shown, outs[i], nb[i]);
             nmzci_json_begin_obj(NULL);
             nmzci_json_int("seed", (long long)(seed + (uint64_t)i));
             nmzci_json_strn("text", outs[i], nb[i]);
@@ -827,5 +857,6 @@ out:
     free(stops);
     free(prime_buf);
     free(image);
+    nmzci_rag_free(&rag);
     return rc;
 }

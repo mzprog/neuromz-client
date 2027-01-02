@@ -3952,6 +3952,12 @@ static int out_has_nul_after(const buf *b, const char *s) {
     return p && (g_nul_old || memchr(p, '\0', b->n - (size_t)(p - b->p)) != NULL);
 }
 
+static size_t nuls_in(const buf *b) { /* the 0x00 bytes of all the output */
+    size_t i, n = 0;
+    for (i = 0; i < b->n; i++) n += b->p[i] == '\0';
+    return n;
+}
+
 static void test_nul_server(void) {
     server s;
     tc t;
@@ -4005,6 +4011,29 @@ static void test_nul_server(void) {
         else
             printf("(0x00, server: the first answer has no 0x00 here: %s)\n", r);
     }
+    { /* (round 6d) generate --new-only on the server: an item with a 0x00 in it is known by all of its bytes */
+        char items[1200];
+        FILE *g;
+        path_in(items, sizeof items, dir, "nulitems.txt");
+        g = fopen(items, "wb");
+        for (k = 0; g && k < 40; k++) fwrite("a\0b\nb\0a\n", 1, 8, g);
+        if (g) fclose(g);
+        CHECK(&t, run(&t, "new text 16 16:embed 32:lstm 4:out --vocab %s --items --length 8 --seed 1 --name nuli", items) == 0 &&
+                      run(&t, "load nuli") == 0 && run(&t, "train %s --epochs 30 --lr 0.02", items) == 0,
+              "a model of items with a 0x00 in them, trained on the server (%s)", buf_s(&t.err));
+        CHECK(&t, run(&t, "generate --count 2 --temperature 0.2 --seed 1 --data %s", items) == 0 &&
+                      (old || nuls_in(&t.out) == 2),
+              "its items, printed whole: the 0x00 too (%s%s)", buf_s(&t.out), buf_s(&t.err));
+        {
+            const char *r = tres(t.ctx);
+            int known = strstr(r, "\"text\": \"a\\u0000b\", \"known\": true") || strstr(r, "\"text\": \"b\\u0000a\", \"known\": true");
+            if (!old)
+                CHECK(&t, known, "an item of the training data with a 0x00 in it: known, by all of its bytes (%s)", r);
+        }
+        CHECK(&t, run(&t, "generate --count 2 --temperature 0.2 --seed 1 --new-only --data %s", items) == 0 &&
+                      (old || (!strstr(tres(t.ctx), "\"text\": \"a\\u0000b\"") && !strstr(tres(t.ctx), "\"text\": \"b\\u0000a\""))),
+              "generate --new-only on the server: the training items with a 0x00 left out (%s)", tres(t.ctx));
+    }
     tc_free(&t);
     server_stop(&s);
     /* the server again, on the same folders: the job's sample as it was */
@@ -4022,6 +4051,215 @@ static void test_nul_server(void) {
           "after a restart of the server: the job's sample whole, its 0x00 too (%s%s)", buf_s(&t.out), buf_s(&t.err));
     CHECK(&t, old || strstr(tres(t.ctx), "\\u0000") != NULL,
           "... and in --json, as \\u0000");
+    tc_free(&t);
+    server_stop(&s);
+}
+
+/* ------------------------------------------------------------ (round 6d) collections, search, --context */
+
+/* a text file of n lines, each a sentence or two (its name in path) */
+static void notes_file(const char *path, int n) {
+    FILE *f = fopen(path, "wb");
+    int i;
+    for (i = 0; f && i < n; i++)
+        fprintf(f, "Line %d of the notes. The cat sat on mat %d, and the dog ran %d miles away.\n", i, i, i % 7);
+    if (f) fclose(f);
+}
+
+/* the count after KEY in the last result (-1: none) */
+static long long res_int(nmzc_ctx *c, const char *key) {
+    const char *r = tres(c), *p = strstr(r, key);
+    return p ? strtoll(p + strlen(key), NULL, 10) : -1;
+}
+
+static void test_collections_local(void) {
+    tc t;
+    char dir[1100], kb[1200], notes[1200], model[1200];
+    long long all = 0, part = -1;
+    nmzc_explore *e = NULL;
+    snprintf(dir, sizeof dir, "%s/r6d-coll", g_dir);
+    mkdir(dir, 0700);
+    path_in(kb, sizeof kb, dir, "kb");
+    path_in(notes, sizeof notes, dir, "notes.txt");
+    path_in(model, sizeof model, dir, "m.nmz");
+    notes_file(notes, 3000);
+    tc_init(&t, "collections, local", dir, 1);
+    CHECK(&t, run(&t, "new text 128 16:embed 16 96:out --seed 1") == 0 && run(&t, "save %s", model) == 0, "a text model");
+    CHECK(&t, run(&t, "embed 'hello there'") == 0 && res_int(t.ctx, "\"dim\": ") == 16 && has(&t.out, "length 1"),
+          "embed: its vector (%s)", buf_s(&t.err));
+    CHECK(&t, run(&t, "collections create %s", kb) == 0 && strstr(tres(t.ctx), "\"collection\": {\"name\": \"kb\""),
+          "collections create (%s)", buf_s(&t.err));
+    memset(t.progress, 0, sizeof t.progress);
+    t.last_frac = 0;
+    CHECK(&t, run(&t, "collections add %s --file %s", kb, notes) == 0 && (all = res_int(t.ctx, "\"added\": ")) > 100 &&
+                  res_int(t.ctx, "\"added\": ") > 0 && strstr(tres(t.ctx), "], \"added\": ") &&
+                  res_int(t.ctx, "\"bytes\": ") > 0,
+          "collections add --file (%s%s)", buf_s(&t.out), buf_s(&t.err));
+    CHECK(&t, t.progress[NMZC_PROGRESS_LINE] > 0 && !strncmp(t.last_phase, "embedding ", 10) && !t.frac_back &&
+                  t.last_progress == NMZC_PROGRESS_CLEAR,
+          "its progress: lines of the chunks embedded, the fraction never back, cleared (%d, %s)",
+          t.progress[NMZC_PROGRESS_LINE], t.last_phase);
+    CHECK(&t, t.stoppable_on[NMZC_STOP_GENERATE] >= 1 && t.stoppable_on[NMZC_STOP_GENERATE] == t.stoppable_off[NMZC_STOP_GENERATE],
+          "an add is stoppable");
+    t.stop_after_events = 3; /* stopped: what was added stays */
+    CHECK(&t, run(&t, "collections add %s --file %s", kb, notes) == 0 && has(&t.out, "stopped") &&
+                  strstr(tres(t.ctx), "\"interrupted\": true") && (part = res_int(t.ctx, "\"added\": ")) >= 0 && part < all,
+          "an add stopped: said, the items added kept (%s)", tres(t.ctx));
+    t.stop_after_events = 0;
+    CHECK(&t, run(&t, "search %s 'the cat sat on mat 12' --k 3", kb) == 0 && strstr(tres(t.ctx), "\"hits\": [{\"id\": ") &&
+                  strstr(tres(t.ctx), "\"search\": \"exact\""),
+          "search (%s)", buf_s(&t.err));
+    /* the searched collection is kept open in the session: an add closes it, and the next search sees the new item */
+    CHECK(&t, run(&t, "collections add %s 'zebra quartz violin'", kb) == 0 &&
+                  run(&t, "search %s 'zebra quartz violin' --k 1", kb) == 0 &&
+                  strstr(tres(t.ctx), "\"text\": \"zebra quartz violin\""),
+          "a search after an add in the same session: the new item found (%s)", tres(t.ctx));
+    CHECK(&t, run(&t, "clear") == 0 && run(&t, "search %s cat --k 1", kb) == 0,
+          "search without a model: the collection's own, read from its file (%s)", buf_s(&t.err));
+    CHECK(&t, run(&t, "load %s", model) == 0 && run(&t, "generate 'Where is the cat?' --context %s --k 2 --prompt-only", kb) == 0 &&
+                  strstr(tres(t.ctx), "\"prompt\": \"") && strstr(tres(t.ctx), "\"context\": {\"collection\": "),
+          "generate --prompt-only (%s)", buf_s(&t.err));
+    { /* (round 6d fixes) {text} without its trailing line ends; --window N (--context N) beside --context NAME */
+        char kb2[1200];
+        path_in(kb2, sizeof kb2, dir, "kb2");
+        CHECK(&t, run(&t, "collections create %s", kb2) == 0 && run(&t, "collections add %s 'the cat sat\\n' 'the dog ran\\n'", kb2) == 0,
+              "a collection of two texts that end in a line end (%s)", buf_s(&t.err));
+        CHECK(&t, run(&t, "generate 'Where is the cat?' --context %s --k 2 --prompt-only", kb2) == 0 &&
+                      strstr(tres(t.ctx), "\\n\\nWhere is the cat?\"") && !strstr(tres(t.ctx), "\\n\\n\\n") &&
+                      strstr(tres(t.ctx), "\"dropped\": []"),
+              "the default item: each text, then one blank line (%s)", tres(t.ctx));
+        CHECK(&t, run(&t, "generate 'Where is the cat?' --context %s --k 2 --window 30 --prompt-only", kb2) == 0 &&
+                      strstr(tres(t.ctx), "\"dropped\": [") && !strstr(tres(t.ctx), "\"dropped\": []"),
+              "--window 30: the items fit the smaller window, one dropped (%s)", tres(t.ctx));
+        CHECK(&t, run(&t, "generate 'Where is the cat?' --context 30 --context %s --k 2 --prompt-only", kb2) == 0 &&
+                      !strstr(tres(t.ctx), "\"dropped\": []"),
+              "--context 30 beside --context NAME: the same (%s)", tres(t.ctx));
+        CHECK(&t, run(&t, "generate Q --context %s --window 30 --context 30", kb2) == 1 && has(&t.err, "give the smaller window once"),
+              "two smaller windows: refused (%s)", buf_s(&t.err));
+        CHECK(&t, run(&t, "generate 'the' --window 20 --length 3") == 0, "--window N without a collection: generate's window (%s)",
+              buf_s(&t.err));
+        CHECK(&t, run(&t, "search nosuch-coll cat") == 1 &&
+                      has(&t.err, "there is no collection named 'nosuch-coll' in this folder (no file nosuch-coll.nmzc)"),
+              "a name with no collection: said for a name (%s)", buf_s(&t.err));
+        CHECK(&t, run(&t, "search %s/nosuch cat", dir) == 1 && has(&t.err, "there is no collection at ") &&
+                      has(&t.err, "nosuch.nmzc (no such file)"),
+              "a path with no collection: said for a path (%s)", buf_s(&t.err));
+    }
+    t.confirm_answer = 1;
+    CHECK(&t, run(&t, "collections delete %s", kb) == 0 && has(&t.out, "Deleted collection"),
+          "collections delete, asked and answered yes (%s)", buf_s(&t.err));
+    /* (round 6d) a model of numbers: the position read is 0, not -1 */
+    CHECK(&t, run(&t, "new 4 8:relu 3:softmax --loss ce --seed 1") == 0 && nmzc_explore_open(t.ctx, &e) == 0 && e,
+          "a model of numbers: opened");
+    if (e) {
+        float x[4] = {1, 2, 3, 4}, z[8];
+        nmzc_stage_ask ask;
+        memset(&ask, 0, sizeof ask);
+        ask.stage = 0, ask.count = 8, ask.z = z;
+        CHECK(&t, nmzc_explore_values_inputs(e, x, 4, -1, &ask, 1) == 0 && nmzc_explore_pos(e) == 0,
+              "pos -1 of a model of numbers: the position read, 0 (%lld)", (long long)nmzc_explore_pos(e));
+    }
+    CHECK(&t, run(&t, "show values 1 2 3 4 --stage 1 --pos -1") == 0 && strstr(tres(t.ctx), "\"pos\": 0,"),
+          "show values --pos -1: pos 0 in the result (%s)", tres(t.ctx));
+    nmzc_explore_close(e);
+    tc_free(&t);
+}
+
+static void test_collections_server(void) {
+    server s;
+    tc t;
+    char dir[1100], tok_path[1200], conf[2400], notes[1200];
+    const char *tok = "client-test-r6d-token-0123456789abcdef";
+    char jid[64] = "";
+    nmzc_explore *e = NULL;
+    int old;
+    memset(&s, 0, sizeof s);
+    snprintf(dir, sizeof dir, "%s/r6d-srv", g_dir);
+    mkdir(dir, 0700);
+    path_in(tok_path, sizeof tok_path, dir, "tokens.conf");
+    snprintf(conf, sizeof conf, "admin admin %s\n", tok);
+    write_file(tok_path, conf);
+    path_in(notes, sizeof notes, dir, "notes.txt");
+    notes_file(notes, 800);
+    if (server_start(&s, "r6d-srv", NULL, NULL)) {
+        CHECK(NULL, 0, "the test server did not start (see %s/server.out)", s.dir);
+        server_stop(&s);
+        return;
+    }
+    tc_init(&t, "collections, server", dir, 1);
+    snprintf(conf, sizeof conf, "default = srv\n[srv]\nhost = 127.0.0.1:%d\ntoken = %s\nsave = server\n", s.port, tok);
+    write_file(t.conf, conf);
+    chmod(t.conf, 0600);
+    {
+        char *argv[] = {"client_test", NULL};
+        int shell = 0;
+        CHECK(NULL, nmzc_start(t.ctx, 1, argv, &shell) == 0, "round 6d: a session on the server");
+    }
+    old = nmzc_has(t.ctx, "collections") != 1;
+    printf("(collections, server: %s)\n", old ? "an older server: the refusals" : "this build's");
+    CHECK(&t, run(&t, "new text 128 16:embed 16 96:out --seed 1 --name r6d-m") == 0, "a text model there (%s)", buf_s(&t.err));
+    /* (round 6d) a model of numbers on the server: the position read, not -1 (an older server: from its structure) */
+    CHECK(&t, run(&t, "new 4 8:relu 3:softmax --loss ce --seed 1 --name r6d-num") == 0 &&
+                  (nmzc_explore_open(t.ctx, &e) == 0 ? e != NULL : nmzc_has(t.ctx, "explore") != 1),
+          "a model of numbers there: opened (an older server without the explorer: refused) (%s)", buf_s(&t.err));
+    if (e) {
+        float x[4] = {1, 2, 3, 4}, z[8];
+        nmzc_stage_ask ask;
+        memset(&ask, 0, sizeof ask);
+        ask.stage = 0, ask.count = 8, ask.z = z;
+        CHECK(&t, nmzc_explore_values_inputs(e, x, 4, -1, &ask, 1) == 0 && nmzc_explore_pos(e) == 0,
+              "pos -1 of a model of numbers on the server: 0 (%lld)", (long long)nmzc_explore_pos(e));
+        nmzc_explore_close(e);
+    } else if (old) {
+        printf("(collections, server: an older server has no explorer: the position is not checked there)\n");
+    }
+    CHECK(&t, run(&t, "load r6d-m") == 0, "the text model (%s)", buf_s(&t.err));
+    if (old) {
+        CHECK(&t, run(&t, "collections list") == 1 && has(&t.err, "older than collections") && !has(&t.err, "capability"),
+              "collections list: refused in a plain sentence (%s)", buf_s(&t.err));
+        CHECK(&t, run(&t, "embed hi") == 1 && has(&t.err, "older than collections: embed needs a newer server"),
+              "embed: refused (%s)", buf_s(&t.err));
+        CHECK(&t, run(&t, "collections add kb --file %s", notes) == 1 && t.bytes[NMZC_TRANSFER_SENDING] == 0 &&
+                      has(&t.err, "older"),
+              "collections add --file: refused before anything is sent (%s)", buf_s(&t.err));
+        CHECK(&t, run(&t, "search kb cat") == 1 && run(&t, "generate hi --context kb") == 1 && has(&t.err, "older") &&
+                      run(&t, "set context-k 2") == 1 && has(&t.err, "older"),
+              "search, generate --context, set context-k: refused (%s)", buf_s(&t.err));
+        CHECK(&t, run(&t, "generate hi --context 20 --length 3") == 0, "generate --context N: a window, as before (%s)",
+              buf_s(&t.err));
+        tc_free(&t);
+        server_stop(&s);
+        return;
+    }
+    CHECK(&t, run(&t, "embed 'hello there'") == 0 && res_int(t.ctx, "\"dim\": ") == 16, "embed on the server (%s)",
+          buf_s(&t.err));
+    CHECK(&t, run(&t, "collections create kb") == 0, "collections create there (%s)", buf_s(&t.err));
+    memset(t.bytes, 0, sizeof t.bytes);
+    t.job_events = 0;
+    CHECK(&t, run(&t, "collections add kb --file %s --chunk 40 --overlap 4", notes) == 0 &&
+                  res_int(t.ctx, "\"added\": ") > 50 && strstr(tres(t.ctx), "\"job\": \"j") &&
+                  strstr(tres(t.ctx), "}], \"upload_bytes\": "),
+          "collections add --file there: uploaded, the collect job followed (%s%s)", buf_s(&t.out), buf_s(&t.err));
+    CHECK(&t, t.bytes[NMZC_TRANSFER_READING] > 0 && t.bytes[NMZC_TRANSFER_SENDING] > 0 && t.job_events > 0 &&
+                  t.detach_starts > 0,
+          "its progress: the hash, the upload, the job's events (%d %d %d)", t.bytes[NMZC_TRANSFER_READING],
+          t.bytes[NMZC_TRANSFER_SENDING], t.job_events);
+    memset(t.bytes, 0, sizeof t.bytes);
+    CHECK(&t, run(&t, "collections add kb --file %s --chunk 40 --overlap 4 --detach", notes) == 0 &&
+                  strstr(tres(t.ctx), "\"detached\": true"),
+          "--detach: the job's id, the command back (%s%s)", tres(t.ctx), buf_s(&t.err));
+    {
+        const char *j = strstr(tres(t.ctx), "\"job\": \"");
+        snprintf(jid, sizeof jid, "%.*s", j ? (int)strcspn(j + 8, "\"") : 0, j ? j + 8 : "");
+    }
+    CHECK(&t, run(&t, "search kb 'the cat sat on mat 12' --k 3") == 0 && strstr(tres(t.ctx), "\"hits\": [{\"id\": "),
+          "search there (%s)", buf_s(&t.err));
+    CHECK(&t, run(&t, "generate 'Where is the cat?' --context kb --k 2 --length 4") == 0 &&
+                  strstr(tres(t.ctx), "\"context\": {\"collection\": \"kb\"") && has(&t.out, "Where is the cat?"),
+          "generate --context there (%s%s)", buf_s(&t.out), buf_s(&t.err));
+    t.confirm_answer = 1;
+    CHECK(&t, jid[0] && run(&t, "jobs wait %s", jid) == 0 && run(&t, "collections delete kb") == 0 && has(&t.out, "Deleted"),
+          "collections delete there (%s%s)", buf_s(&t.out), buf_s(&t.err));
     tc_free(&t);
     server_stop(&s);
 }
@@ -4526,10 +4764,12 @@ int main(int argc, char **argv) {
     TEST(test_vocab_local); /* (round 6a) */
     TEST(test_steps_local); /* (round 6b) */
     TEST(test_explore_local); /* (round 6c) */
+    TEST(test_collections_local); /* (round 6d) */
     if (g_server) {
         TEST(test_round6a_server); /* (round 6a: this server's, or round 4a's refusals) */
         TEST(test_explore_server); /* (round 6c: this server's, or round 4a's refusals) */
         TEST(test_nul_server);     /* (round 6c) */
+        TEST(test_collections_server); /* (round 6d: this server's, or round 4a's refusals) */
         TEST(test_sizes_server); /* (with --server PATH of round 4a's server: the refusals; of this one: read whole) */
         TEST(test_names_server); /* (the same for the fixed limits of names and counts, round 5c) */
         TEST(test_words_server); /* (every option in every place of a line, round 5d) */

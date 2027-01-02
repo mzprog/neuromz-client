@@ -102,6 +102,15 @@ typedef struct nmzci_state {
                              * (load, new, train, vocab remove, rename, delete, another server) */
     uint64_t net_changes;   /* (round 6c) counts the changes of `net`'s values (train, step, set, reinit, ...): a walk
                              * through the network (nmzc_explore) begun before one is stale */
+    nmz_net *coll_net;      /* (round 6d) the model a local collection records, read from its file when the session's
+                             * is another (search, generate --context): kept for the next one (chat's turns) */
+    char *coll_net_path;
+    long long coll_net_mtime, coll_net_size;
+    void *coll_ro;          /* (round 6d) the local collection last searched (nmz_coll *), open read-only with its index
+                             * loaded: the next search of it (a session's, Lab's, chat's turns) does not read the index
+                             * again. Dropped by every `collections` command (a write here) and when its files change */
+    char *coll_ro_path;
+    long long coll_ro_stamp[4]; /* the .nmzc's and the .hnsw's size and mtime when it was opened */
 } nmzci_state;
 /* `net` changed since it was saved (round 6c: counted, nmzci_state's net_changes) */
 #define NMZCI_CHANGED(st) ((st)->dirty = 1, (st)->net_changes++)
@@ -235,6 +244,17 @@ enum {
     NMZCI_CONF_GENERATE_ATTEMPTS,  /* generate of items: the texts tried for each distinct one at most (round 5d) */
     NMZCI_CONF_MAX_PAYLOAD_VALUES, /* a server's answer: the most values it may hold (round 5e: 262 144, fixed) */
     NMZCI_CONF_MAX_PAYLOAD_DEPTH,  /* ... and its deepest nesting (round 5e: 32, fixed) */
+    /* (round 6d) local collections (a server's are its settings of the same names) */
+    NMZCI_CONF_COLL_CHUNK,          /* collections.chunk_tokens: a file's chunks, about N tokens each */
+    NMZCI_CONF_COLL_OVERLAP,        /* collections.chunk_overlap: tokens shared by neighbouring chunks */
+    NMZCI_CONF_COLL_HNSW_MIN,       /* collections.hnsw_min_items: from N items on, an HNSW index */
+    NMZCI_CONF_COLL_HNSW_M,         /* collections.hnsw_m: the index's links a node */
+    NMZCI_CONF_COLL_HNSW_EFC,       /* collections.hnsw_ef_construction */
+    NMZCI_CONF_COLL_HNSW_EFS,       /* collections.hnsw_ef_search (a search uses max(it, k)) */
+    NMZCI_CONF_COLL_HNSW_REBUILD,   /* collections.hnsw_rebuild_removed: % removed that rebuilds the index */
+    NMZCI_CONF_COLL_COMPACT,        /* collections.compact_removed: % removed that rewrites the file */
+    NMZCI_CONF_COLL_SEARCH_K,       /* collections.search_k: search's --k when not given */
+    NMZCI_CONF_COLL_CONTEXT_K,      /* collections.context_k: --context's --k when the model's context-k is unset */
     NMZCI_CONF_N
 };
 const char *nmzci_conf(int key);      /* its text as client.conf has it, "" = not set */
@@ -242,6 +262,8 @@ const char *nmzci_conf(int key);      /* its text as client.conf has it, "" = no
  * memory) is the first wrong one's message without "error: " */
 int nmzci_conf_numbers(char **why);
 const char *nmzci_conf_key(int key);  /* its name in client.conf */
+/* (round 6d) a collections.* setting in force (key NMZCI_CONF_COLL_*) */
+int64_t nmzci_coll_setting(int key);
 /* the defaults of the new ones (2.0.0's round 5a: they were fixed numbers) */
 #define NMZCI_TRANSFER_RETRIES 3
 #define NMZCI_HASHES_KEPT 500
@@ -252,6 +274,17 @@ const char *nmzci_conf_key(int key);  /* its name in client.conf */
 #define NMZCI_GENERATE_ATTEMPTS 50 /* (round 5d: it was fixed; a server's own is its [limits] generate_attempts) */
 #define NMZCI_MAX_PAYLOAD_VALUES 262144 /* (round 5e: the protocol's NMZP_MAX_VALUES, fixed; a server's own is its [limits]) */
 #define NMZCI_MAX_PAYLOAD_DEPTH 32 /* (... NMZP_MAX_DEPTH) */
+/* (round 6d) the local collections' settings' defaults: the server's defaults of its settings of the same names */
+#define NMZCI_COLL_CHUNK 256
+#define NMZCI_COLL_OVERLAP 32
+#define NMZCI_COLL_HNSW_MIN 20000
+#define NMZCI_COLL_HNSW_M 16
+#define NMZCI_COLL_HNSW_EFC 200
+#define NMZCI_COLL_HNSW_EFS 100
+#define NMZCI_COLL_HNSW_REBUILD 20
+#define NMZCI_COLL_COMPACT 30
+#define NMZCI_COLL_SEARCH_K 10
+#define NMZCI_COLL_CONTEXT_K 4
 #define nmzci_conf_cpu_kernels() nmzci_conf(NMZCI_CONF_CPU_KERNELS)
 #define nmzci_conf_gpu_driver() nmzci_conf(NMZCI_CONF_GPU_DRIVER)
 #define nmzci_conf_compress() nmzci_conf(NMZCI_CONF_COMPRESS)
@@ -304,7 +337,12 @@ typedef struct nmzci_gen_set {
     int64_t length;
     double temperature;
     const char *end, *chat_user, *chat_agent;
+    int has_context_layout, has_context_item, has_context_k; /* (round 6d) generate/chat --context's layout */
+    const char *context_layout, *context_item;
+    int64_t context_k;
 } nmzci_gen_set;
+/* `Context: layout "...", item "...", k N` (NULL / 0: the defaults, said); --json "context_settings" */
+void nmzci_print_context_settings(const char *layout, const char *item, int64_t k);
 int nmzci_gen_setting(int argc, char **argv, int *i, nmzci_gen_set *gs);
 void nmzci_print_gen_settings(int64_t length, double temperature, const char *end); /* one line, with its newline */
 void nmzci_json_gen(int64_t length, double temperature, const char *end);
@@ -449,6 +487,56 @@ int nmzci_generate_top(nmzci_state *st, int argc, char **argv);
 /* cmd_explore.c (round 6c): show stages, show weights --stage S, show values --text T --stage S (here or on a server) */
 int nmzci_is_explore_view(int argc, char **argv);
 int nmzci_show_explore(nmzci_state *st, int argc, char **argv);
+
+/* cmd_collect.c (round 6d): embed, collections, search, and generate/chat --context COLLECTION (RAG) */
+int nmzci_cmd_embed(nmzci_state *st, int argc, char **argv);
+int nmzci_cmd_collections(nmzci_state *st, int argc, char **argv);
+int nmzci_cmd_search(nmzci_state *st, int argc, char **argv);
+int nmzci_is_whole_number(const char *s); /* only digits: generate --context N's window, not a collection */
+int nmzci_need_collections(nmzci_state *st, const char *what); /* a server without them: said (older), 1 */
+typedef struct nmzci_hit {
+    int64_t id, start, end, line;
+    double score;
+    char *text, *source; /* malloc'd (text: n_text bytes and a NUL) */
+    size_t n_text;
+} nmzci_hit;
+typedef struct nmzci_hits {
+    nmzci_hit *h;
+    int64_t n, k;
+    char *method;          /* "exact" | "hnsw" (malloc'd) */
+    int64_t model_version; /* a server's (-1: none) */
+    double search_ms;      /* the search's own time, the embedding not counted (the server's there; < 0: none) */
+} nmzci_hits;
+/* the k nearest items of collection NAME to the text (n bytes), here or on a server; other_ok: the session's model
+ * may be another (generate's), and the collection's own is read from its file. 0, or 1 (said) */
+void nmzci_coll_uncache(nmzci_state *st); /* closes the searched collection kept open (coll_ro) */
+int nmzci_coll_query(nmzci_state *st, const char *name, const char *text, size_t n, int64_t k, int exact, int other_ok,
+                     nmzci_hits *out);
+void nmzci_hits_free(nmzci_hits *h);
+typedef struct nmzci_rag {
+    const char *collection; /* --context NAME (NULL: none; the caller's word) */
+    int64_t k;              /* --k N (0: the model's context-k, else client.conf's collections.context_k) */
+    int prompt_only;        /* generate --prompt-only: the prompt made and printed, nothing generated (Lab's Build) */
+    int64_t window;         /* generate's smaller window, --context N or --window N (0: the model's): the items fit it */
+    const char *window_opt; /* the option that gave it ("--context" or "--window"; left in argv for generate) */
+    nmzci_hits hits;
+    int64_t used;           /* the first `used` hits are in the prompt; the rest were dropped (they did not fit) */
+    char *prompt;           /* the layout: what the model reads (n_prompt bytes, a NUL after them) */
+    size_t n_prompt;
+} nmzci_rag;
+/* --context NAME (not a whole number: that stays the window, read into r->window, as --window N, its synonym) and
+ * --k N out of argv; 0, or 1 (said) */
+int nmzci_rag_take(int *argc, char **argv, nmzci_rag *r);
+/* the search for question q (nq bytes), the prompt in the model's layout, the farthest items dropped until it fits
+ * net's window with `fixed` more units and the answer's room (length, at most a third of the window); say: the items
+ * used listed (text output). 0, or 1 (said) */
+int nmzci_rag_build(nmzci_state *st, nmzci_rag *r, const nmz_net *net, const char *q, size_t nq, int64_t length,
+                    int64_t fixed, int say);
+void nmzci_rag_json(const nmzci_rag *r); /* --json: "context" */
+int nmzci_rag_prompt_only(const nmzci_rag *r); /* generate --prompt-only: the prompt printed (--json: "prompt", "context") */
+void nmzci_rag_free(nmzci_rag *r);
+/* cmd_chat.c: a text's length in net's units (BPE tokens, else UTF-8 characters); (size_t)-1: it cannot tell */
+size_t nmzci_count_units(const nmz_net *net, const char *s, size_t len);
 
 /* cmd_show.c: an importance result, printed and in --json (local and remote) */
 void nmzci_print_importance(const nmz_importance *imp, const char *data);

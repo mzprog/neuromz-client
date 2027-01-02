@@ -734,6 +734,7 @@ static const char *const k_known_caps[] = {
     "val-per-file",   "count-options",    /* (round 6a) */
     "predict-ids",    /* (round 6b) */
     "explore",        /* (round 6c) */
+    "collections",    /* (round 6d) */
     NULL};
 
 char *nmzci_server_lacks(nmzci_state *st, int *count) {
@@ -2430,6 +2431,9 @@ static int r_set(nmzci_state *st, int argc, char **argv) {
         }
     }
     if ((gs.has_chat_user || gs.has_chat_agent) && nmzci_need_cap(st, "chat", "set chat-user or chat-agent")) return 1;
+    if ((gs.has_context_layout || gs.has_context_item || gs.has_context_k) &&
+        nmzci_need_collections(st, "set context-layout, context-item or context-k"))
+        return 1;
     if ((gs.has_length || gs.has_temperature || gs.has_end) &&
         nmzci_need_cap(st, "generate-settings", "set length, temperature or end"))
         return 1;
@@ -2445,6 +2449,9 @@ static int r_set(nmzci_state *st, int argc, char **argv) {
     if (gs.has_end) nmzp_mw_kstr(&r.w, "end", gs.end);
     if (gs.has_chat_user) nmzp_mw_kstr(&r.w, "chat_user", gs.chat_user); /* "": none */
     if (gs.has_chat_agent) nmzp_mw_kstr(&r.w, "chat_agent", gs.chat_agent);
+    if (gs.has_context_layout) nmzp_mw_kstr(&r.w, "context_layout", gs.context_layout); /* "": unset (round 6d) */
+    if (gs.has_context_item) nmzp_mw_kstr(&r.w, "context_item", gs.context_item);
+    if (gs.has_context_k) nmzp_mw_kint(&r.w, "context_k", gs.context_k);
     if (train) { /* {"lr": "0.005", ...}: the words and values as `set` takes them */
         nmzp_mw_key(&r.w, "settings");
         nmzp_mw_map(&r.w);
@@ -2463,6 +2470,13 @@ static int r_set(nmzci_state *st, int argc, char **argv) {
         const char *u = nmzp_get_str(cv, "user"), *ag = nmzp_get_str(cv, "agent");
         nmzci_printf("Chat: ");
         nmzci_print_chat_text(u && *u ? u : NULL, ag && *ag ? ag : NULL);
+    }
+    if (gs.has_context_layout || gs.has_context_item || gs.has_context_k) {
+        const nmzp_val *cv = nmzp_get(rp.v, "context");
+        long long ck = 0;
+        nmzp_get_int(cv, "k", &ck);
+        nmzci_printf("Context: ");
+        nmzci_print_context_settings(nmzp_get_str(cv, "layout"), nmzp_get_str(cv, "item"), ck);
     }
     if (gs.has_length || gs.has_temperature || gs.has_end) {
         const nmzp_val *gv = nmzp_get(rp.v, "generate");
@@ -3413,6 +3427,26 @@ int nmzci_remote_jobs_wait(nmzci_state *st, int n, char **ids, int count) {
             }
             nmzci_printf("\n");
             ok++;
+        } else if (!strcmp(s.type, "collect")) { /* (round 6d) a file into a collection */
+            long long added = 0, first = -1, last = -1;
+            const nmzp_val *rg = nmzp_get(res, "ids");
+            size_t q;
+            nmzp_get_int(res, "added", &added);
+            for (q = 0; rg && rg->type == NMZP_ARRAY && q < rg->n; q++) { /* [[first, last], ...] */
+                long long a = -1, b = -1;
+                if (!rg->items[q] || rg->items[q]->type != NMZP_ARRAY || rg->items[q]->n < 2) continue;
+                nmzp_int(rg->items[q]->items[0], &a);
+                nmzp_int(rg->items[q]->items[1], &b);
+                if (first < 0 || a < first) first = a;
+                if (b > last) last = b;
+            }
+            nmzci_printf("Job %s (collect of %s into collection %s by %s) succeeded%s: %lld item%s", ids[k],
+                         nmzp_get_str(res, "file") ? nmzp_get_str(res, "file") : "a file",
+                         nmzp_get_str(res, "collection") ? nmzp_get_str(res, "collection") : "?", NMZCI_S(s.model),
+                         nmzci_remote_on(st, NULL), added, CLI_S(added));
+            if (first >= 0) nmzci_printf(" (ids %lld to %lld)", first, last);
+            nmzci_printf("\n");
+            ok++;
         } else {
             nmz_importance imp;
             int cut = !strcmp(s.state, "cancelled");
@@ -3436,6 +3470,32 @@ int nmzci_remote_jobs_wait(nmzci_state *st, int n, char **ids, int count) {
     nmzci_json_int("succeeded", ok);
     if (count) nmzci_json_int("jobs", n);
     return ok == n ? 0 : 1;
+}
+
+/* (round 6d) a job the command has just made (a collection's collect job), as train follows its job: --detach
+ * returns once the server has started it (print_detached); else its progress line from its status (the server's
+ * done/total/unit) until it ends, then its end: 0 with *result its result (decoded, to free; NULL: none), 1 failed
+ * (said), 130 stopped (the job goes on) */
+int nmzci_remote_job_run(nmzci_state *st, const char *jid, const char *what, nmzp_val **result) {
+    follow s;
+    int f;
+    *result = NULL;
+    if (st->remote.detach) return print_detached(st, jid, what, 0);
+    memset(&s, 0, sizeof s);
+    s.quiet = 1; /* the line is watch_job's */
+    s.every = 1;
+    s.loss = s.acc = s.vloss = s.target = s.psnr = s.vpsnr = NAN;
+    s.t0 = nmzci_now();
+    detach_begin(st, jid);
+    if (watch_job(st, jid)) {
+        detach_end(st);
+        return 130;
+    }
+    f = follow_job(st, jid, &s);
+    detach_end(st);
+    if (!f && s.result.len) *result = nmzp_decode(s.result.data, s.result.len, NULL, 0);
+    nmzci_follow_free(&s);
+    return f;
 }
 
 /* jobs output ID [--out FILE]: a predict job's rows */
@@ -3626,12 +3686,18 @@ static int job_options(nmzci_state *st, int *argc, char **argv) {
         *argc -= take;
     }
     if (!st->remote.detach && !st->remote.queue_batch && !st->remote.tags) return 0;
+    if (!strcmp(c, "collections") && *argc > 1 && !strcmp(argv[1], "add")) { /* (round 6d) its files' collect jobs */
+        if (st->remote.queue_batch || st->remote.tags)
+            return nmzci_fail("--queue-batch and --tag are for training and the other jobs of a model, not the collect "
+                              "jobs of collections add (--detach is)%s", "");
+        return 0;
+    }
     is_job = !strcmp(c, "train") || !strcmp(c, "test") || (!strcmp(c, "show") && *argc > 1 && !strcmp(argv[1], "importance"));
     if (!strcmp(c, "predict"))
         for (j = 1; j < *argc; j++) is_job |= !strcmp(argv[j], "--data");
     if (!is_job)
         return nmzci_fail("--detach, --queue-batch and --tag are for the commands that run as jobs on the server: train, test, "
-                        "predict --data and show importance (not `%s`)", c);
+                        "predict --data, show importance and collections add --file (not `%s`)", c);
     if (st->remote.queue_batch) {
         if (nmzci_remote_client(st) && nmzci_fetch_caps(st)) return 1;
         if (nmzci_need_cap(st, "batches", "--queue-batch")) return 1;
@@ -3673,6 +3739,9 @@ int nmzci_remote_run(nmzci_state *st, int argc, char **argv, int *handled) {
     }
     if (!strcmp(c, "tokenize")) return nmzci_cmd_tokenize(st, argc, argv); /* (round 6a: cmd_vocab.c) */
     if (!strcmp(c, "vocab")) return nmzci_cmd_vocab(st, argc, argv);
+    if (!strcmp(c, "collections")) return nmzci_cmd_collections(st, argc, argv); /* (round 6d: cmd_collect.c; --detach */
+    if (!strcmp(c, "search")) return nmzci_cmd_search(st, argc, argv);          /* taken out above) */
+    if (!strcmp(c, "embed")) return nmzci_cmd_embed(st, argc, argv);
     if (!strcmp(c, "load")) return r_load(st, argc, argv);
     if (!strcmp(c, "save")) return r_save(st, argc, argv);
     if (!strcmp(c, "train")) return r_train(st, argc, argv);
