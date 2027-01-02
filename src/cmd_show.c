@@ -894,6 +894,13 @@ int cmd_show(nmzci_state *st, int argc, char **argv) {
                 nmzci_json_gen(nmz_net_gen_length(st->net), nmz_net_gen_temperature(st->net), nmz_net_gen_end(st->net));
                 nmzci_printf("  chat         ");
                 nmzci_print_chat_format(st->net);
+#ifdef NMZ_HAVE_COLLECTIONS
+                if (!(v && v->items)) { /* (round 6e) generate/chat --collection's layout (a server's model: its file's) */
+                    nmzci_printf("  context      ");
+                    nmzci_print_context_settings(nmz_net_context_layout(st->net), nmz_net_context_item(st->net),
+                                                 nmz_net_context_k(st->net));
+                }
+#endif
             }
         shown:;
         } else {

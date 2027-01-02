@@ -616,7 +616,7 @@ typedef struct nmzc_profile {
     int64_t max_payload_depth;  /* (round 5e) ... and its deepest nesting (32) */
     /* (round 6d) local collections (a server has its own settings of these names): collections.chunk_tokens (256),
      * chunk_overlap (32), hnsw_min_items (20000), hnsw_m (16), hnsw_ef_construction (200), hnsw_ef_search (100),
-     * hnsw_rebuild_removed (20, %), compact_removed (30, %), search_k (10: search's --k), context_k (4: --context's --k
+     * hnsw_rebuild_removed (20, %), compact_removed (30, %), search_k (10: search's --k), context_k (4: --collection's --k
      * when the model's context-k is unset) */
     int64_t coll_chunk_tokens, coll_chunk_overlap, coll_hnsw_min_items, coll_hnsw_m, coll_hnsw_ef_construction;
     int64_t coll_hnsw_ef_search, coll_hnsw_rebuild_removed, coll_compact_removed, coll_search_k, coll_context_k;

@@ -581,7 +581,7 @@ int nmzci_r_generate(nmzci_state *st, int argc, char **argv) {
         int kind; /* 0 string, 1 number (int), 2 flag, 3 number (float) */
     } map[] = {{"--end", "end", 0},  {"--length", "length", 1},   {"--temperature", "temperature", 3},
                {"--top-k", "top_k", 1},  {"--seed", "seed", 1},       {"--count", "count", 1},
-               {"--context", "context", 1}, {"--window", "context", 1}, {"--new-only", "new_only", 2}, {"--no-cache", "no_cache", 2},
+               {"--context", "context", 1}, {"--new-only", "new_only", 2}, {"--no-cache", "no_cache", 2},
                {"--top-p", "top_p", 3}, {"--repetition-penalty", "repetition_penalty", 3}, {"--resize", "resize", 2},
                {NULL, NULL, 0}};
     req r;
@@ -591,23 +591,23 @@ int nmzci_r_generate(nmzci_state *st, int argc, char **argv) {
     int seed_given = 0;
     char **stops = NULL, *prime_buf = NULL, how[96] = ""; /* (--stop: any number of them, round 6b) */
     size_t cap_stops = 0;
-    const char *prime = NULL, *question = NULL; /* question: --context's, printed before the answer */
+    const char *prime = NULL, *question = NULL; /* question: --collection's, printed before the answer */
     nmzci_gen_dest dest; /* --out and --run: this machine's, never sent */
-    nmzci_rag rag;       /* --context COLLECTION (round 6d): the server's search, the layout made here */
+    nmzci_rag rag;       /* --collection NAME (6d: --context NAME): the server's search, the layout made here */
     memset(&dest, 0, sizeof dest);
     if (nmzci_rag_take(&argc, argv, &rag)) return 1;
     if (rag.collection && nmzci_has_top(argc, argv))
-        return nmzci_fail("--context COLLECTION is for a drawn text, not --top (you pick each unit there)%s", "");
+        return nmzci_fail("--collection NAME is for a drawn text, not --top (you pick each unit there)%s", "");
     if (nmzci_has_top(argc, argv)) return nmzci_generate_top(st, argc, argv); /* (round 6b) unit by unit, chosen */
     if (!nmzci_need_model(st) || nmzci_need_cap(st, "generate-settings", "generate")) return 1; /* the model's length */
-    if (rag.collection && nmzci_need_collections(st, "generate --context")) return 1;
+    if (rag.collection && nmzci_need_collections(st, "generate --collection")) return 1;
     {
         reply info;
         int img_out, rc = 0;
         if (nmzci_model_info(st, &info)) return 1;
         if (rag.collection && nmzci_image_output(&info)) {
             nmzci_reply_free(&info);
-            return nmzci_fail("--context COLLECTION is for a text model's text: this model makes images%s", "");
+            return nmzci_fail("--collection NAME is for a text model's text: this model makes images%s", "");
         }
         if ((img_out = nmzci_image_output(&info)))
             rc = nmzci_is_diffusion(&info) ? r_generate_diffusion(st, argc, argv, &info) /* "TEXT" to images */
@@ -622,7 +622,7 @@ int nmzci_r_generate(nmzci_state *st, int argc, char **argv) {
         int64_t length;
         if (!prime || !*prime) {
             free(prime_buf);
-            return nmzci_fail_hint("--context COLLECTION needs a question%s", "", "generate \"QUESTION\" --context NAME");
+            return nmzci_fail_hint("--collection NAME needs a question%s", "", "generate \"QUESTION\" --collection NAME");
         }
         if (nmzci_fetch(st)) {
             free(prime_buf);
@@ -631,7 +631,7 @@ int nmzci_r_generate(nmzci_state *st, int argc, char **argv) {
         voc = nmz_net_vocab(st->net);
         if (voc && voc->items) {
             free(prime_buf);
-            return nmzci_fail("--context COLLECTION is for a running text: this model writes items (names)%s", "");
+            return nmzci_fail("--collection NAME is for a running text: this model writes items (names)%s", "");
         }
         go = nmz_net_gen_opts(st->net);
         length = go.length;
@@ -857,7 +857,7 @@ again:
             nmzci_remote_json_val("items", it); /* as locally: {text, known} */
         } else {
             const nmzp_val *tx = nmzp_get(rp.v, "texts");
-            /* (--context: the layout is skipped, and the question put before what follows unless --continuation) */
+            /* (--collection: the layout is skipped, and the question put before what follows unless --continuation) */
             size_t skip = (continuation || question) && prime ? strlen(prime) : 0;
             const char *before = question && !continuation ? question : NULL;
             for (n = 0; tx && n < tx->n; n++) {

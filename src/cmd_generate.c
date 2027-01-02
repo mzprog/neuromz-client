@@ -492,16 +492,16 @@ int cmd_generate(nmzci_state *st, int argc, char **argv) {
     const char *prime_pending = NULL; /* printed with the first generated piece */
     int n_stops = 0;
     nmzci_gen_dest dest;
-    nmzci_rag rag;      /* --context COLLECTION (round 6d): the question's nearest items before it */
-    const char *shown = NULL; /* the text printed before what is generated: the prime, or the question (--context) */
+    nmzci_rag rag;      /* --collection NAME (6d: --context NAME): the question's nearest items before it */
+    const char *shown = NULL; /* the text printed before what is generated: the prime, or the question (--collection) */
     memset(&dest, 0, sizeof dest);
     if (nmzci_rag_take(&argc, argv, &rag)) return 1;
     if (rag.collection && nmzci_has_top(argc, argv))
-        return fail("--context COLLECTION is for a drawn text, not --top (you pick each unit there)%s", "");
+        return fail("--collection NAME is for a drawn text, not --top (you pick each unit there)%s", "");
     if (nmzci_has_top(argc, argv)) return nmzci_generate_top(st, argc, argv); /* (round 6b) unit by unit, chosen */
     if (!need_net(st)) return 1;
     if (rag.collection && (nmz_net_diffusion(st->net, NULL) || nmz_net_image_output(st->net, NULL, NULL, NULL)))
-        return fail("--context COLLECTION is for a text model's text: this model makes images%s", "");
+        return fail("--collection NAME is for a text model's text: this model makes images%s", "");
     if (nmz_net_diffusion(st->net, NULL)) return generate_diffusion(st, argc, argv);
     if (nmz_net_image_output(st->net, NULL, NULL, NULL)) return generate_image(st, argc, argv);
     v = nmz_net_vocab(st->net);
@@ -602,10 +602,9 @@ int cmd_generate(nmzci_state *st, int argc, char **argv) {
                 goto out;
             }
             n_stops++;
-        } else if (!strcmp(a, "--context") || !strcmp(a, "--window")) { /* (--window: its synonym, round 6d) */
+        } else if (!strcmp(a, "--context")) { /* a smaller window (round 6d's --window synonym: gone in 6e) */
             if (!nmzci_parse_int(val, 1, INT64_MAX, &n)) {
-                rc = fail(!strcmp(a, "--window") ? "--window needs a positive integer, got '%s'"
-                                                 : "--context needs a positive integer, got '%s'", val);
+                rc = fail("--context needs a positive integer, got '%s'", val);
                 goto out;
             }
             g.context = n;
@@ -662,11 +661,11 @@ int cmd_generate(nmzci_state *st, int argc, char **argv) {
     shown = g.prime;
     if (rag.collection) { /* the question's nearest items, in the model's layout, before it (`help rag`) */
         if (v && v->items) {
-            rc = fail("--context COLLECTION is for a running text: this model writes items (names)%s", "");
+            rc = fail("--collection NAME is for a running text: this model writes items (names)%s", "");
             goto out;
         }
         if (!g.prime) {
-            rc = nmzci_fail_hint("--context COLLECTION needs a question%s", "", "generate \"QUESTION\" --context NAME");
+            rc = nmzci_fail_hint("--collection NAME needs a question%s", "", "generate \"QUESTION\" --collection NAME");
             goto out;
         }
         if (nmzci_rag_build(st, &rag, st->net, g.prime, strlen(g.prime), g.length > 0 ? g.length : 0, 0, 1)) {

@@ -146,9 +146,9 @@ int cmd_chat(nmzci_state *st, int argc, char **argv) {
     int64_t v;
     double d;
     char *sid = NULL; /* a server's chat session (whole: it is opaque; it was sid[40]) */
-    nmzci_rag rag;    /* --context COLLECTION (round 6d): each line's nearest items before it, in the model's layout */
+    nmzci_rag rag;    /* --collection NAME (6d: --context NAME): each line's nearest items before it, in the model's layout */
     if (nmzci_rag_take(&argc, argv, &rag)) return 1;
-    if (rag.collection && remote && nmzci_need_collections(st, "chat --context")) return 1;
+    if (rag.collection && remote && nmzci_need_collections(st, "chat --collection")) return 1;
     if (!nmzci_need_net(st)) return 1; /* on a server: the model's structure, fetched (its format, tokenizer) */
     b = nmz_net_tokenizer(st->net);
     if ((!b && !nmz_net_vocab(st->net)) || !nmz_net_is_sequence(st->net))
@@ -175,9 +175,10 @@ int cmd_chat(nmzci_state *st, int argc, char **argv) {
         if (strcmp(a, "--say") && strcmp(a, "--length") && strcmp(a, "--temperature") && strcmp(a, "--top-k") &&
             strcmp(a, "--seed")) { /* every option of chat takes a value: name an unknown one as such */
             free(say);
-            if (!strcmp(a, "--context")) /* (a whole number: generate's smaller window, not chat's) */
-                return nmzci_fail_hint("chat --context takes a collection, not a number ('%s')", i + 1 < argc ? argv[i + 1] : "",
-                                       "chat --context NAME [--k N]");
+            if (!strcmp(a, "--context")) /* (a whole number: generate's smaller window; chat has none, as in 2.2.0) */
+                return nmzci_fail_hint("chat has no --context N (generate's smaller window; chat keeps the model's "
+                                       "window)%s: a collection's nearest items are --collection NAME", "",
+                                       "chat --collection NAME [--k N]");
             return nmzci_fail("unknown option '%s' for chat (see `help chat`)", a);
         }
         if (!(val = nmzci_opt_value(argc, argv, &i))) {
@@ -219,7 +220,7 @@ int cmd_chat(nmzci_state *st, int argc, char **argv) {
         nmzci_printf("temperature %g, top-k %d). /reset starts over, /quit or Ctrl-D ends.\n", (double)g.temperature, g.top_k);
     }
     for (i = 0;; i++) {
-        char *line = NULL, *prompt = NULL, *said = NULL; /* said: the turn's text (the layout, with --context) */
+        char *line = NULL, *prompt = NULL, *said = NULL; /* said: the turn's text (the layout, with --collection) */
         size_t n_prompt = 0;
         int from = 0, failed;
         int64_t reused = 0;

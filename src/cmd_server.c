@@ -10,6 +10,7 @@
  *   jobs list [--state S] [--batch B] [--all-projects] [--limit N] | show ID | cancel ID | retry ID
  *   datasets list | delete NAME          models list | delete NAME
  *   show server                          show progress-status [--limit N]
+ *   system list|show|set|unset (cmd_system.c, round 6e)
  *
  * Every command says which server, user and project it acted on. A
  * password is never sent: `user create` and `user passwd` compute the
@@ -1990,7 +1991,7 @@ static int c_status(nmzci_state *st, int argc, char **argv) {
 
 static int is_server_word(int argc, char **argv) {
     static const char *const words[] = {"user", "grant", "revoke", "project", "quota", "retention", "settings",
-                                        "token", "jobs", "batch", "datasets", "models", "status", "release", NULL};
+                                        "token", "jobs", "batch", "datasets", "models", "status", "release", "system", NULL};
     int i;
     if (argc >= 2 && !strcmp(argv[0], "show") && (!strcmp(argv[1], "server") || !strcmp(argv[1], "progress-status"))) return 1;
     for (i = 0; words[i]; i++)
@@ -2012,6 +2013,7 @@ int cmd_server_run(nmzci_state *st, int argc, char **argv, int *handled) {
     if (!strcmp(c, "jobs")) return c_jobs(st, argc, argv);
     if (!strcmp(c, "batch")) return c_batch(st, argc, argv);
     if (!strcmp(c, "status")) return c_status(st, argc, argv);
+    if (!strcmp(c, "system")) return nmzci_remote_system(st, argc, argv);
     if (!strcmp(c, "datasets")) return c_store(st, argc, argv, 0);
     return c_store(st, argc, argv, 1);
 }
@@ -2060,6 +2062,10 @@ int cmd_server_local(nmzci_state *st, int argc, char **argv, int *handled) {
     if (!*handled) return 0;
     if (argc > 1 && !strcmp(argv[0], "models") && !strcmp(argv[1], "copy")) return local_models_copy(argc, argv);
     if (argc > 1 && !strcmp(argv[0], "models") && !strcmp(argv[1], "grow")) return local_models_grow(st, argc, argv);
+    if (!strcmp(argv[0], "system")) /* (round 6e) */
+        return nmzci_fail_hint("system settings are a neuromz-server's (the keys of its config file); this is local "
+                               "mode%s", "", "here the preferences are client.conf's (and `preset`); --profile NAME "
+                               "for a server");
     nmzci_eprintf("error: `%s%s%s` is a neuromz-server's command; this is local mode\nhint: --profile NAME (a profile with a "
             "host), or --host HOST with --token or --user\n",
             argv[0], argc > 1 ? " " : "", argc > 1 ? argv[1] : "");

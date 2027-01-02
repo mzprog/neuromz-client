@@ -6,7 +6,7 @@
  *               add NAME --file FILE... [--chunk N] [--overlap N] [--detach] | remove NAME ID... |
  *               remove NAME --source FILE | delete NAME... [--dry-run] [--yes]
  *   search NAME "TEXT" [--k N] [--exact]
- *   generate "QUESTION" --context NAME [--k N] ...      chat --context NAME [--k N] ...
+ *   generate "QUESTION" --collection NAME [--k N] ...   chat --collection NAME [--k N] ...
  *
  * On a server (capability collections) a collection lives in the current project and the server does the work
  * (models.embed, collections.*): a file added goes up as datasets do (its SHA-256 remembered, resumable) and the
@@ -101,11 +101,6 @@ int nmzci_is_whole_number(const char *s) {
     for (; *s; s++)
         if (*s < '0' || *s > '9') return 0;
     return 1;
-}
-
-static int bad_number_name(const char *name) {
-    return nmzci_fail_hint("'%s' is a plain number, which generate --context N reads as a smaller window: a collection "
-                           "needs another name", name, "add a letter: docs1, notes-2024");
 }
 
 /* a whole number option (lo up) */
@@ -1484,6 +1479,7 @@ static int coll_ro_get(nmzci_state *st, const char *name, nmz_coll **c, const ch
     {
         char *op;
         if (coll_open(name, 0, c, &op)) return 1;
+        nmzci_timing("collection %s opened read-only (kept for the next search)", op);
         st->coll_ro = *c;
         st->coll_ro_path = op;
         coll_stamps(op, st->coll_ro_stamp);
@@ -1554,6 +1550,9 @@ out:
     lmodel_free(&lm);
     nmz_net_free(owned);
     if (rc) nmzci_coll_uncache(st); /* (kept open for the next search when it went well) */
+    else if (st->coll_ro_path) /* (round 6e) the search may have written the index it built (NAME.nmzc.hnsw): the
+                                * stamps again, so the next search keeps the index in memory instead of reading it */
+        coll_stamps(st->coll_ro_path, st->coll_ro_stamp);
     return rc;
 }
 
@@ -1703,7 +1702,6 @@ int nmzci_cmd_collections(nmzci_state *st, int argc, char **argv) {
     if (argc < 3) return nmzci_fail(COLLECTIONS_USAGE "%s", "");
     if (!strcmp(sub, "create")) {
         if (argc != 3) return nmzci_fail("usage: collections create NAME (with -m MODEL: the model that makes its vectors)%s", "");
-        if (nmzci_is_whole_number(argv[2])) return bad_number_name(argv[2]);
         if (remote) return r_create(st, argv[2]);
 #ifdef NMZ_HAVE_COLLECTIONS
         return l_create(st, argv[2]);
@@ -1916,8 +1914,7 @@ int nmzci_rag_take(int *argc, char **argv, nmzci_rag *r) {
     memset(r, 0, sizeof *r);
     r->hits.model_version = -1;
     for (i = 1; i < *argc; i++) {
-        int is_k = !strcmp(argv[i], "--k"), is_w = !strcmp(argv[i], "--window"); /* (--window N: the numeric
-                                                                                     * --context's synonym, round 6d) */
+        int is_k = !strcmp(argv[i], "--k");
         if (!strcmp(argv[i], "--prompt-only")) {
             r->prompt_only = 1;
             for (k = i; k + 1 < *argc; k++) argv[k] = argv[k + 1];
@@ -1925,23 +1922,23 @@ int nmzci_rag_take(int *argc, char **argv, nmzci_rag *r) {
             i--;
             continue;
         }
-        if (is_w && (i + 1 >= *argc || !nmzci_is_whole_number(argv[i + 1])))
-            return nmzci_fail("--window needs a whole number of units, not '%s'", i + 1 < *argc ? argv[i + 1] : "");
-        if (!is_k && !is_w && strcmp(argv[i], "--context")) continue;
-        if (i + 1 >= *argc) return nmzci_fail("option %s needs a value", argv[i]);
-        if (!is_k && nmzci_is_whole_number(argv[i + 1])) { /* --context N: a smaller window, as before */
-            if (r->window) return nmzci_fail("give the smaller window once (--window N or --context N)%s", "");
+        if (!strcmp(argv[i], "--context")) { /* a smaller window, as in 2.2.0: a whole number only (left in argv) */
+            if (i + 1 >= *argc) return nmzci_fail("option %s needs a value", argv[i]);
+            if (!nmzci_is_whole_number(argv[i + 1]))
+                return nmzci_fail_hint("--context N is a smaller window, a whole number of units, not '%s': a "
+                                       "collection's nearest items are --collection NAME", argv[i + 1],
+                                       "--collection NAME [--k N]");
             if (!nmzci_parse_int(argv[i + 1], 1, INT64_MAX, &r->window))
-                return nmzci_fail(is_w ? "--window needs a positive whole number of units, not '%s'"
-                                       : "--context needs a positive whole number of units, not '%s'", argv[i + 1]);
-            r->window_opt = is_w ? "--window" : "--context"; /* (left in argv: generate reads it too) */
+                return nmzci_fail("--context needs a positive whole number of units, not '%s'", argv[i + 1]);
             i++;
             continue;
         }
+        if (!is_k && strcmp(argv[i], "--collection")) continue;
+        if (i + 1 >= *argc) return nmzci_fail("option %s needs a value", argv[i]);
         if (is_k && !nmzci_parse_int(argv[i + 1], 1, INT64_MAX, &r->k))
             return nmzci_fail("--k needs a whole number of items, 1 or more, not '%s'", argv[i + 1]);
         if (!is_k) {
-            if (r->collection) return nmzci_fail("--context takes one collection%s", "");
+            if (r->collection) return nmzci_fail("--collection takes one collection%s", "");
             r->collection = argv[i + 1];
         }
         for (k = i; k + 2 < *argc; k++) argv[k] = argv[k + 2];
@@ -1949,11 +1946,11 @@ int nmzci_rag_take(int *argc, char **argv, nmzci_rag *r) {
         i--;
     }
     if (r->k && !r->collection)
-        return nmzci_fail_hint("--k is the number of items of --context COLLECTION%s", "",
-                               "generate \"QUESTION\" --context NAME --k N");
+        return nmzci_fail_hint("--k is the number of items of --collection NAME%s", "",
+                               "generate \"QUESTION\" --collection NAME --k N");
     if (r->prompt_only && !r->collection)
-        return nmzci_fail_hint("--prompt-only prints the prompt --context COLLECTION makes%s", "",
-                               "generate \"QUESTION\" --context NAME --prompt-only");
+        return nmzci_fail_hint("--prompt-only prints the prompt --collection NAME makes%s", "",
+                               "generate \"QUESTION\" --collection NAME --prompt-only");
     return 0;
 }
 
@@ -2071,7 +2068,7 @@ int nmzci_rag_build(nmzci_state *st, nmzci_rag *r, const nmz_net *net, const cha
                     int64_t fixed, int say) {
     const char *item, *layout;
     int64_t k, window = net ? nmz_net_context_length(net) : 0, used, room, i;
-    if (r->window > 0 && (window <= 0 || r->window < window)) window = r->window; /* (--context N: the window used) */
+    if (r->window > 0 && (window <= 0 || r->window < window)) window = r->window; /* (--context N: the smaller window used) */
     rag_settings(net, &item, &layout, &k);
     if (r->k > 0) k = r->k;
     nmzci_hits_free(&r->hits);

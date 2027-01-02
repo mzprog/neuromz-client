@@ -115,6 +115,8 @@ int nmzci_remote_remember_project(nmzci_state *st, const char *project);
 int nmzci_remote_jobs_wait(nmzci_state *st, int n, char **ids, int count);
 int nmzci_remote_jobs_follow(nmzci_state *st, const char *id); /* jobs show ID --follow */
 int nmzci_remote_show_storage(nmzci_state *st, int argc, char **argv); /* show storage */
+/* (round 6e) system list|show|set|unset: the server's system settings (cmd_system.c) */
+int nmzci_remote_system(nmzci_state *st, int argc, char **argv);
 int nmzci_remote_jobs_output(nmzci_state *st, const char *id, const char *path);
 /* datasets upload FILE: the dataset's name into out */
 int nmzci_remote_put_data(nmzci_state *st, const char *file, const char *format, int images, const char **out); /* *out:

@@ -207,10 +207,10 @@ buffers hold it. There is no fixed limit on a slice; the memory check (the libra
 
 No new calls: a program runs the commands (`nmzc_run`) and reads their steps' JSON, as the CLI's `--json` gives it
 (the keys: the CLI's docs/JSON.md). `embed`, `collections create|list|show|add|remove|delete`, `search` and
-`generate`/`chat` `--context COLLECTION [--k N]` work on the session's server (capability `collections`:
+`generate`/`chat` `--collection NAME [--k N]` (round 6e; `--context NAME` in round 6d) work on the session's server (capability `collections`:
 `nmzc_has(ctx, "collections")`; an older server is refused in a sentence, "SERVER runs BUILD, which is older than
 collections: WHAT needs a newer server") and here, on files NAME.nmzc of the library's store (and NAME.nmzc.hnsw,
-their index). `generate QUESTION --context NAME --prompt-only` gives the prompt the layout makes and the items it
+their index). `generate QUESTION --collection NAME --prompt-only` gives the prompt the layout makes and the items it
 used without generating ("prompt", "context"), for a program that builds the text itself (`nmzc_steps_start`).
 
 - Progress of `collections add NAME --file FILE...` (run with `progress` set and without `--json`): here
@@ -223,21 +223,46 @@ used without generating ("prompt", "context"), for a program that builds the tex
   `hnsw_rebuild_removed` (20), `compact_removed` (30), `search_k` (10) and `context_k` (4): the server's settings of
   the same names, and `nmzc_profile`'s `coll_*` fields.
 - A local collection records its model's file (absolute) and fingerprint: `search` and `add` read that file when
-  the session has no model, and refuse another model in the library's sentence; `generate --context` and `chat
-  --context` search with the collection's own model, which may be another than the one that generates (it is kept
+  the session has no model, and refuse another model in the library's sentence; `generate --collection` and `chat
+  --collection` search with the collection's own model, which may be another than the one that generates (it is kept
   for the context's next search while its file is unchanged). On a server the collection's own model embeds; a
   current model (`-m NAME`) that is another is refused the same way for `add` and `search` (one
-  `collections.describe` first), while `--context` may generate with another model.
+  `collections.describe` first), while `--collection` may generate with another model.
 - `search` answers `search_ms`: the search alone (here measured around `nmz_coll_search`, there the server's).
 - The layout: the model's `context-layout` (default `{context}{question}`) and `context-item` (default
   `{text}\n\n`, with `{n}`, `{text}` (the item's text without its trailing line ends), `{source}`, `{line}`, `{id}`,
   `{score}`) and `context-k` (`set`, saved with the model; on a server `models.set`'s `context_layout`,
   `context_item`, `context_k`). The items that do not fit the window with the question and the answer's room (the
   length, at most a third of the window) are dropped, the farthest first; the window is the model's, or generate's
-  smaller one (`--context N` or its synonym `--window N`, beside `--context NAME`).
+  smaller one (`--context N`, a whole number as in 2.2.0, beside `--collection NAME`; round 6d's `--window N`
+  synonym is gone). A collection's name may be a plain number (round 6e; round 6d refused one).
 - The explorer's `nmzc_explore_pos` of a model of numbers is the position read (0 for a vector stage), not -1:
   the library's `nmz_net_stage_values_at` here, the server's answer (2.3.0 round 6d) or the model's structure
   (an older server).
+- `show` of a text model has a `context` line (round 6e) and, in its JSON, `context_settings`: `layout`, `item`
+  (`""`: the default) and `k` (0: the default, client.conf's `collections.context_k`); a server's model from its
+  structure, as the other settings.
+
+### A server's system settings (round 6e)
+
+No new calls: the `system` command's steps (`nmzc_run`), capability `system-config` (`nmzc_has(ctx,
+"system-config")`; an older server is refused in a sentence, "SERVER runs BUILD, which is older than system
+settings"). The settings are the keys of the server's config file; an admin's (anyone else: the server's
+refusal as it wrote it, `forbidden`).
+
+- `system list [SECTION] [--changed]`: JSON `editable` (bool: the file's `admin.remote_system_settings`), `file`
+  (the config file's name, null without one), `file_error`? (the server's sentence when the file as it is now would
+  not load) and `settings`: each `{section, key, type, value (absent for a
+  secret), default, source (default|file|env|flag), file_value?, restart_pending, applies (now|restart), remote,
+  choices?, min?, max?, help, secret?}` as the server sends it (`server.config`). `--changed`: the keys not at
+  their default, or whose file differs from what runs.
+- `system show SECTION.KEY`: `editable`, `file` and `setting` (one SETTING).
+- `system set SECTION.KEY VALUE [...]` / `system unset SECTION.KEY...` (`server.config_set`): the values as
+  typed (strings: the server's config parser reads them; unset sends nil); all or none. JSON `settings` (each
+  changed key), `restart` (bool: some change waits for the server's restart) and `file`. Refused with the server's
+  sentence when the file does not allow changes from a client, for `admin.remote_system_settings` itself, for a
+  server without a config file, and for an unknown key or a bad value.
+- Locally `system` is refused: system settings are a server's (here the preferences are client.conf's).
 
 The commands that read a server's list (`projects list`, `jobs queue`, `status`, `jobs wait`, `batch list`,
 `show progress-status`, `user list`) read every page it sends, with no cap.

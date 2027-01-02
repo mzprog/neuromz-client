@@ -735,6 +735,7 @@ static const char *const k_known_caps[] = {
     "predict-ids",    /* (round 6b) */
     "explore",        /* (round 6c) */
     "collections",    /* (round 6d) */
+    "system-config",  /* (round 6e) */
     NULL};
 
 char *nmzci_server_lacks(nmzci_state *st, int *count) {

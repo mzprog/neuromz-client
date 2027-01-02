@@ -103,7 +103,7 @@ typedef struct nmzci_state {
     uint64_t net_changes;   /* (round 6c) counts the changes of `net`'s values (train, step, set, reinit, ...): a walk
                              * through the network (nmzc_explore) begun before one is stale */
     nmz_net *coll_net;      /* (round 6d) the model a local collection records, read from its file when the session's
-                             * is another (search, generate --context): kept for the next one (chat's turns) */
+                             * is another (search, generate --collection): kept for the next one (chat's turns) */
     char *coll_net_path;
     long long coll_net_mtime, coll_net_size;
     void *coll_ro;          /* (round 6d) the local collection last searched (nmz_coll *), open read-only with its index
@@ -254,7 +254,7 @@ enum {
     NMZCI_CONF_COLL_HNSW_REBUILD,   /* collections.hnsw_rebuild_removed: % removed that rebuilds the index */
     NMZCI_CONF_COLL_COMPACT,        /* collections.compact_removed: % removed that rewrites the file */
     NMZCI_CONF_COLL_SEARCH_K,       /* collections.search_k: search's --k when not given */
-    NMZCI_CONF_COLL_CONTEXT_K,      /* collections.context_k: --context's --k when the model's context-k is unset */
+    NMZCI_CONF_COLL_CONTEXT_K,      /* collections.context_k: --collection's --k when the model's context-k is unset */
     NMZCI_CONF_N
 };
 const char *nmzci_conf(int key);      /* its text as client.conf has it, "" = not set */
@@ -337,7 +337,7 @@ typedef struct nmzci_gen_set {
     int64_t length;
     double temperature;
     const char *end, *chat_user, *chat_agent;
-    int has_context_layout, has_context_item, has_context_k; /* (round 6d) generate/chat --context's layout */
+    int has_context_layout, has_context_item, has_context_k; /* (round 6d) generate/chat --collection's layout */
     const char *context_layout, *context_item;
     int64_t context_k;
 } nmzci_gen_set;
@@ -488,11 +488,11 @@ int nmzci_generate_top(nmzci_state *st, int argc, char **argv);
 int nmzci_is_explore_view(int argc, char **argv);
 int nmzci_show_explore(nmzci_state *st, int argc, char **argv);
 
-/* cmd_collect.c (round 6d): embed, collections, search, and generate/chat --context COLLECTION (RAG) */
+/* cmd_collect.c (round 6d): embed, collections, search, and generate/chat --collection NAME (RAG) */
 int nmzci_cmd_embed(nmzci_state *st, int argc, char **argv);
 int nmzci_cmd_collections(nmzci_state *st, int argc, char **argv);
 int nmzci_cmd_search(nmzci_state *st, int argc, char **argv);
-int nmzci_is_whole_number(const char *s); /* only digits: generate --context N's window, not a collection */
+int nmzci_is_whole_number(const char *s); /* only digits: generate --context N's window */
 int nmzci_need_collections(nmzci_state *st, const char *what); /* a server without them: said (older), 1 */
 typedef struct nmzci_hit {
     int64_t id, start, end, line;
@@ -514,18 +514,17 @@ int nmzci_coll_query(nmzci_state *st, const char *name, const char *text, size_t
                      nmzci_hits *out);
 void nmzci_hits_free(nmzci_hits *h);
 typedef struct nmzci_rag {
-    const char *collection; /* --context NAME (NULL: none; the caller's word) */
+    const char *collection; /* --collection NAME (NULL: none; the caller's word) */
     int64_t k;              /* --k N (0: the model's context-k, else client.conf's collections.context_k) */
     int prompt_only;        /* generate --prompt-only: the prompt made and printed, nothing generated (Lab's Build) */
-    int64_t window;         /* generate's smaller window, --context N or --window N (0: the model's): the items fit it */
-    const char *window_opt; /* the option that gave it ("--context" or "--window"; left in argv for generate) */
+    int64_t window;         /* generate's smaller window, --context N (0: the model's; left in argv): the items fit it */
     nmzci_hits hits;
     int64_t used;           /* the first `used` hits are in the prompt; the rest were dropped (they did not fit) */
     char *prompt;           /* the layout: what the model reads (n_prompt bytes, a NUL after them) */
     size_t n_prompt;
 } nmzci_rag;
-/* --context NAME (not a whole number: that stays the window, read into r->window, as --window N, its synonym) and
- * --k N out of argv; 0, or 1 (said) */
+/* --collection NAME, --k N and --prompt-only out of argv; --context N (a whole number only, or refused with a
+ * sentence pointing to --collection) read into r->window and left there; 0, or 1 (said) */
 int nmzci_rag_take(int *argc, char **argv, nmzci_rag *r);
 /* the search for question q (nq bytes), the prompt in the model's layout, the farthest items dropped until it fits
  * net's window with `fixed` more units and the answer's room (length, at most a third of the window); say: the items

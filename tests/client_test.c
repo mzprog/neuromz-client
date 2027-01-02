@@ -4055,7 +4055,7 @@ static void test_nul_server(void) {
     server_stop(&s);
 }
 
-/* ------------------------------------------------------------ (round 6d) collections, search, --context */
+/* ------------------------------------------------------------ (round 6d) collections, search, --collection */
 
 /* a text file of n lines, each a sentence or two (its name in path) */
 static void notes_file(const char *path, int n) {
@@ -4116,28 +4116,49 @@ static void test_collections_local(void) {
           "a search after an add in the same session: the new item found (%s)", tres(t.ctx));
     CHECK(&t, run(&t, "clear") == 0 && run(&t, "search %s cat --k 1", kb) == 0,
           "search without a model: the collection's own, read from its file (%s)", buf_s(&t.err));
-    CHECK(&t, run(&t, "load %s", model) == 0 && run(&t, "generate 'Where is the cat?' --context %s --k 2 --prompt-only", kb) == 0 &&
+    CHECK(&t, run(&t, "load %s", model) == 0 && run(&t, "generate 'Where is the cat?' --collection %s --k 2 --prompt-only", kb) == 0 &&
                   strstr(tres(t.ctx), "\"prompt\": \"") && strstr(tres(t.ctx), "\"context\": {\"collection\": "),
           "generate --prompt-only (%s)", buf_s(&t.err));
-    { /* (round 6d fixes) {text} without its trailing line ends; --window N (--context N) beside --context NAME */
-        char kb2[1200];
+    { /* (round 6d fixes) {text} without its trailing line ends; (round 6e) --context N beside --collection NAME */
+        char kb2[1200], num[1200], cwd[4096];
         path_in(kb2, sizeof kb2, dir, "kb2");
+        path_in(num, sizeof num, dir, "2024.nmzc");
         CHECK(&t, run(&t, "collections create %s", kb2) == 0 && run(&t, "collections add %s 'the cat sat\\n' 'the dog ran\\n'", kb2) == 0,
               "a collection of two texts that end in a line end (%s)", buf_s(&t.err));
-        CHECK(&t, run(&t, "generate 'Where is the cat?' --context %s --k 2 --prompt-only", kb2) == 0 &&
+        CHECK(&t, run(&t, "generate 'Where is the cat?' --collection %s --k 2 --prompt-only", kb2) == 0 &&
                       strstr(tres(t.ctx), "\\n\\nWhere is the cat?\"") && !strstr(tres(t.ctx), "\\n\\n\\n") &&
                       strstr(tres(t.ctx), "\"dropped\": []"),
               "the default item: each text, then one blank line (%s)", tres(t.ctx));
-        CHECK(&t, run(&t, "generate 'Where is the cat?' --context %s --k 2 --window 30 --prompt-only", kb2) == 0 &&
+        CHECK(&t, run(&t, "generate 'Where is the cat?' --collection %s --k 2 --context 30 --prompt-only", kb2) == 0 &&
                       strstr(tres(t.ctx), "\"dropped\": [") && !strstr(tres(t.ctx), "\"dropped\": []"),
-              "--window 30: the items fit the smaller window, one dropped (%s)", tres(t.ctx));
-        CHECK(&t, run(&t, "generate 'Where is the cat?' --context 30 --context %s --k 2 --prompt-only", kb2) == 0 &&
+              "--context 30: the items fit the smaller window, one dropped (%s)", tres(t.ctx));
+        CHECK(&t, run(&t, "generate 'Where is the cat?' --context 30 --collection %s --k 2 --prompt-only", kb2) == 0 &&
                       !strstr(tres(t.ctx), "\"dropped\": []"),
-              "--context 30 beside --context NAME: the same (%s)", tres(t.ctx));
-        CHECK(&t, run(&t, "generate Q --context %s --window 30 --context 30", kb2) == 1 && has(&t.err, "give the smaller window once"),
-              "two smaller windows: refused (%s)", buf_s(&t.err));
-        CHECK(&t, run(&t, "generate 'the' --window 20 --length 3") == 0, "--window N without a collection: generate's window (%s)",
-              buf_s(&t.err));
+              "--context 30 before --collection NAME: the same (%s)", tres(t.ctx));
+        CHECK(&t, run(&t, "generate Q --context %s", kb2) == 1 && has(&t.err, "--context N is a smaller window") &&
+                      has(&t.err, "--collection NAME"),
+              "(round 6e) --context NAME: refused, pointing to --collection (%s)", buf_s(&t.err));
+        CHECK(&t, run(&t, "generate 'the' --window 20 --length 3") == 1 && has(&t.err, "unknown option '--window'"),
+              "(round 6e) generate --window N: gone (%s)", buf_s(&t.err));
+        CHECK(&t, run(&t, "generate 'the' --context 20 --length 3") == 0 && has(&t.out, "the"),
+              "--context N without a collection: generate's smaller window, as in 2.2.0 (%s)", buf_s(&t.err));
+        CHECK(&t, run(&t, "set chat-user 'U: ' chat-agent 'A:'") == 0 &&
+                      run(&t, "chat --context %s --say hi --length 2", kb2) == 1 && has(&t.err, "--collection NAME") &&
+                      run(&t, "chat --context 20 --say hi --length 2") == 1 && has(&t.err, "chat has no --context N"),
+              "(round 6e) chat --context NAME or N: refused, pointing to --collection (%s)", buf_s(&t.err));
+        CHECK(&t, run(&t, "chat --collection %s --k 1 --say cat --length 2", kb2) == 0 &&
+                      strstr(tres(t.ctx), "\"context\": {\"collection\": "),
+              "(round 6e) chat --collection NAME (%s%s)", tres(t.ctx), buf_s(&t.err));
+        if (!getcwd(cwd, sizeof cwd) || chdir(dir)) abort(); /* (a bare name: a collection in this folder) */
+        CHECK(&t, run(&t, "collections create 2024") == 0 && run(&t, "collections add 2024 'a number of notes'") == 0 &&
+                      run(&t, "search 2024 notes --k 1") == 0 &&
+                      run(&t, "generate 'notes?' --collection 2024 --k 1 --prompt-only") == 0 &&
+                      strstr(tres(t.ctx), "a number of notes") && access(num, F_OK) == 0,
+              "(round 6e) a collection named by a plain number: made, searched, used (%s)", buf_s(&t.err));
+        if (chdir(cwd)) abort();
+        CHECK(&t, run(&t, "show") == 0 && has(&t.out, "  context      layout the default") &&
+                      strstr(tres(t.ctx), "\"context_settings\": {\"layout\": \"\""),
+              "(round 6e) show: the context settings (%s)", buf_s(&t.out));
         CHECK(&t, run(&t, "search nosuch-coll cat") == 1 &&
                       has(&t.err, "there is no collection named 'nosuch-coll' in this folder (no file nosuch-coll.nmzc)"),
               "a name with no collection: said for a name (%s)", buf_s(&t.err));
@@ -4162,6 +4183,41 @@ static void test_collections_local(void) {
     CHECK(&t, run(&t, "show values 1 2 3 4 --stage 1 --pos -1") == 0 && strstr(tres(t.ctx), "\"pos\": 0,"),
           "show values --pos -1: pos 0 in the result (%s)", tres(t.ctx));
     nmzc_explore_close(e);
+    tc_free(&t);
+}
+
+/* (round 6e) a read-only search of an indexed collection without its .hnsw: the index built once (and written beside
+ * it), then kept: the next search does not open the collection again */
+static void test_coll_index_kept(void) {
+    tc t;
+    char dir[1100], kb[1200], notes[1200], ix[1300];
+    snprintf(dir, sizeof dir, "%s/r6e-ix", g_dir);
+    mkdir(dir, 0700);
+    path_in(kb, sizeof kb, dir, "kb");
+    path_in(notes, sizeof notes, dir, "notes.txt");
+    snprintf(ix, sizeof ix, "%s.nmzc.hnsw", kb);
+    notes_file(notes, 400);
+    g_timing = 1;
+    tc_init(&t, "collections, the index kept", dir, 0);
+    g_timing = 0;
+    write_file(t.conf, "collections.hnsw_min_items = 5\n");
+    CHECK(&t, run(&t, "new text 128 16:embed 16 96:out --seed 1") == 0 && run(&t, "save %s/m.nmz", dir) == 0 &&
+                  run(&t, "collections create %s", kb) == 0 &&
+                  run(&t, "collections add %s --file %s --chunk 40 --overlap 4", kb, notes) == 0 && access(ix, F_OK) == 0,
+          "an indexed collection, its .hnsw written by the add (%s)", buf_s(&t.err));
+    unlink(ix);
+    buf_clear(&t.trace);
+    CHECK(&t, run(&t, "search %s 'the cat sat on mat 12' --k 3", kb) == 0 && strstr(tres(t.ctx), "\"search\": \"hnsw\"") &&
+                  has(&t.trace, "opened read-only"),
+          "a search without the .hnsw: opened, the index built (%s)", buf_s(&t.err));
+    CHECK(&t, access(ix, F_OK) == 0, "... and written beside it (the folder is writable)");
+    CHECK(&t, run(&t, "system list") == 1 && has(&t.err, "system settings are a neuromz-server's") &&
+                  has(&t.err, "this is local mode"),
+          "(round 6e) system locally: refused in a sentence (%s)", buf_s(&t.err));
+    buf_clear(&t.trace);
+    CHECK(&t, run(&t, "search %s 'the dog ran 3 miles' --k 3", kb) == 0 && strstr(tres(t.ctx), "\"search\": \"hnsw\"") &&
+                  !has(&t.trace, "opened read-only"),
+          "the next search: the collection and its index kept, not opened again (%s)", buf_s(&t.err));
     tc_free(&t);
 }
 
@@ -4222,9 +4278,9 @@ static void test_collections_server(void) {
         CHECK(&t, run(&t, "collections add kb --file %s", notes) == 1 && t.bytes[NMZC_TRANSFER_SENDING] == 0 &&
                       has(&t.err, "older"),
               "collections add --file: refused before anything is sent (%s)", buf_s(&t.err));
-        CHECK(&t, run(&t, "search kb cat") == 1 && run(&t, "generate hi --context kb") == 1 && has(&t.err, "older") &&
+        CHECK(&t, run(&t, "search kb cat") == 1 && run(&t, "generate hi --collection kb") == 1 && has(&t.err, "older") &&
                       run(&t, "set context-k 2") == 1 && has(&t.err, "older"),
-              "search, generate --context, set context-k: refused (%s)", buf_s(&t.err));
+              "search, generate --collection, set context-k: refused (%s)", buf_s(&t.err));
         CHECK(&t, run(&t, "generate hi --context 20 --length 3") == 0, "generate --context N: a window, as before (%s)",
               buf_s(&t.err));
         tc_free(&t);
@@ -4254,14 +4310,168 @@ static void test_collections_server(void) {
     }
     CHECK(&t, run(&t, "search kb 'the cat sat on mat 12' --k 3") == 0 && strstr(tres(t.ctx), "\"hits\": [{\"id\": "),
           "search there (%s)", buf_s(&t.err));
-    CHECK(&t, run(&t, "generate 'Where is the cat?' --context kb --k 2 --length 4") == 0 &&
+    CHECK(&t, run(&t, "generate 'Where is the cat?' --collection kb --k 2 --length 4") == 0 &&
                   strstr(tres(t.ctx), "\"context\": {\"collection\": \"kb\"") && has(&t.out, "Where is the cat?"),
-          "generate --context there (%s%s)", buf_s(&t.out), buf_s(&t.err));
+          "generate --collection there (%s%s)", buf_s(&t.out), buf_s(&t.err));
     t.confirm_answer = 1;
     CHECK(&t, jid[0] && run(&t, "jobs wait %s", jid) == 0 && run(&t, "collections delete kb") == 0 && has(&t.out, "Deleted"),
           "collections delete there (%s%s)", buf_s(&t.out), buf_s(&t.err));
     tc_free(&t);
     server_stop(&s);
+}
+
+/* a file's text (malloc'd; NULL: none) */
+static char *slurp(const char *path) {
+    FILE *f = fopen(path, "rb");
+    char *b = NULL;
+    long n;
+    if (!f) return NULL;
+    if (fseek(f, 0, SEEK_END) == 0 && (n = ftell(f)) >= 0 && fseek(f, 0, SEEK_SET) == 0 && (b = malloc((size_t)n + 1))) {
+        if (fread(b, 1, (size_t)n, f) != (size_t)n) n = 0;
+        b[n] = 0;
+    }
+    fclose(f);
+    return b;
+}
+
+static int file_has(const char *path, const char *text) {
+    char *b = slurp(path);
+    int r = b && strstr(b, text) != NULL;
+    free(b);
+    return r;
+}
+
+/* a session on a test server's port with a token (the profile "srv"), in t */
+static void srv_session(tc *t, int port, const char *tok, const char *what) {
+    char conf[600];
+    char *argv[] = {"client_test", NULL};
+    int shell = 0;
+    snprintf(conf, sizeof conf, "default = srv\n[srv]\nhost = 127.0.0.1:%d\ntoken = %s\n", port, tok);
+    write_file(t->conf, conf);
+    chmod(t->conf, 0600);
+    CHECK(NULL, nmzc_start(t->ctx, 1, argv, &shell) == 0, "%s: a session on the server", what);
+}
+
+/* (round 6e) a server's system settings: system list|show|set|unset, as an admin, a user who is not, on a server whose
+ * config file does not allow changes, and an older server's refusal */
+static void test_system_server(void) {
+    server s, s2;
+    tc t, u;
+    char dir[1100], tok_path[1300], conf[1200], text[1200];
+    const char *tok = "client-test-r6e-admin-0123456789abcdef", *tok2 = "client-test-r6e-bob-0123456789abcdef01";
+    const char *extra[3] = {"--config", conf, NULL};
+    int old;
+    memset(&s, 0, sizeof s);
+    memset(&s2, 0, sizeof s2);
+    snprintf(dir, sizeof dir, "%s/r6e-sys", g_dir);
+    mkdir(dir, 0700);
+    path_in(tok_path, sizeof tok_path, dir, "tokens.conf");
+    snprintf(text, sizeof text, "admin admin %s\nbob train %s\n", tok, tok2);
+    write_file(tok_path, text);
+    path_in(conf, sizeof conf, dir, "server.conf");
+    write_file(conf, "# a test config: its comments stay\n[jobs]\nqueue_size = 50   # the queue\n\n"
+                     "[admin]\nremote_system_settings = true\n");
+    if (server_start(&s, "r6e-sys", extra, NULL)) { /* an older server does not read the [admin] section: without it */
+        server_stop(&s);
+        memset(&s, 0, sizeof s);
+        snprintf(text, sizeof text, "%s/r6e-sys-old", g_dir);
+        mkdir(text, 0700);
+        path_in(tok_path, sizeof tok_path, text, "tokens.conf");
+        snprintf(text, sizeof text, "admin admin %s\n", tok);
+        write_file(tok_path, text);
+        if (server_start(&s, "r6e-sys-old", NULL, NULL)) {
+            CHECK(NULL, 0, "the test server did not start (see %s/server.out)", s.dir);
+            server_stop(&s);
+            return;
+        }
+    }
+    tc_init(&t, "system settings, server", dir, 0);
+    srv_session(&t, s.port, tok, "round 6e");
+    old = nmzc_has(t.ctx, "system-config") != 1;
+    printf("(system settings, server: %s)\n", old ? "an older server: the refusal" : "this build's");
+    if (old) {
+        CHECK(&t, run(&t, "system list") == 1 && has(&t.err, "which is older than system settings") &&
+                      !has(&t.err, "capability"),
+              "an older server: system list refused in a plain sentence (%s)", buf_s(&t.err));
+        CHECK(&t, run(&t, "system set jobs.queue_size 60") == 1 && has(&t.err, "older than system settings"),
+              "... and system set (%s)", buf_s(&t.err));
+        tc_free(&t);
+        server_stop(&s);
+        return;
+    }
+    CHECK(&t, run(&t, "system list") == 0 && strstr(tres(t.ctx), "\"editable\": true") &&
+                  strstr(tres(t.ctx), "\"name\": \"jobs.queue_size\"") && has(&t.out, "an admin may change them"),
+          "system list: every key, editable (%s)", buf_s(&t.err));
+    CHECK(&t, run(&t, "system list jobs --changed") == 0 && has(&t.out, "jobs.queue_size") && has(&t.out, "50") &&
+                  !has(&t.out, "jobs.max_concurrent"),
+          "system list SECTION --changed (%s%s)", buf_s(&t.out), buf_s(&t.err));
+    CHECK(&t, run(&t, "system show jobs.queue_size") == 0 && has(&t.out, "value     50 (from the file)") &&
+                  has(&t.out, "applies   at once") && strstr(tres(t.ctx), "\"setting\": {"),
+          "system show: the value, where from, when a change applies (%s%s)", buf_s(&t.out), buf_s(&t.err));
+    CHECK(&t, run(&t, "system show admin.remote_system_settings") == 0 && has(&t.out, "never from a client"),
+          "admin.remote_system_settings: the file only (%s)", buf_s(&t.out));
+    CHECK(&t, run(&t, "system set jobs.queue_size 60") == 0 && has(&t.out, "jobs.queue_size = 60  (in effect now)") &&
+                  !has(&t.out, "must be restarted") && strstr(tres(t.ctx), "\"restart\": false"),
+          "system set of a key that applies now (%s%s)", buf_s(&t.out), buf_s(&t.err));
+    CHECK(&t, file_has(conf, "# a test config: its comments stay\n[jobs]\nqueue_size = 60   # the queue\n"),
+          "... written to the config file, its comments and layout kept");
+    CHECK(&t, run(&t, "system show jobs.queue_size") == 0 && has(&t.out, "value     60 (from the file)"),
+          "... and the running value (%s)", buf_s(&t.out));
+    CHECK(&t, run(&t, "system set network.listen_backlog 200") == 0 && has(&t.out, "after a restart") &&
+                  has(&t.out, "The server must be restarted for network.listen_backlog to take effect.") &&
+                  strstr(tres(t.ctx), "\"restart\": true") && file_has(conf, "listen_backlog = 200"),
+          "system set of a key that needs a restart: said (%s%s)", buf_s(&t.out), buf_s(&t.err));
+    CHECK(&t, run(&t, "system list --changed") == 0 && has(&t.out, "restart pending: the file says 200"),
+          "system list: the restart pending (%s)", buf_s(&t.out));
+    CHECK(&t, run(&t, "system set admin.remote_system_settings false") == 1 &&
+                  has(&t.err, "admin.remote_system_settings can only be changed in the server's config file."),
+          "admin.remote_system_settings: refused, in the server's words (%s)", buf_s(&t.err));
+    CHECK(&t, run(&t, "system set jobs.queue_size x") == 1 && has(&t.err, "queue_size") &&
+                  file_has(conf, "queue_size = 60   # the queue"),
+          "a bad value: the parser's sentence, the file as it was (%s)", buf_s(&t.err));
+    CHECK(&t, run(&t, "system set jobs.queue_size 61 jobs.queue_size 62") == 1 && has(&t.err, "given twice"),
+          "a key twice: refused here (%s)", buf_s(&t.err));
+    CHECK(&t, run(&t, "system set nokey 1") == 1 && has(&t.err, "SECTION.KEY"), "not SECTION.KEY: refused here (%s)",
+          buf_s(&t.err));
+    CHECK(&t, run(&t, "system set jobs.queue_size 70 --unset network.listen_backlog") == 0 &&
+                  file_has(conf, "queue_size = 70") && !file_has(conf, "listen_backlog"),
+          "system set with --unset: one write (%s%s)", buf_s(&t.out), buf_s(&t.err));
+    CHECK(&t, run(&t, "system unset jobs.queue_size") == 0 && !file_has(conf, "queue_size") &&
+                  file_has(conf, "# a test config: its comments stay\n[jobs]\n"),
+          "system unset: the line taken out, the rest kept (%s%s)", buf_s(&t.out), buf_s(&t.err));
+    CHECK(&t, run(&t, "system show nosuch.key") == 1 && has(&t.err, "nosuch"), "an unknown key: the server's sentence (%s)",
+          buf_s(&t.err));
+    snprintf(text, sizeof text, "%s/bob", dir);
+    mkdir(text, 0700);
+    tc_init(&u, "system settings, not an admin", text, 0);
+    srv_session(&u, s.port, tok2, "not an admin");
+    CHECK(&u, run(&u, "system list") == 1 && has(&u.err, "may not do server.config"),
+          "not an admin: the server's refusal as written (%s)", buf_s(&u.err));
+    tc_free(&u);
+    tc_free(&t);
+    server_stop(&s);
+    /* a config file without admin.remote_system_settings: seen, not changed */
+    write_file(conf, "[jobs]\nqueue_size = 40\n");
+    snprintf(text, sizeof text, "%s/r6e-sys2", g_dir); /* (the server's own folder: its tokens file) */
+    mkdir(text, 0700);
+    path_in(tok_path, sizeof tok_path, text, "tokens.conf");
+    snprintf(text, sizeof text, "admin admin %s\n", tok);
+    write_file(tok_path, text);
+    if (server_start(&s2, "r6e-sys2", extra, NULL)) {
+        CHECK(NULL, 0, "the second test server did not start (see %s/server.out)", s2.dir);
+        server_stop(&s2);
+        return;
+    }
+    tc_init(&t, "system settings, not editable", dir, 0);
+    srv_session(&t, s2.port, tok, "not editable");
+    CHECK(&t, run(&t, "system list") == 0 && strstr(tres(t.ctx), "\"editable\": false") &&
+                  has(&t.out, "changes from a client are not allowed"),
+          "system list of a server that does not allow changes (%s)", buf_s(&t.out));
+    CHECK(&t, run(&t, "system set jobs.queue_size 45") == 1 && has(&t.err, "does not allow its system settings to be changed") &&
+                  file_has(conf, "queue_size = 40"),
+          "system set: refused, the file as it was (%s)", buf_s(&t.err));
+    tc_free(&t);
+    server_stop(&s2);
 }
 
 /* the explorer on a server (this build's), or round 4a's refusal */
@@ -4765,11 +4975,13 @@ int main(int argc, char **argv) {
     TEST(test_steps_local); /* (round 6b) */
     TEST(test_explore_local); /* (round 6c) */
     TEST(test_collections_local); /* (round 6d) */
+    TEST(test_coll_index_kept); /* (round 6e) */
     if (g_server) {
         TEST(test_round6a_server); /* (round 6a: this server's, or round 4a's refusals) */
         TEST(test_explore_server); /* (round 6c: this server's, or round 4a's refusals) */
         TEST(test_nul_server);     /* (round 6c) */
         TEST(test_collections_server); /* (round 6d: this server's, or round 4a's refusals) */
+        TEST(test_system_server); /* (round 6e: this server's, or round 4a's refusal) */
         TEST(test_sizes_server); /* (with --server PATH of round 4a's server: the refusals; of this one: read whole) */
         TEST(test_names_server); /* (the same for the fixed limits of names and counts, round 5c) */
         TEST(test_words_server); /* (every option in every place of a line, round 5d) */

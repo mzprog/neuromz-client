@@ -984,7 +984,7 @@ int nmzci_gen_setting(int argc, char **argv, int *i, nmzci_gen_set *gs) {
         return 0;
     if (*i + 1 >= argc) return nmzci_fail("set %s needs a value%s", a), -1;
     v = argv[++*i];
-    if (!strcmp(a, "context-k")) { /* (round 6d) how many items --context COLLECTION takes; 0: unset */
+    if (!strcmp(a, "context-k")) { /* (round 6d) how many items --collection NAME takes; 0: unset */
         if (!nmzci_parse_int(v, 0, INT64_MAX, &n))
             return nmzci_fail("set context-k needs the number of items (0: the default), not '%s'", v), -1;
         gs->context_k = n;
@@ -1505,7 +1505,7 @@ static const cmd k_cmds[] = {
      "  program ships another version. `preset save NAME ARGS...` writes one (e.g. `preset save tiny 2 8:relu 1\n"
      "  --loss bce`); `preset restore [NAME]` writes the shipped ones (or one) again, replacing yours."},
     {"generate", cmd_generate,
-     "generate [TEXT | --file FILE] [--image FILE [--resize]] [--length N] [--temperature X] [--end TEXT] [--stop TEXT ...] [--top-k K] [--top-p P] [--repetition-penalty R] [--seed N] [--count N] [--data FILE] [--new-only] [--context N | --window N] [--no-cache] [--continuation] [--escape] [--out FILE] [--run CMD]  |  generate \"QUESTION\" --context COLLECTION [--k N] [--prompt-only] ...  |  generate [TEXT | --file FILE] --top N [--escape]",
+     "generate [TEXT | --file FILE] [--image FILE [--resize]] [--length N] [--temperature X] [--end TEXT] [--stop TEXT ...] [--top-k K] [--top-p P] [--repetition-penalty R] [--seed N] [--count N] [--data FILE] [--new-only] [--context N] [--no-cache] [--continuation] [--escape] [--out FILE] [--run CMD]  |  generate \"QUESTION\" --collection NAME [--k N] [--prompt-only] ...  |  generate [TEXT | --file FILE] --top N [--escape]",
      "Continue TEXT (generate \"hello\"; --file FILE: the text of a file). The model stores its length,\n"
      "  temperature and end (new --length N --temperature X --end TEXT, or `set length N`, `set temperature X`,\n"
      "  `set end TEXT`); --length, --temperature and --end here apply to this run only. There is no default\n"
@@ -1519,7 +1519,7 @@ static const cmd k_cmds[] = {
      "  likely characters only. Each run differs; --seed N gives the same text again (--verbose prints the seed).\n"
      "  Transformers use a KV cache (one new position per step); past the context window (said at the start)\n"
      "  the newest half is kept and re-encoded. Ctrl-C stops the generation and comes back to the shell.\n"
-     "  --context N or --window N: a smaller window (--context NAME: `help rag`); --no-cache recomputes\n"
+     "  --context N: a smaller window (--collection NAME: `help rag`); --no-cache recomputes\n"
      "  the whole window each step (slower: the cache's check).\n"
      "  Models with a BPE tokenizer count --length in tokens (--end \"<|endoftext|>\" ends at that token);\n"
      "  --stop TEXT ends the output where TEXT appears too (\\n for a newline; repeatable: the first of\n"
@@ -1544,7 +1544,7 @@ static const cmd k_cmds[] = {
      "  A diffusion model: generate \"TEXT\" --out img.png [--steps 50] [--guidance 3] [--seed N] [--count N]\n"
      "  (`help new diffusion`).\n"
      "  --top N: you pick each unit from the N likeliest (`help generate top`)."},
-    {"chat", cmd_chat, "chat [--say TEXT ...] [--length N] [--temperature X] [--top-k K] [--seed S] [--context COLLECTION [--k N]]",
+    {"chat", cmd_chat, "chat [--say TEXT ...] [--length N] [--temperature X] [--top-k K] [--seed S] [--collection NAME [--k N]]",
      "A conversation with a text model (characters or BPE tokens) in the format it was trained on, stored with\n"
      "  the model: set chat-user \"User said:\\n\" chat-agent \"Agent said:\\n\" (or new ... --chat-user TEXT\n"
      "  --chat-agent TEXT); without both, chat says how to set them. Each line you type is a turn: chat writes\n"
@@ -1558,7 +1558,7 @@ static const cmd k_cmds[] = {
      "  The agent prefix ends without a space: chat-agent \"Assistant:\", not \"Assistant: \". A BPE model\n"
      "  such as GPT-2 begins a word's token with its space; after a prompt ending in one its answers\n"
      "  degenerate (in other frameworks too). The model writes the space itself.\n"
-     "  --context COLLECTION [--k N]: each line is searched in the collection, and its turn is the layout of\n"
+     "  --collection NAME [--k N]: each line is searched in the collection, and its turn is the layout of\n"
      "  the nearest texts and the line (`help rag`); the history keeps the turn as the model read it."},
     {"embed", cmd_embed, "embed TEXT | embed --file FILE [--pool mean|last] [--out FILE]",
      "A text's embedding from a text model: the model's last hidden state at each token (the output of its\n"
@@ -1571,12 +1571,12 @@ static const cmd k_cmds[] = {
      "  server its model (-m NAME; capability collections: an older server cannot, and the program says so)."},
     {"collections", cmd_collections, "collections create NAME | collections list [FOLDER] | collections show NAME [--items [--source FILE]] | collections add NAME TEXT... | collections add NAME --file FILE... [--chunk N] [--overlap N] [--detach] | collections remove NAME ID... | collections remove NAME --source FILE | collections delete NAME... [--dry-run] [--yes]",
      "A collection holds texts (items) and their vectors, made by one model: search finds the nearest items\n"
-     "  to a text, and generate/chat --context put them before a question (`help rag`). On a server a\n"
+     "  to a text, and generate/chat --collection put them before a question (`help rag`). On a server a\n"
      "  collection is in the current project, beside its datasets; here it is a file NAME.nmzc (with its\n"
      "  index NAME.nmzc.hnsw once it is large), in this folder unless NAME is a path; `list [FOLDER]` lists\n"
      "  a folder's. `create NAME` makes one for the session's model (-m MODEL; here the model's file, which\n"
-     "  the collection records: search and add read it when no -m is given). A name is a dataset's kind of name\n"
-     "  and not a plain number (that is generate --context N's window). Adding or searching with another\n"
+     "  the collection records: search and add read it when no -m is given). A name is a dataset's kind of\n"
+     "  name (a plain number too). Adding or searching with another\n"
      "  model, or with the same model at a version whose vectors have another size, is refused, saying both;\n"
      "  a newer version with vectors of the same size works, and `show` says which versions made the vectors.\n"
      "  `add NAME TEXT...`: each TEXT an item (\\n a line break). `add NAME --file FILE...` (a glob or @LIST\n"
@@ -1655,7 +1655,7 @@ static const cmd k_cmds[] = {
      "               options of train change one run only.\n"
      "  generation   length N|none, temperature X|none, end TEXT (a text model; generate and chat use them)\n"
      "  chat         chat-user TEXT, chat-agent TEXT: chat's turn format (\\n is a newline; \"\" removes one)\n"
-     "  context      context-layout TEXT, context-item TEXT, context-k N: how --context COLLECTION writes the\n"
+     "  context      context-layout TEXT, context-item TEXT, context-k N: how --collection NAME writes the\n"
      "               nearest texts before a question (`help rag`; \"\" and 0 unset them)\n"
      "  normalize    none|minmax|zscore (refitted at the next train)\n"
      "  device       auto|cpu|cuda: where this session's networks compute from now on (no network needed;\n"
@@ -1679,7 +1679,7 @@ static const cmd k_cmds[] = {
 static const struct {
     const char *name, *usage, *help;
 } k_server_help[] = {
-    {"rag", "generate \"QUESTION\" --context COLLECTION [--k N] [--prompt-only] ...  |  chat --context COLLECTION [--k N] ...",
+    {"rag", "generate \"QUESTION\" --collection NAME [--k N] [--prompt-only] ...  |  chat --collection NAME [--k N] ...",
      "Generation with retrieval: the N items of the collection nearest to the question (`help search`) are\n"
      "  put before it, and the model continues the whole. The layout is the model's, two settings stored with\n"
      "  it (`set context-layout TEXT`, `set context-item TEXT`, saved as chat-user is):\n"
@@ -1697,8 +1697,8 @@ static const struct {
      "  The search uses the collection's own model, which may be another than the one that generates (here:\n"
      "  the model file the collection records). chat: each line is searched, and the turn is the layout of\n"
      "  its items and the line; the history keeps each turn as the model read it, context and all, so older\n"
-     "  turns leave the window sooner. --context N (a whole number), or --window N, is still generate's\n"
-     "  smaller window: beside --context COLLECTION the items fit that window (`--context docs --window 512`).\n"
+     "  turns leave the window sooner. generate --context N (a whole number) is the smaller window, as\n"
+     "  before: beside --collection NAME the items fit that window (`--collection docs --context 512`).\n"
      "  generate --prompt-only prints the prompt (and lists the items) without generating: --json \"prompt\"."},
     {"quoting", "\"words\" 'words' \\\" \\' \\# (in neuromz's shell)",
      "How neuromz's shell splits a line into words (the system's shell has its own rules for the command line).\n"
@@ -1860,6 +1860,20 @@ static const struct {
      "  max_queued_jobs, max_epochs, gpu_minutes_per_day, max_keep_alive_minutes and the\n"
      "  three retentions (`help quota`, `help retention`). The system level is an admin's; a lower level\n"
      "  may only tighten the one above."},
+    {"system", "system list [SECTION] [--changed] | system show SECTION.KEY | system set SECTION.KEY VALUE [SECTION.KEY VALUE ...] [--unset SECTION.KEY ...] | system unset SECTION.KEY...",
+     "An admin's: the server's system settings, the keys of its config file (network.port, jobs.queue_size,\n"
+     "  ...; `settings --system` is the other thing, the limits every user inherits). `list` shows each key's\n"
+     "  value, where it comes from (default, file, environment, flag) and when a change applies (now, or at\n"
+     "  the next restart); --changed: only those not at their default; SECTION: one section. `show KEY`:\n"
+     "  its help, default, type, limits and choices. A secret's value is never sent.\n"
+     "  `set KEY VALUE ...` writes the keys to the server's config file together (all or none; comments and\n"
+     "  layout kept) and `unset KEY...` (or set's --unset KEY) takes them out of it (the default applies):\n"
+     "  only when that file has admin.remote_system_settings on, which itself is changed there only, never\n"
+     "  from a client. A key that applies now does so at once; the others are marked restart pending, and\n"
+     "  the program says the server must be restarted for them. A key the environment or a flag sets\n"
+     "  keeps that value: the file changes. The server logs every change (who, when, the old and new value).\n"
+     "  An older server: the program says it is older than system settings. Locally there are none: the\n"
+     "  preferences are client.conf's."},
     {"release", "release",
      "An admin's: the server gives its GPU memory back now (the cached models' device copies, then the\n"
      "  CUDA context), as it does by itself after its idle minutes; the next GPU request starts it again.\n"
@@ -2078,6 +2092,7 @@ static const struct {
     {"Server", "quota", "storage limits (also retention, settings)"},
     {"Server", "show server", "the server: version, your role and storage, your limits"},
     {"Server", "release", "an admin's: the server gives its GPU memory back"},
+    {"Server", "system", "an admin's: the server's config file settings: list, show, set, unset"},
     {"Other", "options", "the global options (-m, --json, --verbose, --profile, ...)"},
     {"Other", "version", "the program's version (--full: the builds)"},
     {"Other", "quit", "leave the shell (also exit, Ctrl-D)"},
@@ -2246,7 +2261,7 @@ static int run_one(nmzci_state *st, int argc, char **argv) {
     }
     {
         static const char *const with_sub[] = {"show", "jobs", "models", "datasets", "batch", "project", "user",
-                                                "token", "quota", "retention", "settings", "collections", NULL};
+                                                "token", "quota", "retention", "settings", "collections", "system", NULL};
         char *name; /* (whole: it was name[96]) */
         int k, sub = 0;
         for (k = 0; with_sub[k]; k++) sub |= !strcmp(argv[0], with_sub[k]);
